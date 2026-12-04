@@ -105,6 +105,25 @@ def test_output_with_whitespace_only_counts_as_no_output() -> None:
     assert outcome.verdict == "NOT_APPLICABLE"
 
 
+def test_configured_output_path_missing_is_not_applicable_not_a_crash() -> None:
+    """outputPath 指向不存在的字段时必须走 NOT_APPLICABLE。
+
+    回归用例：``resolve_path`` 用 ``MISSING`` 哨兵表示"路径不存在"，它不是 None，
+    也不是空值；早期实现漏判后会把哨兵丢给 ``json.dumps``，让整条评测任务
+    以 EVALUATOR_CRASHED 结束——把"没有可评内容"误报成技术故障。
+    """
+    outcome = judge().evaluate(
+        make_input(config(outputPath="answer"), output={"reason": "没有 answer 字段"}),
+        TRACE,
+    )
+
+    assert outcome.verdict == "NOT_APPLICABLE"
+    assert outcome.score is None
+    assert outcome.result["subjectPresent"] is False
+    # 结论不是 PASS/FAIL 也仍是模型算子产出：后端按算子类型校验 generatedBy。
+    assert outcome.generated_by == "LLM"
+
+
 # ----------------------------------------------------------------- 技术错误
 
 

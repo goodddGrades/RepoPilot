@@ -32,6 +32,7 @@ import time
 from typing import Any
 
 from app.evaluator.base import (
+    MISSING,
     EvaluationDependencyError,
     EvaluationInput,
     EvaluationOutcome,
@@ -119,7 +120,11 @@ class JudgeRubric:
         """按配置路径抽取"待评文本"与"参考信息"。缺失就是缺失。"""
         output_path = config.get("outputPath")
         subject = resolve_path(data.output, output_path if isinstance(output_path, str) else None)
-        if subject is None or is_empty(subject):
+        # ``resolve_path`` 用 ``MISSING`` 哨兵表示路径不存在。这里必须单独判断：
+        # 哨兵既不是 None 也不满足 ``is_empty``，漏判会一路走到 ``as_text`` 里的
+        # ``json.dumps`` 并抛 "Object of type object is not JSON serializable"——
+        # 表现为评测任务崩溃，而契约要求的是 NOT_APPLICABLE。
+        if subject is MISSING or is_empty(subject):
             return {}
         case = data.case if isinstance(data.case, dict) else {}
         expected_path = config.get("expectedPath")
@@ -173,7 +178,10 @@ class JudgeRubric:
                 verdict="NOT_APPLICABLE", score=None,
                 reason="没有可评判的输出内容，Judge 不适用",
                 evidence=[], result={"rubricKey": rubric_key, "subjectPresent": False,
-                                     "provider": self.client.name})
+                                     "provider": self.client.name},
+                # 即使结论是 NOT_APPLICABLE，产出者仍是模型算子：后端按算子类型
+                # 校验 generatedBy，这里写 RULE 会被当作"冒充规则算子"拒绝。
+                generated_by="LLM")
 
         prompt_version = _optional_str(config, "promptVersion", DEFAULT_PROMPT_VERSION)
         temperature = _bounded_number(config, "temperature", 0.0, 2.0, 0.0)
