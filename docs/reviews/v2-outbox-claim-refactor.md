@@ -280,6 +280,8 @@ purge 前重查深度。12 个单测覆盖。
 
 ## 7. 提交与推送状态
 
+- 本地 commit：`0bd7008`　`refactor(reliability): V2 抢占/发布/退避拓扑重构（Step 1+2+3）`
+  42 files changed, 3825 insertions(+), 2550 deletions(-)（含 4 个新文件、2 个删除文件）。
 - **未 Push**（按 `AGENTS.md` 205-206，push 需逐次显式授权）。
 - 本轮**不含**以下工作区的无关改动：`README.md`、`repopilot-worker/app/evaluator/judge.py`、
   `repopilot-worker/tests/test_judge_evaluator.py`、`docs/reviews/e2e-2026-11-02-trace-eval.md`、
