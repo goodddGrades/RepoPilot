@@ -75,8 +75,6 @@ class MessagingObservabilityIT extends AbstractDatabaseIT {
         assertThat(registry.find("repopilot.consumer.rejected").counter()).isNotNull();
         assertThat(registry.find("repopilot.consumer.deferred").counter()).isNotNull();
         assertThat(registry.find("repopilot.consumer.held").counter()).isNotNull();
-        // Inbox 侧
-        assertThat(registry.find("repopilot.inbox.duplicate").counter()).isNotNull();
         // 消费者延迟 / 积压 / 租约超时
         assertThat(registry.find("repopilot.consumer.delivery.latency.avg.seconds").gauge())
                 .isNotNull();
@@ -89,7 +87,6 @@ class MessagingObservabilityIT extends AbstractDatabaseIT {
         assertThat(registry.find("repopilot.consumer.dlq.depth").gauge()).isNotNull();
         // 清理任务
         assertThat(registry.find("repopilot.retention.outbox.deleted").counter()).isNotNull();
-        assertThat(registry.find("repopilot.retention.inbox.deleted").counter()).isNotNull();
         assertThat(registry.find("repopilot.retention.errors").counter()).isNotNull();
         assertThat(registry.find("repopilot.retention.last.run.epoch.seconds").gauge()).isNotNull();
         assertThat(registry.find("repopilot.retention.last.success.epoch.seconds").gauge())

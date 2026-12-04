@@ -20,7 +20,7 @@
 #   2. 创建真实业务任务并验证 Outbox 记录
 #   3. 验证消息真实发布入队并被Worker 消费
 #   4. 验证最终业务状态与结果落库
-#   5. 验证重复投递无重复副作用（Inbox 去重）
+#   5. 验证重复投递无重复副作用（V1 靠 Inbox 去重，V2 改为 claim-one 条件更新）
 #   6. 注入可恢复故障验证有上限退避重试（t1→t2→t3，逐档验证实际队列）
 #   7. 注入不可恢复故障验证进入 DLQ（保留信封/原因/档位/时间）
 #   8. 验证受控重放与消费者重启恢复
@@ -30,7 +30,7 @@
 #   1. RabbitMQ 运行中（docker compose 或本机），账号需有 configure/write 权限。
 #      默认 repopilot / repopilot_dev_pwd，可用环境变量覆盖。
 #   2. MySQL 运行中（tools/it-mysql.sh 提供，端口 13306），已执行 Flyway 迁移。
-#      后端**不必须**启动：脚本直接查 outbox_events / inbox_events 表。
+#      后端**不必须**启动：脚本直接查 outbox_events 表。
 #   3. Worker 依赖已安装（repopilot-worker 目录下 pip install -r requirements.txt）。
 #
 # 用法：
@@ -40,6 +40,21 @@
 # 可重复运行：每次运行用随机 eventId，不依赖上一次的状态。
 # 任何一步失败立即以非零退出码结束，并在失败处打印已获得的实测数据。
 set -u -o pipefail
+
+# V2 Step 4 起彻底不可运行：inbox_events 表已被 V8 迁移删除，
+# 这不是"恢复 V1 拓扑就能救回来"的问题——表没了，脚本里 6 处查表语句必然失败。
+# 直接退出并说明原因，比跑到一半炸掉更有用（后者容易被误读成"今天的线上有问题"）。
+cat >&2 <<'EOF'
+[已退役] tools/demo-task-013.sh 属于 V1 拓扑（三档退避 + Inbox 去重）。
+
+这套机制在 V2 被整体移除：
+  * broker 侧退避拓扑 → 数据库 next_retry_at（Step 3）
+  * inbox_events 表     → claim-one 的条件更新（Step 1 / V8 迁移）
+
+当前可跑的端到端回归是 tools/demo-task-003.sh；
+可靠性相关的自动化验收是 repopilot-worker 的 pytest 与后端 ./mvnw verify。
+EOF
+exit 2
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="${PY:-python}"

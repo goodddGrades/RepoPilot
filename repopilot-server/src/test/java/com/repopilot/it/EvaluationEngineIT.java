@@ -772,7 +772,7 @@ class EvaluationEngineIT extends AbstractOfflineIT {
     }
 
     @Test
-    @DisplayName("重评只接受已封口的 Run：未封口或跨实验一律拒绝")
+    @DisplayName("重评前置校验：未封口的 Run、跨实验的 Run、跨实验的父批次一律拒绝")
     void reevaluationRejectsUnsealedAndForeignRuns() {
         // 先消费掉自己的 Run，避免后面准备的 QUEUED Run 被这次领取顺手带走
         Running other = preparedOnlineRun();
@@ -802,6 +802,21 @@ class EvaluationEngineIT extends AbstractOfflineIT {
         assertThat(foreign.getBody()).contains("不属于该实验");
         assertThat(count("SELECT COUNT(*) FROM evaluation_batches WHERE experiment_id = ?",
                 other.experimentId())).as("只有初始批次，没有被污染的新批次").isEqualTo(1);
+
+        // 父批次跨实验：V2 Step 4 去掉 evaluation_batches 的复合外键后，
+        // 这条不变式全靠 Service 层的显式归属校验。断言的正是它，
+        // 而不是"数据库会不会拒绝"——数据库已经不拒绝了。
+        ObjectNode badParent = objectMapper.createObjectNode();
+        badParent.put("planVersionId", scenario.planVersionId());
+        badParent.put("triggerType", "REEVALUATION");
+        badParent.put("parentBatchId", other.batchId());
+        badParent.putArray("runIds").add(pendingRunId);
+        ResponseEntity<String> foreignParent = post("/api/v1/experiments/" + experimentId
+                + "/evaluation-batches", idem("reeval-parent"), badParent.toString());
+        assertThat(foreignParent.getStatusCode().value()).isEqualTo(400);
+        assertThat(foreignParent.getBody()).contains("父批次不属于该实验");
+        assertThat(count("SELECT COUNT(*) FROM evaluation_batches WHERE experiment_id = ?",
+                experimentId)).as("被拒的批次不得落库").isEqualTo(1);
     }
 
     // ================================================================== ⑨ 在线/离线

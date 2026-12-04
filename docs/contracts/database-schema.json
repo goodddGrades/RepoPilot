@@ -4,6 +4,8 @@
   "charset": "utf8mb4",
   "collation": "utf8mb4_bin",
   "business_id_collation": "ascii_bin",
+  "physical_foreign_keys": false,
+  "foreign_keys_note": "tables[*].foreign_keys 是逻辑关联声明，不是物理约束。V2 Step 4 起数据库不建物理外键（V8 迁移已删除 V1~V7 建立的 47 条），引用完整性由应用层在写入入口显式校验；关联列上的前缀索引仍必须存在，否则 JOIN 与级联查询会退化成全表扫描。",
   "tables": {
     "agents": {
       "description": "Agent身份，不持有运行密钥",
@@ -3122,59 +3124,6 @@
         "retry_count >= 0",
         "status IN ('PENDING', 'PUBLISHED', 'FAILED')"
       ],
-      "foreign_keys": []
-    },
-    "inbox_events": {
-      "description": "通知去重记录，TASK-011启用",
-      "columns": [
-        {
-          "name": "id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "应用层生成ULID，ascii_bin"
-        },
-        {
-          "name": "consumer_name",
-          "type": "VARCHAR(64)",
-          "nullable": false,
-          "description": "消费者逻辑名称"
-        },
-        {
-          "name": "event_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "消息信封eventId，区别于TraceEvent"
-        },
-        {
-          "name": "payload_hash",
-          "type": "CHAR(64)",
-          "nullable": false,
-          "description": "重复信封内容一致性检查"
-        },
-        {
-          "name": "processed_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "短事务处理提交时间"
-        },
-        {
-          "name": "created_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "UTC创建时间"
-        }
-      ],
-      "primary_key": [
-        "id"
-      ],
-      "unique_keys": [
-        [
-          "consumer_name",
-          "event_id"
-        ]
-      ],
-      "indexes": [],
-      "checks": [],
       "foreign_keys": []
     },
     "api_idempotency_keys": {

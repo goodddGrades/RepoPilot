@@ -38,10 +38,11 @@ import java.util.Set;
  *   <li><b>必须显式指定 eventId</b>——不允许"全量重放"。
  *       批量重放只允许在明确给出上限（{@code limit}）时进行，
  *       且上限有天花板（{@link #MAX_REPLAY_BATCH}）。</li>
- *   <li><b>重放保留原 eventId</b>——这样消费侧的 Inbox 去重仍然生效。
- *       换 ID 会让同一条业务事实被当成两次通知，触发两次副作用。</li>
+ *   <li><b>重放保留原 eventId</b>——同一条消息在 DLQ、Outbox 与消费者日志里能对上。
+ *       V2 起它<b>不再承担去重职责</b>：挡住重复副作用的是 {@code claim-one}
+ *       的条件更新，换不换 ID 都抢不到第二个 Attempt。</li>
  *   <li><b>重放走业务交换机，不是直投队列</b>——消息重新进入正常投递路径，
- *       因此 Inbox 去重、信封版本校验、消费者幂等全部照常执行。
+ *       因此信封版本校验、{@code claim-one} 抢占、消费者幂等全部照常执行。
  *       绕过这些检查的重放等于"把未经验证的数据塞进业务路径"。</li>
  *   <li><b>扫描队列必须"先全部 hold，再统一放回"</b>——见 {@link #hold}。</li>
  * </ol>
@@ -195,7 +196,8 @@ public class DeadLetterService {
      * 这正是刻意的摩擦——让"批量重放"成为一个需要想清楚的决定。
      *
      * <p>重放的消息<b>保留原 eventId 与原信封</b>：
-     * 消费者侧 Inbox 会识别出重复并跳过副作用，业务幂等由后端状态机保证。
+     * 它因此仍是一条合法的业务事件，会重新走一遍版本校验与 {@code claim-one}；
+     * 若对应的 Run 已经被别人领走，抢占会返回 0 行，副作用不会发生第二次。
      */
     public ReplayResult replay(List<String> eventIds, int limit) {
         if (eventIds == null || eventIds.isEmpty()) {
@@ -341,8 +343,9 @@ public class DeadLetterService {
      * <p><b>用原 routing key</b>：死信到达 DLX 时沿用了原 routing key，
      * 这个 key 正是业务交换机上 binding 的 key，所以重放会回到原业务队列。
      *
-     * <p><b>保留 eventId</b>：消费侧 Inbox 按 (consumer, eventId) 去重，
-     * 换 ID 会让同一条业务事实被当成两次通知。
+     * <p><b>保留 eventId</b>：重放出来的消息与原投递共用同一个 ID，
+     * 排查时能把 DLQ、Outbox 与消费者日志对上。去重不依赖它——
+     * 那是 {@code claim-one} 条件更新的职责。
      *
      * <p><b>必须检查 confirm 的返回值</b>：{@code waitForConfirms} 返回
      * {@code false} 表示这一轮出现过 NACK。它<b>不抛异常</b>，忽略返回值等于

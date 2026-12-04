@@ -1,207 +1,437 @@
+<div align="center">
+
 # RepoPilot
 
-**面向 Agent 的轨迹评测与质量分析平台**
+**面向 Agent 的轨迹管理与离线评测平台**
 
-RepoPilot 解决四个问题：统一管理不同 Agent 的执行轨迹与评测数据、用规则/代码测试/LLM Judge 评价
-Agent 表现、通过人工标注定位失败原因、对比不同 Agent 版本的质量并发现性能退化。
+把散落在日志里的 Agent 执行过程，沉淀成可复现的实验；  
+用规则与 LLM Judge 给出可解释的结论；  
+再用配对回归与发布门禁回答一个问题——**这次改动，到底变好还是变坏？**
 
-平台有两条评测路径，**只允许数据入口不同**，其余共用统一数据模型、评测引擎、标注系统与实验报告：
+  
 
-- **在线评测**：Agent Runner 执行 → 采集轨迹 → 自动评测
-- **离线评测**：导入规范化 JSON/JSONL → 标准化 → 自动评测
 
-> **当前状态：TASK-001 ~ TASK-012 全部完成。**
-> 28 张表（Flyway V1~V7）、9 个业务模块、217 个真实 MySQL 集成用例、13 个 Vue 页面、
-> Python Worker（Mock/CLI Runner + 规则/Judge/测试命令评测器）、
-> Outbox 消息可靠性、压测与有证据的并发优化均已落地并验证。
-> 每项的实测数字见[§4 测试](#4-测试)，边界与未验证项见[§6 已知限制](#6-已知限制不掩盖)。
+![ci](https://github.com/goodddGrades/RepoPilot/actions/workflows/ci.yml/badge.svg?branch=develop)
+
+![Java](https://img.shields.io/badge/Java-21-orange?logo=openjdk\&logoColor=white)
+
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.5.16-6DB33F?logo=springboot\&logoColor=white)
+
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python\&logoColor=white)
+
+![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vuedotjs\&logoColor=white)
+
+![MySQL](https://img.shields.io/badge/MySQL-8.0-4479A1?logo=mysql\&logoColor=white)
+
+![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3.13-FF6600?logo=rabbitmq\&logoColor=white)
+
+![tests](https://img.shields.io/badge/tests-661%20passed-brightgreen)
+
+</div>
+
+![实验报告：门禁结论、版本对比与槽位明细](docs/assets/screenshots/04-report-gate.png)
+
+| 后端                           | Worker                      | 前端       | 质量                      |
+| :--------------------------- | :-------------------------- | :------- | :---------------------- |
+| 28 张表 · 9 个模块 · 67 个 REST 端点 | 6 种评测算子 · Mock / CLI Runner | 13 个业务页面 | 661 个测试 · CI 5 个 job 全绿 |
 
 ---
 
-## 1. 目录结构
+## 这个项目要解决什么
+
+一个真实场景：客服工单 Agent 从 v1.2 升到 v1.3，prompt 改了三行，工具多了一个参数。
+
+上线前你想知道"它到底变好还是变坏"，于是遇到四个问题：
+
+| 问题             | 常见做法                 | 为什么不够                               |
+| -------------- | -------------------- | ----------------------------------- |
+| 执行过程只在日志里，无法重放 | 翻 ELK / grep traceId | 日志是给人读的，没有事件序号、没有封口边界，复现不了当时到底发生了什么 |
+| 评测口径每个人都不同     | 写零散脚本、Excel 打分       | 阈值、rubric、算子版本没有冻结，两次结论不可比          |
+| 人工复核的结论散落在表格里  | 群里对齐、文档记录            | 无法批量回归，也说不清"哪条用例、哪个算子变差"            |
+| 没有发布门禁         | 靠感觉放行                | 回归被漏掉时，没有任何机制拦住它                    |
+
+RepoPilot 把这件事做成一条流水线：
 
 ```
-RepoPilot/
-├── repopilot-server/                 # Java 21 + Spring Boot 3.5.16（模块化单体）
-│   ├── mvnw / mvnw.cmd               # Maven Wrapper（无需全局 Maven）
-│   └── src/
-│       ├── main/java/com/repopilot/
-│       │   ├── RepoPilotServerApplication.java
-│       │   ├── common/               # 跨模块基础设施（非业务）
-│       │   │   ├── api/              # ApiResponse、ErrorCode、FieldViolation、RequestIdHolder
-│       │   │   ├── exception/        # BusinessException
-│       │   │   ├── health/           # HealthController/HealthService + mysql/rabbitmq/flyway 探针
-│       │   │   ├── web/              # RequestIdFilter、GlobalExceptionHandler
-│       │   │   ├── reliability/      # event（事件信封）、messaging（发布器）、service（Outbox/Inbox）
-│       │   │   ├── persistence/      # DeadlockRetry（死锁重试边界判定）
-│       │   │   ├── cursor/           # 签名 keyset 游标
-│       │   │   ├── idempotency/      # 幂等键
-│       │   │   ├── state/            # 状态机
-│       │   │   ├── worker/           # Worker 协议 DTO 与鉴权
-│       │   │   ├── storage/          # Artifact 存储
-│       │   │   ├── hash/ id/ json/ jsonl/ registry/ validation/
-│       │   └── modules/              # 业务模块（只经application 层协作，不跨模块访问他人Mapper/表）
-│       │       ├── agent/            # Agent与版本
-│       │       ├── dataset/          # 数据集、样本、发布/归档
-│       │       ├── evaluationconfig/ # 评测算子定义与方案版本
-│       │       ├── experiment/       # 实验、Run 槽位、领取/租约/封口、离线导入编排
-│       │       ├── trace/            # 轨迹事件写入与统一查询
-│       │       ├── evaluation/       # 评测批次、Job、Attempt、结果聚合
-│       │       ├── annotation/       # 人工标注、失败归因、复核
-│       │       ├── report/           # 报告聚合、配对回归、质量门禁
-│       │       └── importing/        # JSONL 导入、逐行校验与回执
-│       ├── main/resources/
-│       │   ├── application.yml / application-dev.yml / application-it.yml
-│       │   ├── logback-spring.xml
-│       │   └── db/migration/V1~V7    # 28 张表；V1 空白基线，V2~V7 业务表
-│       └── test/java/com/repopilot/  # 79 单元用例 + 217 集成用例（26 个 IT 类）
-│
-├── repopilot-worker/                 # Python 3.11+ + FastAPI（执行与评测 Worker）
-│   ├── app/
-│   │   ├── main.py                   # 应用工厂 + lifespan（按配置启停轮询）
-│   │   ├── config.py                 # pydantic-settings 配置
-│   │   ├── runtime.py / poller.py    # 后台轮询与单次执行
-│   │   ├── client.py                 # 后端 HTTP 客户端
-│   │   ├── api/                      # 路由、请求上下文中间件、统一错误响应
-│   │   ├── common/logging.py         # 结构化日志（json / console）
-│   │   ├── runner/                   # base / mock（零延迟）/ cli_coding_agent / process_tree
-│   │   └── evaluator/                # registry / rules / testing / trace / judge / llm
-│   ├── tests/                        # pytest（12 个测试文件）
-│   └── pyproject.toml / requirements*.txt / .env.example
-│
-├── repopilot-web/                    # Vue3 + TypeScript + Vite（13 个业务页面）
-│   └── src/
-│       ├── main.ts / App.vue
-│       ├── api/                      # 11 个 API 模块（agents/datasets/experiments/traces/…）
-│       ├── types/                    # domain / report / annotation 类型
-│       ├── router/                   # 16 条路由
-│       ├── stores/ config/ layouts/ components/ styles/
-│       └── views/                    # Agent/数据集/方案/实验/Run/导入/标注/报告…
-│
-├── deploy/
-│   ├── docker-compose.yml            # MySQL / RabbitMQ / MinIO / Redis(预留)
-│   └── README.md                     # 基础设施配置说明与排障
-├── docs/                             # 设计基线（唯一来源）+ 交付报告
-│   ├── README.md                     # 文档索引与阅读顺序
-│   ├── 00-product-scope.md
-│   ├── architecture/                 # 01~06 全局架构规范
-│   ├── modules/                      # 在线/离线/轨迹/评测/标注/报告/消息可靠性/前端
-│   ├── contracts/                    # database-schema.json（字段唯一来源）+ 8 份 OpenAPI + 4 份 JSON Schema
-│   ├── reviews/                      # task-002~012 交付报告 +压测原始数据（perf/）
-│   ├── development-guide.md          # 通用开发/测试/部署规范
-│   └── 01-local-development.md       # 本仓库 Runbook
-├── tasks/                            # TASK-001~012（任务范围与验收）
-├── examples/                         # 规范样例（不含真实密钥）
-├── tools/
-│   ├── demo-task-003.sh ~ demo-task-007.sh   # 端到端演示脚本（只依赖 curl）
-│   ├── it-mysql.sh                   # 本地隔离 MySQL 8 实例（集成测试用）
-│   ├── perf-diagnose.sql             # 慢查询/索引/锁等待采集
-│   ├── verify_design.py              # 设计一致性自检
-│   └── gen_ddl_from_dict.py / gen_java_from_dict.py
-├── AGENTS.md                         # 项目级开发约束（必读）
-├── .env.example                      # 环境变量模板（无真实凭据）
-└── README.md
+固定数据集版本 + 冻结评测方案 → 两个 Agent 版本各跑一遍 → 逐 Run 评测
+   → 按 (用例, 重复次数) 配对 → 回归 / 改善 / 稳定 / 单侧缺失 → 门禁结论
 ```
 
----
-
-## 2. 技术栈与版本
-
-| 层次 | 技术 | 版本 |
-| --- | --- | --- |
-| 语言/运行时 | Java | 21（LTS） |
-| 框架 | Spring Boot | 3.5.16（Spring Framework 6.2.19） |
-| 构建 | Maven + Maven Wrapper | 3.9.9 |
-| 持久化 | MyBatis / mybatis-spring | 3.5.19 / 3.0.5 |
-| 迁移 | Flyway（core + mysql） | 11.7.2 |
-| 数据库驱动 | mysql-connector-j | 9.7.0 |
-| 消息 | Spring AMQP / amqp-client | 3.2.12 / 5.25.0 |
-| 校验 | Spring Validation（Jakarta Bean Validation） | 随 Boot 3.5.16 |
-| Worker | Python / FastAPI | 3.11+（实测 3.13）/ 0.143.3 |
-| Worker | pydantic / pydantic-settings / uvicorn | 2.14.1 / 2.16.0 / 0.54.0 |
-| Worker 测试 | pytest / httpx | 8.4.2 / 0.28.1 |
-| 前端 | Vue / Vue Router / Pinia | 3.5.44 / 4.6.4 / 3.0.4 |
-| 前端 UI | Element Plus / @element-plus/icons-vue | 2.14.7 / 2.3.2 |
-| 前端 | Axios / TypeScript / Vite / vue-tsc | 1.20.0 / 5.9.3 / 7.3.7 / 3.3.13 |
-| 前端运行时 | Node.js | ≥ 20.19（实测 22.x） |
-| 基础设施 | MySQL / RabbitMQ | 8.0.36 / 3.13.7-management |
-| 基础设施 | MinIO / Redis（预留） | RELEASE.2025-04-22T22-12-26Z / 7.2.5-alpine |
-| 编排 | Docker Compose | v2 |
-
-**数据库与应用时间一律 UTC**（时区约定见 `docs/development-guide.md`）。
+关键不在于"跑了个分"，而在于**每个结论都带分母、带证据、带版本**：  
+每一条回归都要能点开对应的 Run；门禁不通过要说清违反了哪条规则；  
+覆盖率只有 75% 时，系统会告诉你"证据不足"，而不是悄悄判成通过。
 
 ---
 
-## 3. 从零运行完整演示
+## 核心能力
 
-本节是新开发者接手后的**唯一入口**，每条命令都在本仓库真实执行过。
+| 能力            | 说明                                                                         |
+| ------------- | -------------------------------------------------------------------------- |
+| **轨迹管理**      | 事件级采集（`event_id` + 序号 + 时间 + payload），按 Attempt 隔离，完成后封口，支持回放与证据跳转         |
+| **在线评测**      | Worker 领取任务执行 Agent（Mock / CLI），执行完自动进入评测                                  |
+| **离线评测**      | 导入规范化 JSONL，逐行校验、幂等恢复、缺失槽位单列——**只允许数据入口不同，其余链路完全共用**                       |
+| **评测引擎**      | 规则算子、代码测试、LLM Judge 可插拔；`required` / `optional` 语义分明                       |
+| **评测批次与历史重评** | 批次快照方案版本；重评新建批次，**历史结果只增不改**                                               |
+| **人工标注与失败归因** | `PENDING → CLAIMED → SUBMITTED → REVIEWED / RETURNED` 工作流，人工结论独立存储，不覆盖自动结论 |
+| **版本回归**      | 同实验内两个 Target 按 `(caseId, repeatIndex)` 配对，输出回归/改善/稳定/单侧缺失/技术失败            |
+| **发布门禁**      | 规则随方案版本冻结，结论 `FAIL / INCONCLUSIVE / PASS`，并列出违规 Run 与已满足规则                 |
+| **工程可靠性**     | 租约 + fencing、幂等三层、Outbox/Inbox、Redis + Lua 原子限流、可观测指标                      |
 
-### 3.1 前置要求
+---
 
-JDK 21 · Docker + Compose v2 · Python 3.11+ · Node.js ≥ 20.19
+## 系统架构
 
-### 3.2 准备环境变量（必须）
+```mermaid
+flowchart LR
+    subgraph Client["接入层"]
+        Web["Vue 3 控制台<br/>实验 · 报告 · 标注"]
+    end
+
+    subgraph Server["Java 21 · Spring Boot 3.5 · 模块化单体"]
+        direction TB
+        Rest["REST API<br/>15 个 Controller · 67 个端点"]
+        Core["9 个领域模块<br/>experiment · evaluation · trace<br/>annotation · report · dataset"]
+        Proto["Worker 协议 /internal/v1<br/>claim · heartbeat · event · complete"]
+    end
+
+    subgraph Worker["Python 3.11 · FastAPI Worker"]
+        direction TB
+        Poll["领取任务<br/>HTTP 轮询 / MQ 唤醒"]
+        Run["Runner<br/>Mock · CLI Agent"]
+        Eval["Evaluator<br/>规则 · Judge · 测试命令"]
+    end
+
+    MySQL[("MySQL 8<br/>28 张表")]
+    Redis[("Redis 7<br/>令牌桶")]
+    MQ[("RabbitMQ<br/>通知加速")]
+    MinIO[("MinIO<br/>Artifact")]
+
+    Web -->|"JSON + Idempotency-Key"| Rest
+    Rest --> Core
+    Core --> Proto
+    Core --> MySQL
+    Core --> MinIO
+    Core --> MQ
+    Proto -->|"租约 · 回执"| Poll
+    Poll -->|"事件 · 完成"| Proto
+    Poll --> Run
+    Run --> Eval
+    Rest -.->|"入口限流"| Redis
+    Eval -.->|"Judge 限流"| Redis
+    MQ -.->|"唤醒"| Poll
+```
+
+**三个刻意的取舍**
+
+- **模块化单体，不上微服务。** 9 个模块按 `com.repopilot.modules.*` 分包，只能经由 application 层协作，禁止跨模块读别人的表。当前规模下单进程的事务边界比服务边界更有价值——回归对比要 join、门禁要聚合、批次要一致，拆开只会把一致性变成分布式问题。
+- **Java 做状态机和一致性，Python 做执行与评测。** Agent 生态在 Python，而领取/租约/幂等/封口这些"不能错"的部分留在强类型、可穷举测试的一侧。两侧只通过 `docs/contracts/` 里的 OpenAPI 与 JSON Schema 通信。
+- **MySQL 作为唯一事实来源，MQ 只是加速器。** 消息丢了不影响正确性：轮询扫描能兜住遗漏。这样 MQ 故障时系统变慢，但不会变错。
+
+**技术栈**
+
+| 层次     | 技术                                                                         |
+| ------ | -------------------------------------------------------------------------- |
+| 后端     | Java 21 · Spring Boot 3.5.16 · MyBatis · Flyway · Spring AMQP · Micrometer |
+| 存储     | MySQL 8.0（业务事实）· Redis 7（限流令牌桶）· MinIO（Artifact）                           |
+| Worker | Python 3.11+ · FastAPI · pydantic-settings · pytest                        |
+| 前端     | Vue 3.5 · TypeScript · Vite · Element Plus · Pinia                         |
+| 基础设施   | Docker Compose（MySQL / RabbitMQ / MinIO / Redis）· GitHub Actions           |
+
+---
+
+## 一次实验的完整链路
+
+```mermaid
+flowchart TD
+    A["提交实验<br/>固定数据集版本 + 方案版本快照"] --> B["展开 Run 槽位<br/>样本 × Target × repeatCount"]
+    B --> C{"接入方式"}
+    C -->|在线| D["Worker 领取 → 执行 Agent → 上报轨迹"]
+    C -->|离线| E["导入 JSONL → 逐行校验 → 落库"]
+    D --> F["封口<br/>只接受唯一有效的 Attempt"]
+    E --> F
+    F --> G["生成评测 Job<br/>每个 Run × 每个算子"]
+    G --> H["Worker 评测<br/>规则 / Judge / 测试命令"]
+    H --> I["算子结论<br/>PASS · FAIL · INDETERMINATE · NOT_APPLICABLE"]
+    I --> J["聚合 Run 与实验的技术状态"]
+    I --> K["配对回归<br/>按 用例 × 重复次数 对齐两个 Target"]
+    K --> L["发布门禁<br/>FAIL / INCONCLUSIVE / PASS"]
+```
+
+注意两个状态是**分开**的：`Experiment.status` 只说明"平台把该跑的跑完了"，  
+质量好不好由门禁规则单独判定。截图里那条橙色提示说的就是这件事——  
+**实验 COMPLETED 不等于质量通过**。
+
+### Run 状态流转
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> PENDING: 生成槽位
+    PENDING --> QUEUED: 在线 · 待执行
+    PENDING --> EVALUATING: 离线 · 导入即评测
+    QUEUED --> RUNNING: Worker 领取（带租约）
+    RUNNING --> EVALUATING: 封口成功
+    EVALUATING --> COMPLETED: 必需 Job 全部终态
+    RUNNING --> FAILED: 技术失败
+    RUNNING --> TIMED_OUT: 硬截止
+    EVALUATING --> FAILED: 必需算子失败
+    PENDING --> CANCELLED
+    QUEUED --> CANCELLED
+    RUNNING --> CANCELLED
+    EVALUATING --> CANCELLED
+    COMPLETED --> [*]
+    FAILED --> [*]
+    TIMED_OUT --> [*]
+    CANCELLED --> [*]
+```
+
+状态机本身是**纯规则**（不查库、不依赖 Spring），可以穷举测试；  
+真正的并发安全不靠它，而靠数据库条件更新与租约校验。
+
+---
+
+## 设计深潜：为什么这么做
+
+### 1. 轨迹不是日志：事件、封口与完整性
+
+日志用于"人去看"，轨迹用于"机器去评"。所以每条事件都必须是可去重、可排序、可回溯的：
+
+| 字段            | 为什么必须有                    |
+| ------------- | ------------------------- |
+| `event_id`    | 全局唯一，重复上传直接忽略——这是幂等的支点    |
+| `sequence_no` | Worker 侧单调递增，乱序到达也能还原因果顺序 |
+| `occurred_at` | 毫秒精度 UTC，且与事件哈希口径一致       |
+| `payload`     | 结构化 JSON，供算子按路径取值         |
+
+**封口（seal）** 是这套设计的关键：Worker 在上传完全部事件、拿到逐项确认之后才调用 `/complete`；  
+完成事务写入 `completion_hash` 后，**不再接受任何新的业务事件**。  
+于是"评测输入"是确定的——不会出现"报告生成完之后又补进来一条工具调用"这种事。
+
+迟到事件不会被静默丢弃：重复的 `event_id` 走重放，新的迟到事件被拒绝并计数。  
+当轨迹只有事件清单、没有完整工具观测时，系统会标注 `EVENT_MANIFEST_ONLY`，  
+依赖工具证据的算子返回**不适用**而不是"通过"——截图中那条橙色提示就是这个语义。
+
+### 2. 异步执行：短事务 + 租约 + fencing
+
+Agent 一次执行可能几分钟，不可能用 HTTP 请求撑着，也不能持有数据库行锁等模型返回。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant A as Java API
+    participant DB as MySQL
+
+    W->>A: POST /internal/v1/runs/claim
+    A->>DB: 短事务：校验状态、重试预算、实验未取消
+    A->>DB: 创建 Attempt（attempt_no + 1，存 token 摘要，租约 60s）
+    A-->>W: attemptId / leaseToken / deadlineAt
+    Note over W: 事务已提交，执行发生在锁外
+    W->>A: POST /events（逐条 eventId + sequenceNo）
+    A->>DB: 唯一约束去重后追加
+    W->>A: POST /complete（封口摘要）
+    A->>DB: 校验 token 摘要 + 租约未过期 + active_attempt_id 匹配
+    alt 校验通过
+        A->>DB: 写 completion_hash、封口、投递评测 Job
+        A-->>W: 200 已封口
+    else 租约已被回收
+        A-->>W: 409 STALE_ATTEMPT（迟到回调不复活旧 Attempt）
+    end
+```
+
+三个细节值得单独说：
+
+- **校验用三个条件，不是一个。** 只比对 token 不够——回收器可能已经把 Run 交给新 Worker，  
+  所以还要 `active_attempt_id` 匹配、租约未过期。少任何一条，旧执行者都能覆盖新结果。
+- **Worker 的本机时钟不作数。** 有效期一律以数据库 UTC 为准，避免时钟漂移制造"合法的迟到"。
+- **续租不能延长硬截止。** 心跳延长的是租约，`deadline_at` 是天花板；否则一个卡死的 Agent 可以永远续命。
+
+### 3. 幂等：把"至少一次"收敛成"效果恰好一次"
+
+系统不承诺外部调用只发生一次（做不到），但承诺**状态只前进一次**。三层机制各管一段：
+
+| 层级  | 机制                       | 覆盖的故障                    |
+| --- | ------------------------ | ------------------------ |
+| 请求级 | `Idempotency-Key` + 请求摘要 | 客户端超时重发、网关重试；同键异正文返回 409 |
+| 事件级 | `event_id` 唯一约束          | 网络抖动导致的事件重复上传            |
+| 完成级 | `completion_hash`        | 完成回调重放；同摘要返回原回执，异摘要拒绝    |
+
+配合"不确定重试"的记账方式：连接断了但上游可能已经接受时，记录重复调用风险并把**所有尝试的成本**计入，  
+而不是假装只调用了一次。
+
+### 4. 并发控制：把锁的范围压到最小
+
+压测暴露了两个真实并发缺陷，都不是靠"加重试"解决的：
+
+**缺陷一：事件写入的间隙锁死锁。** 原实现先 `SELECT ... WHERE event_id IN (...) FOR UPDATE` 再插入。  
+REPEATABLE READ 下，对**尚不存在**的行加的是间隙锁，而 `event_id` 是单调递增的 ULID——  
+并发 Worker 的 ID 在唯一索引上必然相邻，间隙互相重叠，形成稳定复现的死锁。  
+修法是**去掉 `FOR UPDATE`**，改由唯一约束 `uk_trace_events_event_id` 承担幂等：  
+查不到就插、插不上就回查内容是否一致。幂等的真正保证是约束，不是那把读锁。
+
+**缺陷二：批次行的热点锁。** 批次状态更新原本排在 Job 批量插入之后，导致批次行锁被持有到事务结束；  
+而初始批次是所有 Run 封口都要碰的唯一热点行，8 个 Worker 并发时全部排在它上面。  
+修法是**在同一事务内把 `markRunning` 前移**：原子性不变（要么全成功要么全回滚），  
+但热点行的锁持有时间从"整批插入"缩短到"一条 UPDATE"。
+
+| 指标（8 并发 × 60 Run × 40 事件）  | 修复前              | 修复后                            |
+| -------------------------- | ---------------- | ------------------------------ |
+| 事件上传 500 错误                | 每次必现             | **0**                          |
+| InnoDB `lock_deadlocks` 增量 | 每轮必现             | **0**（16 并发 × 120 Run：95 → 95） |
+| `run.execute` P50 / P95    | 193.8 / 381.4 ms | **119.4 / 177.7 ms**           |
+
+死锁在并发数据库里是正常现象，应用必须能恢复，所以仍有 `DeadlockRetry`（指数退避 + 抖动，接入四条写路径）。  
+但它的判定很窄：只认死锁与锁等待类异常，  
+**唯一键冲突、连接故障、业务异常一律不重试**——把 bug 包进重试里，只会让它变成"偶发问题"。
+
+### 5. 消息：Outbox + 按 ID 原子抢占，MQ 只是加速器
+
+- 业务状态变更与 Outbox 记录**同一事务**写入，发布器用短事务**批量**领取（`SKIP LOCKED`
+  一次领出最多 100 条，共用租约与 claimToken）+ publisher confirms，确认成功且未被退回才标记 `PUBLISHED`。
+  发布器内部是单长连接 + 单 confirm 通道（懒创建、断线重建），不再每条消息建一个 channel。
+- 消费者**不写任何去重表**。它把消息里的 `(kind, id)` 解析出来，交给执行线程去打
+  `POST /internal/v1/work/claim-one`：一条带全部条件的 UPDATE
+  （状态、退避到点、无活跃租约、重试预算、能力匹配）决定谁赢，**影响行数 1 是赢家、0 是输家**。
+  抢到返回 200，抢不到统一 409 `NOT_CLAIMABLE`。
+- **去重位置从"消息入口"挪到"副作用入口"**，这是这一版最重要的改动。
+  V1 靠 `inbox(consumer_name, event_id)` 唯一键在消息入口挡重复；但"消息见过"只是
+  "副作用没发生"的代理指标，而真正的副作用入口是抢占。挪过去之后，一张表、每条消息一次
+  HTTP 往返、以及"登记失败就让唤醒变成待重试"的耦合都消失了。
+- 消费失败只在两种结局之间选：**可重试**（后端抖了）直接 ACK 并交给数据库退避
+  （`next_retry_at`，5s/30s/120s，重投由巡逻任务重新写事件）；**不可重试**（契约错误）
+  `basic_reject(requeue=False)` 进 DLQ。broker 侧不再有 TTL 等待队列，
+  因此不存在"消息在队列里睡着"这种状态。
+- 消费成功 ≠ Agent 成功：长执行由数据库 Attempt 承接，不把 MQ 消息挂在未确认状态等模型返回。
+
+### 5.1 队列拓扑：两层，退避在数据库里
+
+业务交换机（`repopilot.events`，topic）+ 每类事件一个业务队列，全部配 DLX 指向
+`repopilot.events.dlx`，死信进 `repopilot.events.dlq`。就这些。
+
+退避**不靠 broker**，靠 `evaluation_runs.next_retry_at` / `evaluation_jobs.next_retry_at`：
+同一条记录到点了就由巡逻任务重新写一次 `*_ready` 事件，走与首次投递**完全相同**的路径。
+好处是"现在该不该重试"只有一个答案，且它在业务表里——查库就能看到，
+不会被"消息到底在哪个队列里睡着"这种问题困住。
+
+### 6. 限流：Redis + Lua 原子令牌桶
+
+限流保护的是**依赖容量**，不参与任何状态判定。三条硬约束决定了实现方式：
+
+1. **状态必须共享。** 进程内计数器在扩容后立刻失效，而且"每实例 N 次"等于"总量 N × 实例数"，是伪限流。
+2. **判定必须原子。** 补令牌 → 判断 → 扣减 → 写回必须在 Lua 内一次完成；应用侧 `GET` + `SET` 在并发下必然超额。
+3. **依赖故障不得污染业务结论。** 429（超限）与 503（依赖故障）严格区分；被限流的模型调用是可重试技术错误，  
+   **不得记成质量 FAIL，也不得产出分数**。
+
+两层接入点，两种故障策略：
+
+| 接入点                | 桶                                   | 故障策略          | 理由                                               |
+| ------------------ | ----------------------------------- | ------------- | ------------------------------------------------ |
+| Java API 写入 / 批量入口 | 30 容量 · 0.5 个/秒；批量 5 容量 · 0.05 个/秒  | `FAIL_OPEN`   | API 可用性优先；但明确"不限流 + unavailable 指标"，**不退化为本地计数** |
+| Python Judge 模型调用  | 10 容量 · 0.2 个/秒，维度 `PROVIDER_MODEL` | `FAIL_CLOSED` | 打满上游配额是**不可逆**的损失，宁可本次失败并可重试                     |
+
+阈值全部来自配置，业务代码里没有任何数字；Key 里带环境段，多环境共用一台 Redis 时不会互相吃额度。
+
+### 7. 存储：为什么单库就够
+
+- `trace_events.payload_json` 用 JSON 列存；主查询走 `(run_id, occurred_at, id)` 与 `(run_attempt_id, sequence_no, id)` 索引，  
+  回放和算子取值都不需要全表扫描。报告要 join、门禁要聚合，关系库比文档库更合适。
+- 设计容量按万级 Run、百万级事件估算；压测目前只覆盖到 120 Run / 4800 事件，这个量级下列存没有收益。
+- 文档里的原则是**只有 MySQL 成为明确瓶颈后才讨论列存**；业务数据也不做 Redis 缓存——  
+  Redis 只存限流令牌桶，不承担读缓存职责（缓存一致性不会因为"顺手用了 Redis"就自动解决）。
+
+字段的唯一来源是一份字典 `docs/contracts/database-schema.json`：改字段先改字典，再生成实体；
+`tools/gen_java_from_dict.py --check` 在 CI 里逐字节比对实体与 Mapper，防止两边漂移。
+
+**没有物理外键**：业务表之间只有逻辑关联（`run_id`、`batch_id`、`experiment_id` 等字段 + 索引），
+引用完整性由应用层在写入入口显式校验（父实体存在、状态允许、跨归属拒绝）。
+去掉外键不是为了省事——InnoDB 在插入子行时会先给被引用行加共享锁，
+高并发下这把锁会参与锁升级，是间歇性死锁的常见源头；
+而"父行是否存在"本来就该由业务规则判定，数据库只能判"这一行在不在"。
+V8 迁移删掉了 V1~V7 建立的 47 条外键，**关联列上的索引全部保留**，
+`SchemaDictionaryIT` 用真实库断言"整库 0 条外键"且"每条逻辑关联仍有前缀索引"。
+唯一索引与 CHECK 保留在数据库里：它们防的是并发撞同一行，应用层很难无锁判定。
+
+> 这一节只保留结论和理由。每条设计的完整论证、反例与验收方式在  
+> [`docs/architecture/`](docs/architecture) 与 [`docs/modules/`](docs/modules) 里，包括失败场景清单与对应测试。
+
+
+## 界面
+
+系统截图来自本机真实运行的完整链路（Mock Runner，输出带 `mock=true` 标记，不是真实模型效果）。
+
+| 实验列表 | 实验详情：批次与 Run |
+| ---- | ------------ |
+| 实验列表 | 实验详情         |
+
+**实验详情**里能看到"历史重评"的样子：初始批次 24 Run / 96 Job，重评批次 6 Run / 30 Job，  
+再一个覆盖可评测 Run 的批次 21 Run / 105 Job——三个批次的方案版本各不相同，历史结果原样保留。
+
+### Run 执行证据：轨迹回放
+
+![Run 轨迹](docs/assets/screenshots/03-run-trace.png)
+
+**Run 详情**把"执行"和"评测"放在同一页：顶部是运行元信息（结果、封口时间、Trace 事件数）与轨迹完整性，  
+中间是执行尝试（Worker、租约、硬截止）和可展开的轨迹时间线，底部是按批次分组的评测任务。
+
+### 人工标注与失败归因
+
+![人工标注](docs/assets/screenshots/05-annotations.png)
+
+标注页同时展示**自动结论**与**人工结论**两列：自动判 `INDETERMINATE` 的 Run 被人工改判 `FAIL`，  
+并给出归因分类，两者并列而不是互相覆盖。
+
+---
+
+## 快速开始
+
+需要 JDK 21、Docker + Compose v2、Python 3.11+、Node.js ≥ 20.19。
+
+### 1. 基础设施
 
 ```bash
-cp .env.example .env      # .env 已被 .gitignore 忽略，禁止提交
-```
-
-### 3.3 启动基础设施
-
-```bash
+cp .env.example .env
 docker compose --env-file .env -f deploy/docker-compose.yml up -d
-docker compose --env-file .env -f deploy/docker-compose.yml ps
 ```
 
-预期四个服务均为 `healthy`：
+| 服务       | 地址                                               |
+| -------- | ------------------------------------------------ |
+| MySQL 8  | `127.0.0.1:13306`，库 `repopilot`                  |
+| RabbitMQ | `127.0.0.1:5672`，管理台 <http://127.0.0.1:15672>    |
+| MinIO    | API `127.0.0.1:9000`，控制台 <http://127.0.0.1:9001> |
+| Redis 7  | `127.0.0.1:16379`                                |
 
-| 服务 | 地址 |
-| --- | --- |
-| MySQL 8 | `127.0.0.1:13306`，库 `repopilot` |
-| RabbitMQ | `127.0.0.1:5672`，管理台 <http://127.0.0.1:15672> |
-| MinIO | API `127.0.0.1:9000`，控制台 <http://127.0.0.1:9001> |
-| Redis（预留） | `127.0.0.1:16379` |
+> 没有 Docker 的机器可以用 `./tools/it-mysql.sh start` 起一个隔离的本地 MySQL 8（只监听回环、独立数据目录）。
 
-> Docker 不可用的机器：可用 `tools/it-mysql.sh` 起一个**隔离的本地 MySQL 8**（只监听回环、
-> 独立数据目录），见 [§4.2](#42-后端集成测试需真实-mysql)。
-
-### 3.4 启动后端（8080）
+### 2. 后端（8080）
 
 ```bash
 cd repopilot-server
+set -a && source ../.env && set +a          # 注入 MYSQL_* / RABBITMQ_* / REDIS_*（Windows 用 IDE 或手动 export）
 REPOPILOT_WORKER_TOKEN=local-demo-token ./mvnw spring-boot:run
 ```
 
-- 业务健康检查：<http://127.0.0.1:8080/api/health>（含 MySQL / RabbitMQ / Flyway 真实探测）
-- 运维健康端点：<http://127.0.0.1:8080/actuator/health>
-- 首次启动时 Flyway 执行 V1~V7，创建 **28 张业务表**
-- **`REPOPILOT_WORKER_TOKEN` 必须显式设置**：留空时 `/internal/v1` 全部返回 401，
-  Worker 无法领取任务。这是刻意的默认拒绝，不是缺陷。
+首次启动由 Flyway 建 28 张表；健康检查 <http://127.0.0.1:8080/api/health>（真实探测 MySQL / RabbitMQ / Flyway）。
 
-数据库连接变量名是 **`MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_DATABASE` / `MYSQL_USER` / `MYSQL_PASSWORD`**
-（不是 `DB_*`；写错会得到 `Access denied`，因为值会落回默认值而不是报"变量未设置"）。
-凭据从根目录 `.env` 取，本机演示可用 `eval "$(./tools/it-mysql.sh env)"` 注入。
+> `REPOPILOT_WORKER_TOKEN` 必须显式设置。留空时 `/internal/v1` 全部 401，Worker 领不到任务——  
+> 这是刻意的默认拒绝，不是缺陷。
 
-### 3.5 启动 Worker（8000）
+### 3. Worker（8000）
 
 ```bash
 cd repopilot-worker
-python -m venv .venv
-. .venv/Scripts/activate          # Linux/macOS: source .venv/bin/activate
+python -m venv .venv && . .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
 cp .env.example .env
-# 关键三项：后端地址、Worker 凭证（与后端一致）、Runner 用Mock
 WORKER_SERVER_BASE_URL=http://127.0.0.1:8080 \
 WORKER_TOKEN=local-demo-token \
-WORKER_CAPABILITIES=RUN:MOCK,EVAL:output.non_empty,EVAL:answer.exact_match,EVAL:trace.tool_error,EVAL:cost.budget \
+WORKER_CAPABILITIES=RUN:MOCK,EVAL:output.non_empty,EVAL:answer.exact_match,EVAL:trace.tool_error,EVAL:cost.budget,EVAL:judge.rubric \
+WORKER_JUDGE_PROVIDER=stub \
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-- 健康检查：<http://127.0.0.1:8000/health>，接口文档：<http://127.0.0.1:8000/docs>
-- 默认**不自动轮询**（`WORKER_AUTOSTART=false`）：演示与测试用 `POST /worker/run-once` 显式触发。
-  需要常驻Worker 时设 `WORKER_AUTOSTART=true`。
+默认不自动轮询（`WORKER_AUTOSTART=false`），演示时用 `POST /worker/run-once` 显式触发，一轮一个任务，便于观察状态推进。
 
-### 3.6 启动前端（5173）
+### 4. 前端（5173）
 
 ```bash
 cd repopilot-web
@@ -209,16 +439,13 @@ npm install
 npm run dev
 ```
 
-打开 <http://127.0.0.1:5173>。页面只展示**真实接口返回**，后端未启动时明确显示「后端不可达」，
-不展示任何模拟数据。
+页面只渲染真实接口返回的数据；后端不可达时显示"后端不可达"，不展示任何模拟数据。
 
-### 3.7 跑通业务闭环（只依赖 curl）
+### 5. 用 curl 跑通闭环
 
-5 个演示脚本按页面操作顺序调用真实接口，**每次运行带随机后缀，可对同一个库重复执行**。
-先启动后端与 Worker（3.4 / 3.5），再依次执行：
+5 个脚本按页面操作顺序调用真实接口，每次运行带随机后缀，可以对同一个库重复执行：
 
 ```bash
-cd /d/0project/RepoPilot        # 脚本在仓库根目录
 BASE=http://127.0.0.1:8080/api/v1 WORKER_TOKEN=local-demo-token bash tools/demo-task-003.sh
 BASE=http://127.0.0.1:8080/api/v1 WORKER_TOKEN=local-demo-token bash tools/demo-task-004.sh
 BASE=http://127.0.0.1:8080/api/v1 WORKER_TOKEN=local-demo-token bash tools/demo-task-005.sh
@@ -226,202 +453,113 @@ BASE=http://127.0.0.1:8080/api/v1 WORKER_TOKEN=local-demo-token bash tools/demo-
 BASE=http://127.0.0.1:8080/api/v1 WORKER_TOKEN=local-demo-token bash tools/demo-task-007.sh
 ```
 
-| 脚本 | 打通什么 | 对应页面 |
-| --- | --- | --- |
-| `demo-task-003.sh` | Agent / 数据集 / 评测算子 / 方案版本的创建、发布、归档、JSONL 导入 | Agent、数据集、方案页 |
-| `demo-task-004.sh` | 实验提交 → Run 槽位 → Worker 领取（租约）→ 事件上报 → 封口 → 待评测 Job | 实验详情、Run 详情 |
-| `demo-task-005.sh` | 离线 JSONL 导入：逐行回执、幂等恢复、缺失槽位 | 导入页|
-| `demo-task-006.sh` | 统一 Trace 查询与回放：签名游标分页、尝试隔离、证据跳转 | Run 详情回放面板 |
-| `demo-task-007.sh` | 评测闭环：Job 领取 → 提交结论（verdict/score/evidence）→ 状态机收口；非法提交被拒；重评新建批次 | 评测批次、评测任务 |
+| 脚本                 | 打通的链路                                              |
+| ------------------ | -------------------------------------------------- |
+| `demo-task-003.sh` | Agent / 数据集 / 算子 / 方案版本的创建、发布、归档与 JSONL 导入         |
+| `demo-task-004.sh` | 实验提交 → Run 槽位 → Worker 领取（租约）→ 事件上报 → 封口 → 待评测 Job |
+| `demo-task-005.sh` | 离线导入：逐行回执、幂等恢复、缺失槽位                                |
+| `demo-task-006.sh` | Trace 查询与回放：签名游标分页、Attempt 隔离、证据跳转                 |
+| `demo-task-007.sh` | 评测闭环：领取 → 提交结论 → 状态机收口 → 重评新建批次                    |
 
-TASK-008~012 的能力（真实 CLI Runner、Judge、标注、报告、消息可靠性）由集成测试覆盖，
-对应可复现命令见 [§4](#4-测试)。
+---
 
-### 3.8 停止
+## 项目结构
 
-```bash
-# 应用：各终端 Ctrl+C（后端已启用 graceful shutdown）
-docker compose --env-file .env -f deploy/docker-compose.yml down      # 保留数据卷
-docker compose --env-file .env -f deploy/docker-compose.yml down -v    # 连数据一起清除（谨慎）
+```
+RepoPilot/
+├── repopilot-server/                 # Java 21 · Spring Boot：状态、数据与对外契约
+│   └── src/main/
+│       ├── java/com/repopilot/
+│       │   ├── common/               # 状态机、幂等、租约、Outbox/Inbox、限流、游标、存储
+│       │   └── modules/              # 9 个业务模块，只能经 application 层协作
+│       └── resources/db/migration/   # Flyway V1~V7，28 张表
+├── repopilot-worker/                 # Python · FastAPI：执行 Agent、跑评测算子
+│   ├── app/runner/                   # Mock / CLI Agent Runner
+│   ├── app/evaluator/                # 规则、轨迹、测试命令、LLM Judge
+│   └── tests/                        # pytest（含真实 Redis / RabbitMQ 用例）
+├── repopilot-web/                    # Vue 3 · TS · Vite：13 个业务页面
+├── deploy/                           # docker-compose（MySQL / RabbitMQ / MinIO / Redis）
+├── docs/                             # 设计基线：架构 / 模块 / 契约 / 交付报告
+│   ├── architecture/                 # 领域模型、可靠性、可观测性
+│   ├── modules/                      # 各模块的取舍与边界
+│   ├── contracts/                    # database-schema.json + 8 份 OpenAPI + JSON Schema
+│   └── reviews/                      # 每个任务的交付报告（含压测原始数据）
+├── examples/                         # 规范化 JSONL / 事件样例
+├── tools/                            # 演示脚本、设计自检、MySQL 隔离实例
+└── .github/workflows/ci.yml          # 5 个 job：设计字典 + 后端双版本 + Worker + Web
 ```
 
 ---
 
-## 4. 测试
+## 测试与 CI
 
-**下表全部为本机实跑数字**，非估算。命令与前提逐条列出，可直接复现。
+所有数字都是本机与 CI 实跑结果，不是估算。
 
-| 范围 | 命令 | 实测结果 |
-| --- | --- | --- |
-| 后端单元测试 | `cd repopilot-server && ./mvnw test` | **79 run / 0 失败 / 0 错误 / 4 跳过** |
-| 后端集成测试（26 个 IT 类） | 见 [§4.2](#42-后端集成测试需真实-mysql) | **217 run / 0 失败 / 0 错误 / 1 跳过** |
-| Worker | `cd repopilot-worker && pytest` | **169 passed / 4 skipped**（116.5 s） |
-| 前端类型检查 | `cd repopilot-web && npm run type-check` | **通过**（vue-tsc 无错误） |
-| 前端生产构建 | `cd repopilot-web && npx vite build --emptyOutDir=false` | **通过**（24.4 s；主 chunk 1 104.75 kB / gzip 366.72 kB，业务页2~25 kB 按需切分） |
-| 设计一致性自检 | `python tools/verify_design.py` | **PASS · 1278 checks / 28 tables** |
-| 压测 | 见 [§4.3](#43-压测复现) | 8并发×60Run 与 16并发×120Run 两档全绿，零死锁 |
+| 范围                                  | 命令                                  | 结果                          |
+| ----------------------------------- | ----------------------------------- | --------------------------- |
+| 后端单元测试                              | `./mvnw test`                       | **114 通过 / 0 失败 / 0 跳过**    |
+| 后端集成测试（真实 MySQL / RabbitMQ / Redis） | `./mvnw verify`                     | **266 通过 / 0 失败 / 0 跳过**    |
+| Worker（含真实 Redis / RabbitMQ）        | `pytest -q`                         | **281 passed / 4 skipped**  |
+| 前端类型检查 + 构建                         | `npm run type-check` · `vite build` | **通过**                      |
+| 设计一致性自检                             | `python tools/verify_design.py`     | **PASS · 1295 项检查 / 28 张表** |
 
-### 4.1 跳过的 5 个用例是什么（不掩盖）
+**CI 与本地数字完全一致**（114 / 266 / 281+4），说明本地跑的不是"只有本机能过"的路径。  
+集成测试不使用 H2，必须在真实 MySQL 上跑；`RateLimitIT` 在 CI 里是真实执行而非跳过。
 
-| 跳过数 | 用例 | 原因 | 核实方式 |
-| --- | --- | --- | --- |
-| 1 | `ApiHealthIT.readinessShouldBeUpWhenEveryDependencyIsAvailable` | 由 `@EnabledIfEnvironmentVariable(REPOPILOT_IT_REQUIRE_ALL_UP)` 门控；本机 `application-it.yml` 未配 `spring.rabbitmq`，Spring 用默认 guest/guest，与容器凭据不符 | 按 CI 方式带 `SPRING_RABBITMQ_*` + `REPOPILOT_IT_REQUIRE_ALL_UP=true` 实跑 → **4 run / 0 跳过 / readiness 200** |
-| 4 | `repopilot-worker` `test_cli_runner_smoke.py` | 真实 CLI冒烟会**产生真实费用**，需显式开启 | 代码中以显式开关跳过，不是失败 |
-| 4 | 后端单元测试 | 依赖本机 Docker 的容器级集成场景 | — |
+4 条跳过全部是**会产生真实费用的 CLI 冒烟测试**，需要显式开启凭据才会运行——  
+跳过会出现在报告里，不会伪装成"已验证"。
 
-**没有为了让 CI 变绿而删测试、放宽断言或增加无理由跳过。**
+CI 的 5 个 job：
 
-### 4.2 后端集成测试（需真实 MySQL）
+| job              | 内容                                     |
+| ---------------- | -------------------------------------- |
+| 设计字典自检           | 静态规则 + 检查器自测 + 迁移/实体/Mapper 与字典一致性     |
+| 后端（MySQL 8.0）    | 单元 + 集成 + 打包，**0 跳过**                  |
+| 后端（MySQL 8.0.36） | 同上，验证跨小版本行为一致                          |
+| Worker           | pytest，含真实 broker 的退避/死信链路与真实 Redis 限流 |
+| Web              | 类型检查 + 生产构建                            |
 
-集成测试**不使用 H2**，必须在真实 MySQL 8 上跑。
+> 第一次 CI 真跑时 Worker job 红了 22 条用例（14 failed / 8 errors）：测试假定 AMQP 拓扑已存在，  
+> 而干净的 broker 里没人声明过。修复不是跳过用例，而是在 pytest 前显式执行  
+> `tools/task013_broker.py declare-topology`。
 
-```bash
-# 方式A：Docker 起 MySQL（与CI 一致）
-docker compose --env-file .env -f deploy/docker-compose.yml up -d mysql
 
-# 方式 B：本机隔离实例（Docker 不可用时）
-./tools/it-mysql.sh start
-eval "$(./tools/it-mysql.sh env)"       # 导出集成测试所需环境变量
-```
-
-然后：
-
-```bash
-cd repopilot-server
-export JAVA_HOME=/path/to/jdk21
-set -a && source ../.env && set +a
-eval "$(../tools/it-mysql.sh env)"
-./mvnw verify                            # 单元 + 集成
-```
-
-只跑单个 IT 类：`-Dit.test=MessagingReliabilityIT -DfailIfNoSpecifiedTests=false`
-
-> 改了 `src/main` 代码必须先 `./mvnw test-compile`——failsafe 不会自动重新编译，
-> 会拿旧class 跑出"改了没生效"的假象。
-
-### 4.3 压测复现
-
-```bash
-cd repopilot-server
-eval "$(../tools/it-mysql.sh env)"
-./mvnw -o test-compile
-./mvnw -o failsafe:integration-test -Dit.test=PerformanceBaselineIT
-
-# 加压
-./mvnw -o failsafe:integration-test -Dit.test=PerformanceBaselineIT \
-  -Drepopilot.perf.concurrency=16 -Drepopilot.perf.runs=120
-```
-
-结果落盘在 `repopilot-server/target/perf/*.json`（含硬件、参数、各阶段分位、原始样本）。
-Mock Runner 是**零延迟纯 CPU** 实现，所以端到端耗时**就是**平台开销，不需要估算或扣减。
-
-同条件对照（8 并发 × 60 Run × 40 事件）的实测结果：
-
-| 指标 | 修复前 | 修复后 |
-| --- | --- | --- |
-| 事件上传 500 错误 | 每次必现 | **0** |
-| InnoDB `lock_deadlocks` 增量 | 每次压测必然发生 | **0**（16 并发 × 120 Run 一轮：95 → 95） |
-| `run.execute` P50 / P95 / max | 193.8 / 381.4 / 408.5 ms | 119.4 / 177.7 / 203.5 ms |
-| 实验提交 | 338 ms | 134 ms |
-| 并发执行 | 2131 ms | 1311 ms |
-| 并发评测 | 665 ms | 462 ms |
-
-完整方法、根因、慢查询分析与原始数据见
-[`docs/reviews/task-012-delivery.md`](./docs/reviews/task-012-delivery.md)。
-
-> 压测类**刻意不挂在常规 verify 路径**上，且**不对性能数字做断言**——
-> CI 机器性能不稳定，把毫秒数写成断言只会制造 flaky；断言只针对正确性。
-
-### 4.4 集成测试覆盖概览
-
-| 领域 | IT 类 | 规模 |
-| --- | --- | --- |
-| 契约与持久化 | `SchemaDictionaryIT` `SchemaMigrationIT` `PersistenceMappingIT` `EnumDictionaryIT` `ConstraintIT` | 34 |
-| 配置类API | `AgentApiIT` `DatasetApiIT` `DatasetImportIT` `PlanApiIT` `ArtifactAccessIT` | 46 |
-| 在线执行 | `ExecutionFlowIT` `ExecutionConcurrencyIT` `ConcurrencyIT` | 24 |
-| 离线导入 | `OfflineImportIT` | 18 |
-| Trace 查询 | `TraceQueryIT` | 10 |
-| 评测引擎 | `EvaluationEngineIT` | 17 |
-| 标注与报告 | `AnnotationWorkflowIT` `ReportAggregationIT` | 42 |
-| 消息可靠性 | `MessagingReliabilityIT` | 13 |
-| 并发与重试 | `DeadlockRetryIT` | 8 |
-| 压测 | `PerformanceBaselineIT` | 1 |
-| 健康检查 | `ApiHealthIT` | 4 |
 
 ---
 
-## 5. 关键设计说明
+## 已知限制
 
-- **模块化单体**：单进程按 `com.repopilot.modules.*` 分包，模块间只通过 application 层协作，
-  禁止跨模块访问他人 Mapper/表；不引入 Spring Cloud、微服务、Kafka、ClickHouse。
-- **统一响应**：所有接口（含异常）返回 `{code, message, data, errors, requestId, timestamp}`，
-  `code` 为稳定字符串；`X-Request-Id` 透传或生成，同时写入 MDC 与响应头。
-- **健康检查不造假**：MySQL 走真实连接探测、RabbitMQ 真实建连、Flyway 读取迁移状态；
-  Redis 未接入时显式返回 `UNKNOWN` 并注明原因，而不是伪造 `UP`。
-- **两条铁律的可靠性设计**（`docs/architecture/06-reliability-design.md`）：
-  领取在短事务内完成、**不持锁跨网络**；确认回写必须 `claim_token_hash` 匹配**且**租约未过期
-  （fencing），防止失效发布器误标已发布导致永久不重发；confirm 超时按**可重试**处理
-  （`uncertain`），由 inbox 去重兜住重复投递。
-- **字段唯一来源**：`docs/contracts/database-schema.json`。改字段先改它，再生成迁移与文档；
-  已发布迁移由 `migrations.lock.json` 冻结，只新增不修改。
-- **凭据管理**：密码只来自 `.env`；配置不写死密码；Compose 关键变量缺失即失败；
-  `/internal/v1` 无凭证一律 401。
-- **前端不造数据**：只展示真实接口返回；等待中的实验显示用户可理解的语言，
-  不暴露 Outbox / 队列等内部概念。
-- **压测发现的并发缺陷按根因修，不靠重试掩盖**：间隙锁死锁的修法是去掉 `FOR UPDATE`、
-  由唯一约束承担幂等，而不是调索引或加重试；`DeadlockRetry` 只认死锁/锁等待类异常，
-  **唯一键冲突、连接故障、业务异常一律不重试**。
+不掩盖边界，这些是当前版本真实的状态：
+
+| # | 限制                     | 说明                                                                  |
+| - | ---------------------- | ------------------------------------------------------------------- |
+| 1 | **未接入真实用户鉴权**          | 演示环境操作者身份由服务端固定，页面上的操作记在同一个 `operator` 名下；接入登录后需改为按账号记录             |
+| 2 | **Worker 默认走 HTTP 轮询** | RabbitMQ 消费默认关闭（`WORKER_RABBITMQ_ENABLED=false`）；消息只是加速器，轮询能完整工作    |
+| 3 | **真实 Judge 未纳入 CI**    | CI 用 `stub` Judge（结果带 `provider=stub` 标记）；真实模型调用需要外部 CLI 凭据与费用      |
+| 4 | **压测规模有限**             | 单机、60~~120 Run、2400~~4800 事件，20~30 秒；不覆盖长时内存增长与连接池耗尽                |
+| 5 | **跨实验比较不在 V1 范围**      | 只支持同一实验内两个 Target 的受控对比；跨实验会返回不可比原因                                 |
+| 6 | **Redis 仅用于限流**        | 未做查询缓存；`/api/health` 里 Redis 状态为限流链路探测，不代表业务依赖                      |
+| 7 | **前端主包偏大**             | Element Plus 全量引入，主 chunk 约 1.1 MB / gzip 367 kB；业务页已按路由切分（2~25 kB） |
 
 ---
 
-## 6. 已知限制（不掩盖）
+## 文档
 
-### 6.1 尚未验证 / 未接入
+设计基线是仓库的一部分，代码与文档不一致会被自检脚本拦下（完整索引见 [`docs/README.md`](docs/README.md)）：
 
-| # | 项| 说明 |
-| --- | --- | --- |
-| 1 | **真实 RabbitMQ 端到端发布未验证** | `MessagingReliabilityIT` 用故障注入替身（`FaultInjectingEventPublisher`）覆盖 confirm 超时、mandatory 回退、不可用等分支；真实 broker 的确认延迟与背压未纳入压测 |
-| 2 | **Worker 尚未订阅 RabbitMQ** | 通知接口"可被唤醒"但尚未"被使用"；当前 Worker 用 HTTP 轮询（`WORKER_POLL_INTERVAL`） |
-| 3 | **RabbitMQ 拓扑未声明** | 无预建 exchange/queue/binding；无自动 DLQ；未接告警平台 |
-| 4 | **Outbox/Inbox 无自动清理** | 需按 `docs/modules/messaging-reliability.md` §9 的保留策略手工归档 |
-| 5 | **Outbox 无对外 API** | 人工重投递目前走运维接口，无产品化页面 |
-| 6 | **单发布器吞吐** | 每条消息一个独立 channel + 串行 confirm，未做批量 confirm |
-| 7 | **真实模型/LLM 调用未纳入验证** | Judge 走可注入的 LLM 接口，默认实现无外部凭据；真实 CLI Runner 冒烟测试默认跳过（会产生真实费用） |
-| 8 | **Redis 仅编排实例** | Java侧未接入客户端，`/api/health` 中该组件固定为 `UNKNOWN`（预期行为） |
+- [`docs/00-product-scope.md`](docs/00-product-scope.md)：产品范围与不做什么
+- [`docs/architecture/`](docs/architecture)：系统总览、领域模型、可观测性、可靠性设计
+- [`docs/modules/`](docs/modules)：在线/离线评测、轨迹管道、评测引擎、标注、报告与门禁、限流
+- [`docs/contracts/`](docs/contracts)：数据库字典 + OpenAPI + JSON Schema
+- [`docs/reviews/`](docs/reviews)：每个任务的交付报告、契约差异、实测数据
+- [`docs/01-local-development.md`](docs/01-local-development.md)：本地运行与排障 Runbook
 
-### 6.2 性能结论的适用边界
+关键设计文档：
 
-| # | 限制 |
-| --- | --- |
-| 1 | **数据量小**：60~120 Run、2 400~4 800 事件。深页退化与索引选择性变化在 10 万+ 行时才显现，本次测不到 |
-| 2 | **单机同机**：MySQL、JVM、压测代码在同一台机器上竞争 CPU，绝对数字不能外推到分离部署 |
-| 3 | **短时压测**：单轮 20~30 s，不覆盖内存增长、连接池耗尽、GC 累积等长时行为 |
-| 4 | **P95/max 样本量小**：`run.execute` 只有 60~120 个样本，P99 无统计意义故未列出 |
-| 5 | **吞吐拐点未精确定位**：只测了 8 与 16 两点，中间地带未采样（并发翻倍而吞吐下降，说明已过拐点） |
-| 6 | **死锁修复依赖 `event_id` 唯一约束**：若未来去掉该约束，幂等会失效，届时需重新设计 |
-
-### 6.3 其他
-
-- 前端 Element Plus 采用全量引入，主 chunk 约 1.1 MB / gzip 367 kB；
-  业务页已按路由切分（2~25 kB），主包后续可做 manualChunks 优化。
-- MinIO 健康检查默认 `mc ready local`，可用 `MINIO_HEALTHCHECK` 覆盖为 HTTP 探活，
-  做法见 [`deploy/README.md`](./deploy/README.md)。
-
----
-
-## 7. 文档
-
-- [`AGENTS.md`](./AGENTS.md)：项目级开发约束（权威顺序、架构红线、命令、交付要求）
-- [`docs/README.md`](./docs/README.md)：**设计基线索引**（架构 / 模块 / 契约 / 评审 / 交付报告）
-- [`docs/01-local-development.md`](./docs/01-local-development.md)：环境搭建、启动顺序、排障
-- [`docs/development-guide.md`](./docs/development-guide.md)：测试层级、CI、配置、备份、性能规范
-- [`deploy/README.md`](./deploy/README.md)：基础设施端口、健康检查、持久化与重置
-- [`docs/modules/messaging-reliability.md`](./docs/modules/messaging-reliability.md)：Outbox/Inbox 运维手册
-- [`docs/reviews/task-012-delivery.md`](./docs/reviews/task-012-delivery.md)：压测方法、瓶颈根因与优化对照（最新）
-
-各 TASK 的实施交付报告（实际文件、契约差异、命令、测试数量、已知问题）在
-[`docs/reviews/task-003-delivery.md`](./docs/reviews/task-003-delivery.md) ~
-[`docs/reviews/task-012-delivery.md`](./docs/reviews/task-012-delivery.md)。
-压测原始数据在 `docs/reviews/perf/`。
-
-设计包自检：`python tools/verify_design.py`（依赖见 `tools/requirements-design.txt`）。
+| 主题                | 文档                                                                     |
+| ----------------- | ---------------------------------------------------------------------- |
+| 状态机、租约、fencing、重试 | [06-reliability-design.md](docs/architecture/06-reliability-design.md) |
+| 评测引擎与算子语义         | [evaluation-engine.md](docs/modules/evaluation-engine.md)              |
+| 配对回归与门禁           | [experiment-analysis.md](docs/modules/experiment-analysis.md)          |
+| 分布式限流             | [rate-limiting.md](docs/modules/rate-limiting.md)                      |
+| Outbox / Inbox 运维 | [messaging-reliability.md](docs/modules/messaging-reliability.md)      |

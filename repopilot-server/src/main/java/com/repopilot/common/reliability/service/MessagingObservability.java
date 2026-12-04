@@ -22,17 +22,21 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <caption>指标归属</caption>
  *   <tr><th>指标</th><th>位置</th></tr>
  *   <tr><td>Outbox 待发布数 / 最老年龄 / 发布失败数</td><td>{@link OutboxScheduler}</td></tr>
- *   <tr><td>消费成功 / 失败 / 重试 / 死信计数</td><td>{@link ConsumerMetrics}（消费者上报）</td></tr>
- *   <tr><td>Inbox 重复命中数</td><td>{@link InboxMetrics}</td></tr>
+ *   <tr><td>消费成功 / 失败 / 死信 / 背压计数</td><td>{@link ConsumerMetrics}（消费者上报）</td></tr>
  *   <tr><td>清理处理量 / 失败数</td><td>{@link RetentionService}</td></tr>
  *   <tr><td><b>消费者处理延迟 / 积压 / 租约超时</b></td><td><b>本类</b></td></tr>
  *   <tr><td><b>清理任务最后执行结果</b></td><td><b>本类</b></td></tr>
  * </table>
  *
- * <p><b>为什么延迟要单独测"发布→登记"而不是"消费者处理耗时"</b>：
+ * <p><b>为什么延迟要单独测"发布确认 → 首次被领取"而不是"消费者处理耗时"</b>：
  * 处理耗时长说明 Worker 慢（换机器/调并发）；
  * 端到端延迟高说明<b>消息在链路里排了队</b>（队列积压或消费者不足）。
  * 两种病因的处置完全不同，必须分开。
+ *
+ * <p><b>V2 改了口径</b>：原实现关联 {@code inbox_events}，量的是"发布确认 →
+ * 消费者登记"。Inbox 随 V8 删除后，这个时间点由 Attempt 的
+ * {@code started_at} 代替——它更贴近真正要回答的问题：
+ * 消息发布出去之后，过了多久才有人开始干这件事。
  *
  * <p><b>为什么用 Gauge 而不是 Counter</b>：这些都是<b>瞬时状态</b>
  * （现在积压多少、现在最慢的那条等了多久），
@@ -73,7 +77,7 @@ public class MessagingObservability {
 
         Gauge.builder("repopilot.consumer.delivery.latency.avg.seconds", metrics,
                         m -> m.averageDeliveryLatencySeconds())
-                .description("消息端到端平均延迟（发布确认→Inbox 登记）")
+                .description("消息端到端平均延迟（发布确认→首次被领取）")
                 .register(registry);
 
         Gauge.builder("repopilot.consumer.delivery.latency.max.seconds", metrics,

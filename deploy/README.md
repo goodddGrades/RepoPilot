@@ -92,6 +92,36 @@ docker compose --env-file .env -f deploy/docker-compose.yml down -v
 docker compose --env-file .env -f deploy/docker-compose.yml up -d
 ```
 
+## 5.1 V8 迁移上线要做的两件事（去外键 + 删 inbox_events）
+
+`V8__drop_foreign_keys_and_inbox_v2.sql` 会删掉 47 条物理外键与 `inbox_events` 表。
+它是**方向性变更**，执行前确认两件事：
+
+1. **应用先升级、SQL 后跑**。V8 之后的代码不再写 `inbox_events`，
+   也不再依赖外键兜引用完整性。反过来做（先跑迁移再升级）会让老版本应用
+   在写 inbox 时报 `Table doesn't exist`。
+2. **备份。** `inbox_events` 删了就没了；`DROP FOREIGN KEY` 虽然可逆
+   （能按 `information_schema` 重建），但重建的约束名与当初手工命名的不一致，
+   回滚脚本需要逐条对照 V1~V7。
+
+迁移本身不动任何列、不动任何索引——`run_id` / `batch_id` / `experiment_id`
+这些关联字段与它们上面的普通索引全部保留，查询性能不变。
+
+**怎么确认真的删干净了**：
+
+```sql
+-- 期望 0 行
+SELECT table_name, constraint_name FROM information_schema.table_constraints
+ WHERE table_schema = DATABASE() AND constraint_type = 'FOREIGN KEY';
+
+-- 期望 0 行
+SELECT table_name FROM information_schema.tables
+ WHERE table_schema = DATABASE() AND table_name = 'inbox_events';
+```
+
+这两条也是 `SchemaDictionaryIT` 在 CI 里自动跑的东西，手工查只是为了在
+生产环境上留一份当场证据。
+
 ## 6. 常用地址
 
 - MySQL：`mysql -h 127.0.0.1 -P 13306 -u repopilot -p repopilot`

@@ -13,10 +13,14 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 迁移验收：空库按 V1→V7 建起来，版本连续，重复执行不改变历史。
+ * 迁移验收：空库按 V1→V8 建起来，版本连续，重复执行不改变历史。
  *
  * <p>"空库"由 CI 与本地测试库保证：数据库在第一次运行前是空的，
  * 之后每次运行都是"已有版本上增量迁移"，两种路径都被这组断言覆盖。
+ *
+ * <p><b>V8 是"减法迁移"</b>：它不建表，只删掉 47 条物理外键与 `inbox_events`。
+ * 因此表数从 28 变成 27，而版本号仍然连续——这正是要断言的东西：
+ * 减法也必须走新增迁移，不能回头改 V1~V7。
  */
 class SchemaMigrationIT extends AbstractDatabaseIT {
 
@@ -30,21 +34,23 @@ class SchemaMigrationIT extends AbstractDatabaseIT {
     void allMigrationsShouldBeAppliedSuccessfully() {
         MigrationInfo[] applied = flyway.info().applied();
 
-        assertThat(applied).hasSize(7);
+        assertThat(applied).hasSize(8);
         assertThat(applied).allSatisfy(info ->
                 assertThat(info.getState()).isEqualTo(MigrationState.SUCCESS));
         assertThat(Arrays.stream(applied).map(MigrationInfo::getVersion).map(Object::toString))
-                .containsExactly("1", "2", "3", "4", "5", "6", "7");
+                .containsExactly("1", "2", "3", "4", "5", "6", "7", "8");
     }
 
     @Test
-    void schemaShouldContainExactlyTwentyEightTables() {
+    void schemaShouldContainExactlyTwentySevenTables() {
         Integer tables = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM information_schema.tables"
                         + " WHERE table_schema = DATABASE() AND table_name <> 'flyway_schema_history'",
                 Integer.class);
 
-        assertThat(tables).isEqualTo(28);
+        // 28 = V1~V7 建的 28 张表；V8 删掉 inbox_events 后是 27。
+        // 这个数字刻意写死：它防的是"某个迁移多建了一张表却没人注意"。
+        assertThat(tables).isEqualTo(27);
     }
 
     @Test

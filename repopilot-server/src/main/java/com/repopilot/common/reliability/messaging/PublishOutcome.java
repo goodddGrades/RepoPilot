@@ -4,7 +4,8 @@ package com.repopilot.common.reliability.messaging;
  * 消息投递的结果。
  *
  * <p><b>关键语义：{@code routed} 与「消费者已处理」完全无关。</b>
- * 它只说明 broker 收下并路由到了队列。消费成功与否由消费者侧的 inbox 与业务状态决定。
+ * 它只说明 broker 收下并路由到了队列。消费成功与否由消费者侧的
+ * {@code claim-one} 抢占结果与业务状态决定。
  * 把 confirm 当成"任务完成"会导致一个常见误判：日志显示"发布成功"，
  * 于是认为评测一定会跑——但队列可能压根没有消费者，或消费者把消息隔离了。
  *
@@ -33,7 +34,8 @@ public record PublishOutcome(boolean routed, boolean returned, String detail) {
      * 结果不确定：confirm 超时或连接在等待期间断开。
      *
      * <p>broker <b>可能</b>已经收下。按可重试处理，代价是可能重复投递——
-     * 由消费者 inbox 去重兜住。把"不确定"当成"失败"并直接判死会丢消息，
+     * 由消费者侧的 {@code claim-one} 条件更新兜住（同一个 Run 只能被占一次）。
+     * 把"不确定"当成"失败"并直接判死会丢消息，
      * 当成"成功"则会静默漏消息。
      */
     public static PublishOutcome uncertain(String detail) {

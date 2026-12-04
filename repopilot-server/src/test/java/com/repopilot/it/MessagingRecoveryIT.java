@@ -9,6 +9,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 
 import java.sql.Timestamp;
@@ -93,30 +94,38 @@ class MessagingRecoveryIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("消息重复投递不产生重复副作用：Inbox 去重让第二次只登记不执行")
-    void duplicateDeliveryDoesNotDuplicateSideEffects() {
+    @DisplayName("同一消息重复投递不产生第二个 Attempt：第二次领取被条件更新挡下")
+    void duplicateDeliveryDoesNotProduceSecondAttempt() {
         Scenario scenario = seedPublished(1);
         String experimentId = createExperiment(scenario, 1, 1);
         start(experimentId, "dup-" + scenario.suffix());
 
         publisher.scanOnce();
         String eventId = firstPublishedEventId();
-        assertThat(eventId).isNotBlank();
+        assertThat(eventId).as("前置条件：消息应已发布").isNotBlank();
 
-        JsonNode envelope = envelopeOf(eventId);
+        // 同一条 run.ready 被投递两次——MQ 的至少一次语义下这完全正常。
+        // 消费者会按这条消息唤醒两次，两次都拿同一个 runId 去 claim-one。
+        //
+        // V2 之前这里靠 Inbox 的 (consumer, eventId) 唯一键挡第二遍；
+        // V2 把它去掉了：去重位置后移到副作用入口，也就是 claim 的条件更新。
+        // 理由很直接——"同一条消息"不是证据，"同一个 Run 已经被占"才是。
+        String runId = runIdOf(experimentId, "QUEUED");
+        assertThat(runId).as("前置条件：start 之后应有待领取的 Run").isNotNull();
+        ResponseEntity<String> first = claimOne("it-dup-a", runId);
+        ResponseEntity<String> second = claimOne("it-dup-b", runId);
 
-        // 第一次登记
-        String first = acceptBody("it-consumer", envelope);
-        assertThat(first).isNotBlank();
+        assertThat(first.getStatusCode().value()).isEqualTo(200);
+        assertThat(second.getStatusCode().value())
+                .as("重复投递不是错误，但第二次必须抢不到——否则同一个 Run 会被执行两遍")
+                .isEqualTo(409);
 
-        // 第二次登记同一条消息：必须被判为重复
-        String second = acceptBody("it-consumer", envelope);
-        assertThat(second).isNotBlank();
-
-        // 无论第一次第二次，Inbox 里只有一条记录
-        int inboxRows = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM inbox_events WHERE event_id = ?", Integer.class, eventId);
-        assertThat(inboxRows).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?",
+                Integer.class, runId))
+                .as("重复投递只允许落一个 Attempt").isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT attempt_count FROM evaluation_runs WHERE id = ?",
+                Integer.class, runId))
+                .as("重试预算只能被消耗一次").isEqualTo(1);
     }
 
     @Test
@@ -156,32 +165,13 @@ class MessagingRecoveryIT extends AbstractExecutionIT {
                 String.class, eventId);
     }
 
-    private JsonNode envelopeOf(String eventId) {
-        String payload = jdbc.queryForObject(
-                "SELECT payload_json FROM outbox_events WHERE id = ?", String.class, eventId);
-        try {
-            return objectMapper.readTree(payload);
-        } catch (Exception ex) {
-            throw new IllegalStateException("解析事件信封失败: " + eventId, ex);
-        }
-    }
-
-    private String acceptBody(String consumerName, JsonNode envelope) {
+    /** 按 ID 抢占（V2 Step 1 的新入口）。409 表示已被别人领走或状态未就绪。 */
+    private ResponseEntity<String> claimOne(String workerId, String runId) {
         ObjectNode body = objectMapper.createObjectNode();
-        body.put("consumerName", consumerName);
-        body.set("event", envelope);
-        var response = restTemplate.exchange("/internal/v1/notifications/accept",
-                org.springframework.http.HttpMethod.POST,
-                new org.springframework.http.HttpEntity<>(body, workerHeaders()),
-                String.class);
-        assertThat(response.getStatusCode().value()).isEqualTo(200);
-        return response.getBody();
-    }
-
-    private org.springframework.http.HttpHeaders workerHeaders() {
-        org.springframework.http.HttpHeaders headers = new org.springframework.http.HttpHeaders();
-        headers.setContentType(org.springframework.http.MediaType.APPLICATION_JSON);
-        headers.set("Authorization", "Bearer " + WORKER_TOKEN);
-        return headers;
+        body.put("workerId", workerId);
+        body.put("kind", "RUN");
+        body.put("id", runId);
+        body.putArray("capabilities").add("RUN:MOCK");
+        return workerPost("/internal/v1/work/claim-one", body);
     }
 }

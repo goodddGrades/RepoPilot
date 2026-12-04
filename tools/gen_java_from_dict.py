@@ -42,7 +42,7 @@ MODULES = {
     'evaluation_results': 'evaluation',
     'annotation_tasks': 'annotation', 'annotation_records': 'annotation',
     'import_batches': 'importing', 'import_records': 'importing', 'import_errors': 'importing',
-    'outbox_events': 'reliability', 'inbox_events': 'reliability',
+    'outbox_events': 'reliability',
     'api_idempotency_keys': 'reliability',
 }
 

@@ -209,9 +209,9 @@ app:
       # Outbox 保留天数：只清理已PUBLISHED 且超期的行。
       # PENDING / FAILED 永不自动删除——它们是排障与人工重放的唯一线索。
       outbox-days: ${REPOPILOT_RETENTION_OUTBOX_DAYS:7}
-      # Inbox 是幂等闸门：记录被删后同一条消息再投会被当作新消息重新执行副作用。
-      # 因此必须显著长于 Outbox 重试窗口能覆盖的时间跨度，默认 30 天。
-      inbox-days: ${REPOPILOT_RETENTION_INBOX_DAYS:30}
+      # V2 Step 4 起没有 inbox-days 了：inbox_events 随 V8 迁移删除。
+      # 曾经的"保留期必须长于去重窗口"这条约束随表一起消失——
+      # 去重改成 claim 的条件更新之后，不存在"去重记录被清理掉"这种失效模式。
       # 分批删除：一次删光百万行会持锁数分钟并阻塞所有写入
       batch-size: ${REPOPILOT_RETENTION_BATCH_SIZE:500}
       max-batches-per-run: 20

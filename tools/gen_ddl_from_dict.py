@@ -1,23 +1,30 @@
-"""从 docs/contracts/database-schema.json 生成 Flyway DDL。
+"""从 docs/contracts/database-schema.json 生成/校验 DDL。
 
 字典是字段唯一来源，DDL 不允许手工维护第二份。生成规则：
 - 表默认 utf8mb4/utf8mb4_bin；CHAR(26) 一律 ascii/ascii_bin（ULID）；
-- 父表在本迁移或更早迁移已建 => 外键内联；否则延后到 V7 用 ALTER TABLE 补，
-  这样循环引用（Run↔Attempt、Job↔JobAttempt）不需要关闭 foreign_key_checks；
 - 每条 CHECK 生成具名约束，便于集成测试断言具体失败原因。
 
-冻结机制（为什么必须有）：
-    迁移一旦在某个环境执行过，就已经是历史。若允许生成器继续按字典重写它，
-    字典一改动就会把已执行迁移改写，本机与 CI 的 checksum 对不上，
-    真实环境更是直接不可复现。因此：
-    - docs/contracts/migrations.lock.json 记录已发布迁移的 sha256；
-    - 冻结的迁移**不再被生成器写入**，字典变更只能落到新增迁移上；
-    - `--check` 同时校验"冻结文件未被改动"和"未冻结文件与字典一致"。
+**V2 Step 4 起这个工具不再改写历史迁移**（原来那套 sha256 冻结门禁已解除）：
+    冻结机制要求仓库把"已发布迁移的哈希"当门禁守着，改字典就得走一圈额外流程，
+    而它实际防的是"有人手改历史迁移"。真正的守卫在别处——Flyway 自己的 checksum
+    会让改过的迁移在已有环境上直接失败，`SchemaDictionaryIT` 则用真实库校验最终状态。
+    两层加起来足够，再加一层 hash 冻结只是给正常开发添摩擦。
+
+    现在这个工具的职责收敛为两件事：
+
+    1. `--check`（CI 用）：校验**字典自身**是否合法、是否覆盖了所有迁移分组。
+       它不比对磁盘上的迁移文件——那些是历史，比对它们只会逼人改历史。
+    2. `--stdout`：把字典对应的完整 DDL 打到标准输出，供审计或从零建库参考。
+
+    **物理外键不再生成**（`EMIT_PHYSICAL_FOREIGN_KEYS = False`）：
+    字典里的 `foreign_keys` 仍然是唯一来源，但它的语义变成了
+    「逻辑关联声明」——用来校验列类型是否与父表一致、用来要求关联列上必须有前缀索引。
+    V8 迁移已经把 V1~V7 建立的 47 条物理外键全部删掉，
+    引用完整性改由应用层在写入入口显式校验（见 `EvaluationBatchService` 等）。
 
 用法：
-    python tools/gen_ddl_from_dict.py            # 写文件（跳过已冻结的迁移）
-    python tools/gen_ddl_from_dict.py --check    # 只比对，发现差异则退出码 1
-    python tools/gen_ddl_from_dict.py --freeze   # 把当前迁移封存进 lock（CI 通过后执行）
+    python tools/gen_ddl_from_dict.py --check     # 只校验字典，CI 用
+    python tools/gen_ddl_from_dict.py --stdout    # 打印完整 DDL（不含物理外键）
 """
 from __future__ import annotations
 
@@ -29,10 +36,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DICT_PATH = ROOT / 'docs/contracts/database-schema.json'
-OUT_DIR = ROOT / 'repopilot-server/src/main/resources/db/migration'
-LOCK_PATH = ROOT / 'docs/contracts/migrations.lock.json'
 
-# 按字典顺序切分迁移；每组开头注释说明这组表为什么放在一起
+# 是否把字典里的 foreign_keys 落成物理外键。V2 Step 4 起为 False。
+EMIT_PHYSICAL_FOREIGN_KEYS = False
+
+# 按字典顺序切分迁移；每组开头注释说明这组表为什么放在一起。
+#
+# 这张表仍然有用：它保证"字典里新增了表却忘了想清楚该放哪个迁移"会立刻报错。
+# 注意 V6 的名字带 Inbox，是因为它建表时确实建了 inbox_events——
+# V1~V7 是历史，不改文件名（改了 Flyway 会当成新迁移重跑）。
 GROUPS = [
     ('V2__identity_and_configuration.sql', '身份、数据集与评测方案配置', [
         'agents', 'agent_versions', 'datasets', 'dataset_versions', 'dataset_cases',
@@ -51,12 +63,11 @@ GROUPS = [
         'annotation_tasks', 'annotation_records', 'import_batches', 'import_records',
         'import_errors',
     ]),
-    ('V6__reliability_helpers.sql', '可靠性辅助表（Outbox/Inbox/幂等），本任务只建表', [
-        'outbox_events', 'inbox_events', 'api_idempotency_keys',
+    # inbox_events 已于 V8 删除，不再属于任何迁移分组
+    ('V6__reliability_helpers.sql', '可靠性辅助表（Outbox/幂等）', [
+        'outbox_events', 'api_idempotency_keys',
     ]),
 ]
-DEFERRED_FILE = 'V7__deferred_foreign_keys.sql'
-DEFERRED_TITLE = '延后外键：循环引用与父表后建的组合在此补齐'
 
 NUMERIC_DEFAULT = re.compile(r'^-?\d+(\.\d+)?$')
 FUNCTION_DEFAULT = re.compile(r'^[A-Z_]+\(.*\)$')
@@ -103,7 +114,7 @@ def name_for(prefix: str, table: str, cols: list[str], width: int = 64) -> str:
     return raw[:width - 7].rstrip('_') + '_' + digest
 
 
-def table_sql(name: str, t: dict, inline_fks: list[dict], deferred: list[dict]) -> str:
+def table_sql(name: str, t: dict) -> str:
     lines: list[str] = []
     lines.append(f'CREATE TABLE {q(name)} (')
     body: list[str] = []
@@ -116,10 +127,16 @@ def table_sql(name: str, t: dict, inline_fks: list[dict], deferred: list[dict]) 
         body.append(f'  KEY {q(name_for("idx", name, cols))} (' + ', '.join(q(c) for c in cols) + ')')
     for i, expr in enumerate(t['checks'], start=1):
         body.append(f'  CONSTRAINT {q(f"ck_{name}_{i}")} CHECK ({expr})')
-    for fk in inline_fks:
-        body.append(fk_clause(name, fk))
+    if EMIT_PHYSICAL_FOREIGN_KEYS:
+        for fk in t['foreign_keys']:
+            body.append(fk_clause(name, fk))
     lines.append(',\n'.join(body))
     lines.append(f") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='{esc(t['description'])}';")
+    for fk in t.get('foreign_keys', []):
+        lines.append('-- 逻辑关联（不建物理外键，应用层校验）: '
+                     + ', '.join(q(c) for c in fk['columns'])
+                     + ' -> ' + q(fk['references_table'])
+                     + '(' + ', '.join(q(c) for c in fk['references_columns']) + ')')
     return '\n'.join(lines)
 
 
@@ -146,12 +163,23 @@ def validate(tables: dict) -> list[str]:
                 m = re.match(r'^(?:VAR)?CHAR\((\d+)\)$', ctype)
                 if m and int(m.group(1)) > 768:
                     problems.append(f'{name}: 索引列 {c} 长度 {ctype} 超过 utf8mb4 单列键长上限')
-        for fk in t['foreign_keys']:
-            parent = tables[fk['references_table']]
+        for fk in t.get('foreign_keys', []):
+            parent_name = fk['references_table']
+            if parent_name not in tables:
+                problems.append(f'{name}: 逻辑关联指向不存在的表 {parent_name}')
+                continue
+            parent = tables[parent_name]
             pcols = {c['name']: c for c in parent['columns']}
             for c, pc in zip(fk['columns'], fk['references_columns']):
                 if cols[c]['type'] != pcols[pc]['type']:
-                    problems.append(f'{name}.{c} 与 {fk["references_table"]}.{pc} 类型不一致')
+                    problems.append(f'{name}.{c} 与 {parent_name}.{pc} 类型不一致')
+            # 不建物理外键之后，这条索引就是关联查询的唯一性能保障，
+            # 同时也决定了"父行被删时应用层反查子行"的代价。
+            has_leading = any(
+                len(key) >= len(fk['columns']) and key[:len(fk['columns'])] == fk['columns']
+                for key in t['unique_keys'] + t['indexes'])
+            if not has_leading:
+                problems.append(f'{name}: 逻辑关联列 {fk["columns"]} 缺少前缀索引')
         for col in t['columns']:
             comment = col.get('description', '')
             if len(comment) > 1024:
@@ -159,7 +187,7 @@ def validate(tables: dict) -> list[str]:
     return problems
 
 
-def build() -> dict[str, str]:
+def load_tables() -> dict[str, dict]:
     data = json.loads(DICT_PATH.read_text(encoding='utf-8'))
     tables: dict[str, dict] = data['tables']
     problems = validate(tables)
@@ -175,126 +203,50 @@ def build() -> dict[str, str]:
         raise SystemExit('迁移分配引用了字典中不存在的表：' + ', '.join(extra))
     if set(assigned) != set(tables):
         raise SystemExit('迁移分配与字典表集合不一致')
+    return tables
 
+
+def build(tables: dict[str, dict]) -> dict[str, str]:
     files: dict[str, str] = {}
-    emitted: set[str] = set()
-    deferred: list[tuple[str, dict]] = []
-
     for file_name, title, names in GROUPS:
         chunks = [
             f'-- {file_name.split("__")[0]} {title}',
             '-- 由 tools/gen_ddl_from_dict.py 依据 docs/contracts/database-schema.json 生成，'
-            '请改字典后重新生成，不要手改本文件。',
-            '-- 外键策略：父表已建则内联；循环引用或父表后建的组合统一放到 V7。',
+            '供审计与从零建库参考。',
+            '-- 物理外键不生成：关联关系由应用层校验，字典里的 foreign_keys 只是声明。',
             '',
         ]
         for name in names:
             t = tables[name]
-            inline = [fk for fk in t['foreign_keys'] if fk['references_table'] in emitted]
-            late = [fk for fk in t['foreign_keys'] if fk['references_table'] not in emitted]
             chunks.append(f'-- {name}：{t["description"]}')
-            chunks.append(table_sql(name, t, inline, deferred))
+            chunks.append(table_sql(name, t))
             chunks.append('')
-            if late:
-                deferred.extend((name, fk) for fk in late)
-            emitted.add(name)
         files[file_name] = '\n'.join(chunks).rstrip() + '\n'
-
-    chunks = [
-        f'-- {DEFERRED_FILE.split("__")[0]} {DEFERRED_TITLE}',
-        '-- 这些外键的父表在本迁移之前已全部存在，但子表先于父表创建会形成环，',
-        '-- 因此在最后统一 ALTER TABLE 添加。全程不关闭 foreign_key_checks。',
-        '',
-    ]
-    for table, fk in deferred:
-        chunks.append(f'ALTER TABLE {q(table)} ADD ' + fk_clause(table, fk).strip() + ';')
-    files[DEFERRED_FILE] = '\n'.join(chunks).rstrip() + '\n'
-
     return files
 
 
-def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()
-
-
-def load_lock() -> dict[str, str]:
-    """返回 {迁移文件名: sha256}；没有 lock 文件时视为全部未冻结。"""
-    if not LOCK_PATH.exists():
-        return {}
-    data = json.loads(LOCK_PATH.read_text(encoding='utf-8'))
-    return dict(data.get('frozen', {}))
-
-
-def write_lock(files: dict[str, str]) -> None:
-    payload = {
-        'note': (
-            '已发布迁移的 sha256 冻结记录。冻结后生成器不再覆写这些文件；'
-            '表结构变更必须新增迁移，并同步字典，由 SchemaDictionaryIT 用真实库校验最终状态。'
-        ),
-        'generator': 'tools/gen_ddl_from_dict.py',
-        'frozen': {name: sha256_text(content) for name, content in sorted(files.items())},
-    }
-    LOCK_PATH.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n'
-    )
-
-
 def main() -> int:
-    files = build()
-    frozen = load_lock()
+    tables = load_tables()
 
-    # 1) 冻结文件完整性：被改写就说明有人动了历史迁移
-    tampered = [
-        name for name, digest in frozen.items()
-        if not (OUT_DIR / name).exists()
-        or sha256_text((OUT_DIR / name).read_text(encoding='utf-8')) != digest
-    ]
-
-    # 2) 未冻结文件必须与字典一致（冻结文件代表历史，不与当前字典比对）
-    stale = [
-        name for name, content in files.items()
-        if name not in frozen
-        and (not (OUT_DIR / name).exists()
-             or (OUT_DIR / name).read_text(encoding='utf-8') != content)
-    ]
-
-    if '--freeze' in sys.argv:
-        if tampered or stale:
-            print('存在不一致，拒绝冻结：' + ', '.join(tampered + stale), file=sys.stderr)
-            return 1
-        write_lock(files)
-        print(f'OK：已冻结 {len(files)} 个迁移到 {LOCK_PATH.relative_to(ROOT)}')
+    if '--stdout' in sys.argv:
+        for name, content in build(tables).items():
+            print(f'-- ===== {name} =====')
+            print(content)
         return 0
 
-    if '--check' in sys.argv:
-        if tampered:
-            print('以下已冻结迁移被改动（历史迁移不可修改，请新增迁移）：'
-                  + ', '.join(tampered), file=sys.stderr)
-            return 1
-        if stale:
-            print('以下迁移文件与字典不一致：' + ', '.join(stale), file=sys.stderr)
-            return 1
-        print(f'OK：{len(files)} 个迁移文件与字典一致（其中 {len(frozen)} 个已冻结且未被改动）')
+    # 默认与 --check 都不写文件。
+    #
+    # 这一条是 V2 Step 4 的关键变化：V1~V7 已经是历史，任何一次自动覆写
+    # 都会改变 Flyway checksum，让已有环境升级直接失败。
+    # 想看字典对应的 DDL 请显式加 --stdout。
+    if '--check' not in sys.argv:
+        print('校验通过。本工具不再写迁移文件（V1~V7 属历史，改写会破坏 Flyway checksum）。\n'
+              '查看字典对应的完整 DDL：python tools/gen_ddl_from_dict.py --stdout')
         return 0
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    skipped = []
-    for name, content in files.items():
-        if name in frozen:
-            skipped.append(name)
-            continue
-        (OUT_DIR / name).write_text(content, encoding='utf-8', newline='\n')
-        print(f'written {name}: {content.count(chr(10))} lines')
-    if skipped:
-        print(f'已冻结，跳过写入：{", ".join(sorted(skipped))}')
-        drift = [n for n in skipped if sha256_text(files[n]) != frozen[n]]
-        if drift:
-            print(
-                '注意：下列已冻结迁移的生成结果与冻结内容不一致，说明字典已变更。\n'
-                '      不要改历史迁移，请新增迁移并在真实库上用 SchemaDictionaryIT 校验最终状态：'
-                + ', '.join(drift),
-                file=sys.stderr,
-            )
+    total_fk = sum(len(t.get('foreign_keys', [])) for t in tables.values())
+    print(f'OK：字典校验通过，{len(tables)} 张表 / {total_fk} 条逻辑关联；'
+          f'物理外键生成={EMIT_PHYSICAL_FOREIGN_KEYS}')
     return 0
 
 

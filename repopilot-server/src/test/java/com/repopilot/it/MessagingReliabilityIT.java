@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.repopilot.common.reliability.mapper.OutboxEventMapper;
 import com.repopilot.common.reliability.messaging.FaultInjectingEventPublisher;
 import com.repopilot.common.reliability.messaging.PublishOutcome;
-import com.repopilot.common.reliability.service.InboxService;
 import com.repopilot.common.reliability.service.OutboxPublisherService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -22,7 +21,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * TASK-011 故障演练：Outbox、RabbitMQ 与 Inbox 可靠性。
+ * TASK-011 故障演练：Outbox、RabbitMQ 与消费者可靠性。
  *
  * <p><b>故障怎么注入</b>：不用真的把 RabbitMQ 弄挂——那既不可重复也会让 CI 不稳定。
  * 这里通过替换 {@code EventPublisher} 精确制造四种真实故障：
@@ -36,13 +35,18 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p><b>断言的核心不变式</b>：无论消息投递几次，
  * <b>Run / Job 的状态与结果都只能有一份，且不倒退</b>。
+ *
+ * <p><b>重复投递被谁挡住（V2）</b>：不再有 Inbox 登记表。消费者拿消息里的 ID
+ * 直接打 {@code claim-one}，由那条带全部条件的更新语句决定谁赢——
+ * 影响行数 1 是赢家，0 是输家。所以本类验证的是"重复投递不会让副作用发生两次"，
+ * 而不是"某个去重表里只有一行"。
  */
 @ActiveProfiles("it")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @TestPropertySource(properties = {
         "repopilot.outbox.publisher=fault-injecting",
         "repopilot.outbox.publisher-bean=faultInjectingEventPublisher"})
-@DisplayName("TASK-011 Outbox、RabbitMQ 与 Inbox 可靠性")
+@DisplayName("TASK-011 Outbox、RabbitMQ 与消费者可靠性")
 class MessagingReliabilityIT extends AbstractExecutionIT {
 
     @Autowired
@@ -50,9 +54,6 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
 
     @Autowired
     private OutboxEventMapper outbox;
-
-    @Autowired
-    private InboxService inbox;
 
     /** 可编程的发布器替身：每个用例设定它要制造的故障。 */
     @Autowired
@@ -141,17 +142,9 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
                 .isZero();
 
         String eventId = eventIds.get(0);
-        // 消费者先处理了一次（模拟"其实收到了"）
-        JsonNode envelope = envelopeOf(eventId);
-        InboxService.Result first = inbox.accept("worker-run", envelope);
-        assertThat(first.outcome()).isEqualTo(InboxService.Outcome.ACCEPTED);
-
-        // 重发到达：必须是 DUPLICATE，且不产生第二份 inbox 记录
-        InboxService.Result second = inbox.accept("worker-run", envelope);
-        assertThat(second.outcome())
-                .as("重发是正常现象，必须被去重挡下").isEqualTo(InboxService.Outcome.DUPLICATE);
-        assertThat(count("SELECT COUNT(*) FROM inbox_events WHERE event_id = ?", eventId))
-                .as("inbox 只有一条").isEqualTo(1);
+        // "broker 其实收到了"这一半属于消费侧，V2 起由 claim 的条件更新兜住：
+        // 同一条消息再来一次时，第二个消费者拿同一个 runId 抢不到，副作用只发生一次。
+        // 这个用例只管发布侧的收敛——确认丢失 → 留在 PENDING，恢复后 → PUBLISHED。
 
         // 恢复后再次扫描：这次确认成功
         faults.setAlwaysUncertain(false);
@@ -160,8 +153,8 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
         publisher.scanOnce();
 
         assertThat(statusOf(eventId)).isEqualTo("PUBLISHED");
-        assertThat(count("SELECT COUNT(*) FROM inbox_events WHERE event_id = ?", eventId))
-                .as("确认重发不改变 inbox 条数").isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM outbox_events WHERE id = ?", eventId))
+                .as("重发是对同一行的重试，不得复制出第二行").isEqualTo(1);
         assertThat(experimentId).isNotBlank();
     }
 
@@ -316,105 +309,52 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("恢复后重复消息不会重跑已完成的 Run")
+    @DisplayName("恢复后重复派发不会重跑已封口的 Run")
     void duplicateNotificationDoesNotRerunCompletedRun() {
         String experimentId = createAndStartExperiment();
-        // 把实验里的 Run 全部跑完
+        // 把实验里的 Run 全部跑完：Agent 侧提交 SUCCESS 后 Run 进入 EVALUATING，
+        // 等评测 Job 跑完才会是 COMPLETED。
+        //
+        // **判据必须是"已封口"而不是"COMPLETED"**：原用例统计的是 COMPLETED，
+        // 而 drainRuns 只跑 Agent 那一段，Run 永远停在 EVALUATING——
+        // 于是 before 和 after 都是 0，断言 `after == before` 恒成立，
+        // 一条看起来在守护"不会重跑"的用例其实什么都没验。
+        // （这是加前置断言 isNotEmpty 之后才暴露出来的，见提交说明。）
         drainRuns(experimentId);
-        long completedBefore = count(
-                "SELECT COUNT(*) FROM evaluation_runs WHERE experiment_id = ? AND status = 'COMPLETED'",
-                experimentId);
+
+        List<String> sealedRunIds = jdbc.queryForList(
+                "SELECT id FROM evaluation_runs WHERE experiment_id = ?"
+                        + " AND status IN ('EVALUATING', 'COMPLETED')",
+                String.class, experimentId);
+        assertThat(sealedRunIds)
+                .as("前置条件：drainRuns 之后 Run 应已封口（EVALUATING 或 COMPLETED）")
+                .isNotEmpty();
+        long attemptsBefore = count(
+                "SELECT COUNT(*) FROM run_attempts WHERE run_id IN"
+                        + " (SELECT id FROM evaluation_runs WHERE experiment_id = ?)", experimentId);
 
         faults.reset(PublishOutcome.success());
         publisher.scanOnce();
-        // 模拟全量重投：把所有事件再投一遍
-        for (JsonNode row : outboxRows()) {
-            inbox.accept("worker-run", row.path("payload_json"));
-            inbox.accept("worker-eval", row.path("payload_json"));
+
+        // 模拟全量重投：所有已封口的 Run 再被"派发"一次。
+        //
+        // V2 不靠去重表挡，靠 claim 那条 UPDATE 的 WHERE：
+        // 状态不是 QUEUED、或已有活跃 Attempt，都只影响 0 行。
+        // 换句话说，挡住第二次的不是"这条消息见过"，而是"这个 Run 已经跑过了"——
+        // 后者才是真正会被破坏的东西，前者只是一个可能对不上的代理指标。
+        for (String runId : sealedRunIds) {
+            assertThat(claimOne(workerId("dup"), runId).getStatusCode().value())
+                    .as("已封口的 Run 不该再被领走：%s", runId).isEqualTo(409);
         }
 
-        long completedAfter = count(
-                "SELECT COUNT(*) FROM evaluation_runs WHERE experiment_id = ? AND status = 'COMPLETED'",
-                experimentId);
-        assertThat(completedAfter)
-                .as("重复通知不得把已完成的 Run 拉回执行态").isEqualTo(completedBefore);
-    }
-
-    // ================================================================== ⑥ Inbox 去重与隔离
-
-    @Test
-    @DisplayName("同 eventId 异内容被隔离，不当正常重复静默 ACK")
-    void payloadConflictIsIsolated() {
-        createAndStartExperiment();
-        String eventId = firstPendingEventId();
-        JsonNode envelope = envelopeOf(eventId);
-
-        assertThat(inbox.accept("worker-run", envelope).outcome())
-                .isEqualTo(InboxService.Outcome.ACCEPTED);
-
-        // 同 eventId 但内容变了：模拟数据损坏或上游 bug
-        ObjectNode tampered = (ObjectNode) envelope.deepCopy();
-        ((ObjectNode) tampered.path("payload")).put("runId", "01JZZZZZZZZZZZZZZZZZZZZZZZ");
-
-        InboxService.Result conflict = inbox.accept("worker-run", tampered);
-
-        assertThat(conflict.outcome())
-                .as("异内容必须可见——静默 ACK 会让它永远查不出来")
-                .isEqualTo(InboxService.Outcome.PAYLOAD_CONFLICT);
-        assertThat(count("SELECT COUNT(*) FROM inbox_events WHERE event_id = ?", eventId))
-                .as("冲突消息不写入 inbox").isEqualTo(1);
-    }
-
-    @Test
-    @DisplayName("通知接口：重复返回 DUPLICATE，异内容返回 409，未知版本返回 400")
-    void notificationEndpointEnforcesDedupAndIsolation() {
-        createAndStartExperiment();
-        String eventId = firstPendingEventId();
-        JsonNode envelope = envelopeOf(eventId);
-        String body = "{\"consumerName\":\"worker-run\",\"event\":" + envelope + "}";
-
-        ResponseEntity<String> first = workerPost("/internal/v1/notifications/accept",
-                acceptBody("worker-run", envelope));
-        assertThat(first.getStatusCode().value()).isEqualTo(200);
-        assertThat(data(first).path("status").asText()).isEqualTo("ACCEPTED");
-
-        ResponseEntity<String> again = workerPost("/internal/v1/notifications/accept",
-                acceptBody("worker-run", envelope));
-        assertThat(again.getStatusCode().value())
-                .as("重复必须返回 200，否则消费者会无限重试").isEqualTo(200);
-        assertThat(data(again).path("status").asText()).isEqualTo("DUPLICATE");
-
-        // 异内容 → 409
-        ObjectNode tampered = (ObjectNode) envelope.deepCopy();
-        ((ObjectNode) tampered.path("payload")).put("runId", "01JZZZZZZZZZZZZZZZZZZZZZZZ");
-        ResponseEntity<String> conflict = workerPost("/internal/v1/notifications/accept",
-                acceptBody("worker-run", tampered));
-        assertThat(conflict.getStatusCode().value())
-                .as("同 ID 异内容必须让调用方看见并停止重试").isEqualTo(409);
-
-        // 未知版本 → 400
-        ObjectNode future = (ObjectNode) envelope.deepCopy();
-        future.put("schemaVersion", 99);
-        ResponseEntity<String> unknown = workerPost("/internal/v1/notifications/accept",
-                acceptBody("worker-run", future));
-        assertThat(unknown.getStatusCode().value())
-                .as("不支持的版本应进隔离队列，不应无限 requeue").isEqualTo(400);
-        assertThat(body).isNotBlank();
-    }
-
-    @Test
-    @DisplayName("通知接口需要 Worker 凭证，未鉴权一律拒绝")
-    void notificationEndpointRequiresAuth() {
-        createAndStartExperiment();
-        JsonNode envelope = envelopeOf(firstPendingEventId());
-
-        ResponseEntity<String> unauthorized = workerPostNoAuth(
-                "/internal/v1/notifications/accept", acceptBody("worker-run", envelope));
-
-        assertThat(unauthorized.getStatusCode().value())
-                .as("通知入口能唤醒消费者，必须与领取接口同等鉴权").isEqualTo(401);
-        assertThat(count("SELECT COUNT(*) FROM inbox_events")).as("未鉴权请求不得留下任何痕迹")
-                .isZero();
+        assertThat(jdbc.queryForList(
+                "SELECT status FROM evaluation_runs WHERE experiment_id = ?",
+                String.class, experimentId))
+                .as("重复通知不得把已封口的 Run 拉回执行态")
+                .doesNotContain("QUEUED", "RUNNING");
+        assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id IN"
+                        + " (SELECT id FROM evaluation_runs WHERE experiment_id = ?)", experimentId))
+                .as("重复通知不得新增 Attempt").isEqualTo(attemptsBefore);
     }
 
     // ================================================================== 助手
@@ -452,8 +392,15 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
                 }
                 List<String> eventIds = appendEvents(task.path("attemptId").asText(),
                         task.path("leaseToken").asText(), sampleEvents());
-                completeRun(task.path("attemptId").asText(), task.path("leaseToken").asText(),
+                // 封口必须断言状态码：原实现丢弃了返回值，
+                // 一旦 complete 被拒（例如事件清单不匹配），Run 会停在 RUNNING，
+                // 而调用方的断言只看到"没有 COMPLETED 的 Run"——
+                // 表现成一个与被测行为完全无关的失败。
+                var sealed = completeRun(task.path("attemptId").asText(),
+                        task.path("leaseToken").asText(),
                         "SUCCESS", "{\"answer\":\"42\"}", eventIds);
+                assertThat(sealed.getStatusCode().value())
+                        .as("封口 Run 应成功: %s", sealed.getBody()).isEqualTo(200);
                 progressed = true;
             }
             if (!progressed) {
@@ -484,11 +431,14 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
                 });
     }
 
-    private ObjectNode acceptBody(String consumerName, JsonNode envelope) {
+    /** 按 ID 抢占（V2 Step 1 的新入口）。409 表示已被别人领走或状态未就绪。 */
+    private ResponseEntity<String> claimOne(String workerId, String runId) {
         ObjectNode body = objectMapper.createObjectNode();
-        body.put("consumerName", consumerName);
-        body.set("event", envelope);
-        return body;
+        body.put("workerId", workerId);
+        body.put("kind", "RUN");
+        body.put("id", runId);
+        body.putArray("capabilities").add("RUN:MOCK");
+        return workerPost("/internal/v1/work/claim-one", body);
     }
 
     private String firstPendingEventId() {
@@ -541,12 +491,6 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
                         + " (SELECT r.id FROM evaluation_runs r WHERE r.experiment_id = ?)"
                         + " ORDER BY created_at, id",
                 String.class, experimentId);
-    }
-
-    private JsonNode envelopeOf(String eventId) {
-        return jdbc.queryForObject(
-                "SELECT payload_json FROM outbox_events WHERE id = ?",
-                (rs, rowNum) -> json(rs.getString(1)), eventId);
     }
 
     private String statusOf(String eventId) {

@@ -1,6 +1,5 @@
 package com.repopilot.common.reliability.service;
 
-import com.repopilot.common.reliability.mapper.InboxEventMapper;
 import com.repopilot.common.reliability.mapper.OutboxEventMapper;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -20,7 +19,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Outbox / Inbox 保留策略与分批清理（TASK-013-D）。
+ * Outbox 保留策略与分批清理（TASK-013-D）。
  *
  * <p><b>三条不能违反的规则</b>，每条都对应一类真实事故：
  * <ol>
@@ -28,10 +27,11 @@ import java.util.concurrent.atomic.AtomicLong;
  *       且 {@code published_at} 早于保留期的行——PENDING（含待重试、租约在途）
  *       与 FAILED <b>永不自动删除</b>。它们是排障与人工重放的唯一线索，
  *       定时任务把它们清掉等于"故障发生时证据已经没了"。</li>
- *   <li><b>Inbox 的保留期必须显著长于消息可能的最大重投窗口</b>。
- *       Inbox 是幂等闸门：删掉记录后，同一条消息再投一次会被当成新消息
- *       <b>重新执行副作用</b>。所以 Inbox 保留期取 Outbox 的数倍，
- *       并且绝不低于 Outbox 重试上限 × 退避窗口所能覆盖的时间跨度。</li>
+ *   <li><b>去重记录不在本服务管辖范围内（V2 Step 4）</b>。
+ *       {@code inbox_events} 随 V8 迁移删除：消息去重改由 claim-one 的条件更新
+ *       承担（第二次抢占影响 0 行），不再需要一张"消费过哪些消息"的表。
+ *       于是这里只剩 Outbox 一条清理线，也就没有"保留期必须长于重投窗口"
+ *       这个曾经很容易搞错的约束。</li>
  *   <li><b>分批删除</b>。一次性 {@code DELETE} 百万行会持锁数分钟、
  *       撑爆 undo log、阻塞所有写入。必须 {@code LIMIT} 批次 + 短事务，
  *       每批独立提交，让业务流量能插进来。</li>
@@ -47,18 +47,14 @@ public class RetentionService {
     private static final Logger log = LoggerFactory.getLogger(RetentionService.class);
 
     private final OutboxEventMapper outbox;
-    private final InboxEventMapper inbox;
     private final TransactionTemplate tx;
     private final int outboxRetentionDays;
-    private final int inboxRetentionDays;
     private final int batchSize;
     private final int maxBatchesPerRun;
 
     private Counter outboxDeleted;
-    private Counter inboxDeleted;
     private Counter failedRounds;
     private final AtomicLong lastOutboxDeleted = new AtomicLong();
-    private final AtomicLong lastInboxDeleted = new AtomicLong();
     private volatile String lastRunResult = "尚未执行";
 
     // TASK-013-E：清理任务的最后执行结果。
@@ -70,18 +66,15 @@ public class RetentionService {
     private final AtomicLong lastFailureEpochSecond = new AtomicLong();
     private final AtomicLong lastRunEpochSecond = new AtomicLong();
 
-    public RetentionService(OutboxEventMapper outbox, InboxEventMapper inbox,
+    public RetentionService(OutboxEventMapper outbox,
                             PlatformTransactionManager transactionManager,
                             MeterRegistry registry,
                             @Value("${app.repopilot.retention.outbox-days:7}") int outboxRetentionDays,
-                            @Value("${app.repopilot.retention.inbox-days:30}") int inboxRetentionDays,
                             @Value("${app.repopilot.retention.batch-size:500}") int batchSize,
                             @Value("${app.repopilot.retention.max-batches-per-run:20}") int maxBatchesPerRun) {
         this.outbox = outbox;
-        this.inbox = inbox;
         this.tx = new TransactionTemplate(transactionManager);
         this.outboxRetentionDays = outboxRetentionDays;
-        this.inboxRetentionDays = inboxRetentionDays;
         this.batchSize = batchSize;
         this.maxBatchesPerRun = maxBatchesPerRun;
 
@@ -90,8 +83,6 @@ public class RetentionService {
         // 没有顺序保证，会出现"注册时 registry 还是 null"的偶发失败。
         this.outboxDeleted = Counter.builder("repopilot.retention.outbox.deleted")
                 .description("清理任务删除的 Outbox 行数").register(registry);
-        this.inboxDeleted = Counter.builder("repopilot.retention.inbox.deleted")
-                .description("清理任务删除的 Inbox 行数").register(registry);
         this.failedRounds = Counter.builder("repopilot.retention.errors")
                 .description("清理任务出现异常的轮次").register(registry);
         Gauge.builder("repopilot.retention.outbox.published.retained", this,
@@ -136,22 +127,16 @@ public class RetentionService {
             initialDelayString = "${app.repopilot.retention.initial-delay-ms:600000}")
     public void purgeExpired() {
         long deletedOutbox = 0;
-        long deletedInbox = 0;
         try {
             Instant outboxCutoff = Instant.now().minus(Duration.ofDays(outboxRetentionDays));
-            Instant inboxCutoff = Instant.now().minus(Duration.ofDays(inboxRetentionDays));
             deletedOutbox = purgeOutboxInBatches(outboxCutoff);
-            deletedInbox = purgeInboxInBatches(inboxCutoff);
             outboxDeleted.increment(deletedOutbox);
-            inboxDeleted.increment(deletedInbox);
             this.lastOutboxDeleted.set(deletedOutbox);
-            this.lastInboxDeleted.set(deletedInbox);
-            this.lastRunResult = "成功：Outbox " + deletedOutbox + " 行，Inbox " + deletedInbox
-                    + " 行（截止 " + outboxCutoff + " / " + inboxCutoff + "）";
+            this.lastRunResult = "成功：Outbox " + deletedOutbox + " 行（截止 " + outboxCutoff + "）";
             long now = Instant.now().getEpochSecond();
             this.lastSuccessEpochSecond.set(now);
             this.lastRunEpochSecond.set(now);
-            if (deletedOutbox > 0 || deletedInbox > 0) {
+            if (deletedOutbox > 0) {
                 log.info("保留期清理完成：{}", lastRunResult);
             }
         } catch (RuntimeException ex) {
@@ -188,23 +173,6 @@ public class RetentionService {
         return total;
     }
 
-    /** 分批删除超过去重窗口的 Inbox。 */
-    private long purgeInboxInBatches(Instant cutoff) {
-        long total = 0;
-        for (int batch = 0; batch < maxBatchesPerRun; batch++) {
-            Integer deleted = tx.execute(status ->
-                    inbox.deleteOlderThan(cutoff, batchSize));
-            if (deleted == null || deleted == 0) {
-                break;
-            }
-            total += deleted;
-            if (deleted < batchSize) {
-                break;
-            }
-        }
-        return total;
-    }
-
     /**
      * 人工清理 FAILED 事件（运维显式调用）。
      *
@@ -226,10 +194,8 @@ public class RetentionService {
         return new RetentionStatus(
                 outbox.countByStatus(null),
                 outboxRetentionDays,
-                inboxRetentionDays,
                 batchSize,
                 lastOutboxDeleted.get(),
-                lastInboxDeleted.get(),
                 lastRunResult);
     }
 
@@ -250,10 +216,8 @@ public class RetentionService {
 
     public record RetentionStatus(List<OutboxEventMapper.StatusCount> outboxByStatus,
                                   int outboxRetentionDays,
-                                  int inboxRetentionDays,
                                   int batchSize,
                                   long lastOutboxDeleted,
-                                  long lastInboxDeleted,
                                   String lastRunResult) {
     }
 }

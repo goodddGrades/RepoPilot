@@ -767,24 +767,24 @@ CHECK：`line_no >= 1`。
 
 CHECK：`event_version >= 1`；`retry_count >= 0`；`status IN ('PENDING', 'PUBLISHED', 'FAILED')`。
 
-## inbox_events
+## ~~inbox_events~~（V2 已删除）
 
-通知去重记录，TASK-011启用。
+通知去重记录，TASK-011 启用，**V2 Step 4 由 `V8__drop_foreign_keys_and_inbox_v2.sql` 删除**。
 
-| 字段 | 类型 | 可空 | 默认 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | CHAR(26) | 否 | - | 应用层生成ULID，ascii_bin |
-| consumer_name | VARCHAR(64) | 否 | - | 消费者逻辑名称 |
-| event_id | CHAR(26) | 否 | - | 消息信封eventId，区别于TraceEvent |
-| payload_hash | CHAR(64) | 否 | - | 重复信封内容一致性检查 |
-| processed_at | DATETIME(3) | 否 | - | 短事务处理提交时间 |
-| created_at | DATETIME(3) | 否 | - | UTC创建时间 |
+删除理由：去重的目的从来不是"这条消息见过"，而是"这个副作用不重复发生"。
+副作用入口是 `claim-one` —— 一条带全部条件的 UPDATE，同一条消息第二次来只影响 0 行。
+把去重放在副作用入口比放在消息入口更可靠，也省掉每条消息一次 HTTP 往返：
 
-唯一约束：(consumer_name, event_id)。
+* 消息投递两次时，第一次抢到 Run，第二次拿到 409，副作用不会发生第二次；
+* 消费者崩溃导致的重投同理，不需要任何额外表来记账；
+* 曾经靠 `(consumer_name, event_id)` 唯一键实现的"异内容检测"随表一起消失——
+  它在 V1 里能发现"同 ID 不同正文"的数据损坏，但那份收益抵不上它带来的
+  "后端抖一下、唤醒就变成待重试"的代价（登记发生在 claim 之前，见
+  `repopilot-worker/app/consumer.py` 的模块注释）。
 
-查询索引：无额外查询索引。
-
-CHECK：无额外CHECK。
+原表结构（6 列：`id` / `consumer_name` / `event_id` / `payload_hash` /
+`processed_at` / `created_at`，唯一键 `(consumer_name, event_id)`）保留在此仅供
+追查历史迁移；`V6__reliability_helpers.sql` 里仍有它的建表语句，那是历史，不改。
 
 ## api_idempotency_keys
 

@@ -14,8 +14,8 @@ import org.springframework.stereotype.Component;
  * 消费结果的<b>真相在消费者进程里</b>——它知道一条消息是 ACK 了、
  * 被跳过了还是进了死信。后端数据库看不到这些：
  * 一条被 reject 进 DLQ 的消息在 {@code outbox_events} 里仍然是
- * {@code PUBLISHED}（发布确实成功了），在 {@code inbox_events} 里
- * 也可能<b>没有</b>记录（它压根没被处理到登记那一步）。
+ * {@code PUBLISHED}（发布确实成功了），而业务表里可能一条副作用都没有
+ * （它压根没走到 {@code claim-one} 那一步）。
  *
  * <p>所以后端只能从"死信队列深度"这类外部信号推断，
  * 而消费者报上来的计数是精确的。两个来源都要有：
@@ -27,8 +27,9 @@ import org.springframework.stereotype.Component;
  * <p><b>V2 起没有"重试"计数器了</b>：broker 侧的 TTL 退避拓扑被整体删除，
  * 消费失败只剩两个结局——ACK（消息已被消费，退避由数据库
  * {@code next_retry_at} 负责）或 reject 进 DLQ（契约错误，需人工介入）。
- * 因此计数收敛为 {@code consumed / failed / dead_lettered / duplicate / rejected}，
- * 与消费者侧的不变量 {@code delivered == acked + dead_lettered + reject_failed} 对齐。
+ * 因此计数收敛为 {@code consumed / failed / dead_lettered / duplicate / rejected /
+ * deferred / held}，与消费者侧的不变量
+ * {@code delivered == acked + dead_lettered + reject_failed + held} 对齐。
  *
  * <p><b>为什么计数是无方向的累计值而不是速率</b>：
  * Micrometer 的 {@code Counter} 语义是"单调递增的事件数"，
@@ -56,7 +57,10 @@ public class ConsumerMetrics {
         this.deadLetteredCounter = Counter.builder("repopilot.consumer.dead_lettered")
                 .description("进入死信队列的消息数：需要人工介入").register(registry);
         this.duplicateCounter = Counter.builder("repopilot.consumer.duplicate")
-                .description("命中 Inbox 去重被跳过副作用的消息数").register(registry);
+                .description("重复投递的消息数。V2 起恒为 0：Inbox 删掉后，"
+                        + "重复由 claim-one 的条件更新在副作用入口吸收，"
+                        + "消费者不再有\"识别出重复\"这个动作")
+                .register(registry);
         this.rejectedCounter = Counter.builder("repopilot.consumer.rejected")
                 .description("拒绝动作本身失败的消息数：消息将由 broker 重投").register(registry);
         this.deferredCounter = Counter.builder("repopilot.consumer.deferred")
@@ -75,7 +79,7 @@ public class ConsumerMetrics {
      * @param consumed    本轮成功处理并 ACK 的条数
      * @param failed      本轮处理失败的条数
      * @param deadLettered 本轮进入死信的条数
-     * @param duplicate   本轮命中 Inbox 去重的条数
+     * @param duplicate   本轮被判定为重复投递的条数（V2 起恒为 0，见指标描述）
      * @param rejected    本轮拒绝动作失败的条数
      * @param deferred    本轮"可重试失败但已 ACK"的条数（``consumed`` 的子集）
      * @param held        本轮因本地队列满而故意不确认的条数（背压）

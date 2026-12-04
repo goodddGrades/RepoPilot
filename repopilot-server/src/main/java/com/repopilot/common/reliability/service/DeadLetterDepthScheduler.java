@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
  * <p><b>为什么要有这个定时任务</b>：死信是"消费者最终没能处理"的消息，
  * 它不体现在任何数据库表里——
  * 在 {@code outbox_events} 里它仍然是 {@code PUBLISHED}，
- * 在 {@code inbox_events} 里它可能根本没有记录。
+ * 业务表里也不会留下任何痕迹。
  * <b>只有 broker 知道死信有多少</b>。
  *
  * <p><b>为什么探测失败不当作 0</b>：0 表示"确定没有死信"，

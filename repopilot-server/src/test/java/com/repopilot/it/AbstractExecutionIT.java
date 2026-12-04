@@ -73,7 +73,8 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
         // 不清会让上一个用例的 PENDING 事件被本用例的发布扫描捞走，
         // 断言"本轮发布了 N 条"就会数到别人的事件
         jdbc.update("DELETE FROM outbox_events");
-        jdbc.update("DELETE FROM inbox_events");
+        // V2 Step 4 起 inbox_events 已被 V8 迁移删除，消息去重改由
+        // claim-one 的条件更新保证，这里没有需要清理的去重表了
     }
 
     /** 一次可用实验所需的已发布版本。 */

@@ -60,8 +60,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| [`contracts/database-schema.json`](./contracts/database-schema.json) | 数据库字段/索引/外键/CHECK 的**唯一来源**，先改此文件再生成迁移与文档 |
-| [`contracts/migrations.lock.json`](./contracts/migrations.lock.json) | 已发布迁移的 sha256 冻结记录：冻结后只新增迁移，不改历史 |
+| [`contracts/database-schema.json`](./contracts/database-schema.json) | 数据库字段/索引/**逻辑关联**/CHECK 的**唯一来源**，先改此文件再生成实体与文档。`foreign_keys` 只是"谁引用谁"的声明，不落成物理外键（V2 Step 4） |
 | [`contracts/openapi-common.yaml`](./contracts/openapi-common.yaml) | 公共响应、错误、分页、ULID 组件（只含公共部分） |
 | [`contracts/openapi-execution.yaml`](./contracts/openapi-execution.yaml) | 执行链路（实验/Run/Worker 协议/附件）路由与 Schema |
 | [`contracts/openapi-import.yaml`](./contracts/openapi-import.yaml) | 离线轨迹导入（批次/进度/行级错误）路由与 Schema |
@@ -69,7 +68,7 @@
 | [`contracts/openapi-evaluation.yaml`](./contracts/openapi-evaluation.yaml) | 评测执行（重评批次/取消、评测 Attempt 心跳与结论提交）路由与 Schema |
 | [`contracts/openapi-annotation.yaml`](./contracts/openapi-annotation.yaml) | 人工标注与失败归因（复核任务创建/原子领取/提交/审核/取消、派单建议）路由与 Schema |
 | [`contracts/openapi-reporting.yaml`](./contracts/openapi-reporting.yaml) | 实验报告（`GET /experiments/{id}/report`：槽位级指标/配对回归/门禁）路由与 Schema |
-| [`contracts/openapi-messaging.yaml`](./contracts/openapi-messaging.yaml) | 消息可靠性（`POST /internal/v1/notifications/accept`：唤醒登记/inbox 去重/隔离）路由与 Schema |
+| [`contracts/openapi-messaging.yaml`](./contracts/openapi-messaging.yaml) | 消息可靠性（消费统计上报/死信查询与重放）路由与 Schema。V2 起没有"唤醒登记"入口 |
 | [`contracts/event-envelope.schema.json`](./contracts/event-envelope.schema.json) | 事件信封 |
 | [`contracts/trace-event.schema.json`](./contracts/trace-event.schema.json) | 轨迹事件 |
 | [`contracts/dataset-case.schema.json`](./contracts/dataset-case.schema.json) | 数据集样本 |

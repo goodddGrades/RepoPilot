@@ -29,7 +29,8 @@ import java.time.Instant;
  * MANDATORY 让这两种错误在第一次调用时就炸出来：要么你在事务里，要么明确报错。
  *
  * <p>这是"至少一次"而不是"恰好一次"：事务保证了「状态变了」与「通知写了」同生共死，
- * 但发布环节仍可能重复投递。去重由消费者侧的 inbox 负责（见 {@code InboxService}）。
+ * 但发布环节仍可能重复投递。重复由消费者侧的 {@code claim-one} 条件更新吸收——
+ * 同一个 Run 只能被占一次，多出来的投递抢不到任何东西。
  */
 @Service
 public class OutboxWriter {

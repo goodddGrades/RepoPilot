@@ -46,10 +46,8 @@ public class RetentionController {
     /** 清理状态：各状态行数、保留期配置、最后一次执行的删除量与结果。 */
     public record RetentionView(List<OutboxEventMapper.StatusCount> outboxByStatus,
                                 int outboxRetentionDays,
-                                int inboxRetentionDays,
                                 int batchSize,
                                 long lastOutboxDeleted,
-                                long lastInboxDeleted,
                                 String lastRunResult,
                                 long lastRunEpochSecond,
                                 long lastSuccessEpochSecond,
@@ -60,10 +58,8 @@ public class RetentionController {
             return new RetentionView(
                     status.outboxByStatus(),
                     status.outboxRetentionDays(),
-                    status.inboxRetentionDays(),
                     status.batchSize(),
                     status.lastOutboxDeleted(),
-                    status.lastInboxDeleted(),
                     status.lastRunResult(),
                     service.lastRunEpochSecond(),
                     service.lastSuccessEpochSecond(),
@@ -81,7 +77,7 @@ public class RetentionController {
      *
      * <p>返回的是<b>执行后</b>的快照而不是"本次删了 N 行"：
      * 后者会诱使调用方把返回值当成累计值来用。删除量在
-     * {@code lastOutboxDeleted / lastInboxDeleted} 里，语义明确是"最后一轮"。
+     * {@code lastOutboxDeleted} 里，语义明确是"最后一轮"。
      *
      * <p>幂等：没有可删的行时删除量为 0，重复调用不会报错也不会多删。
      */

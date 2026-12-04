@@ -21,18 +21,35 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * <p>断言的是 MySQL 错误码而不是异常类型：
  * <ul>
  *   <li>1062 duplicate entry —— 唯一键/主键；</li>
- *   <li>1452 foreign key constraint fails —— 外键不存在或跨归属；</li>
- *   <li>1451 cannot delete or update a parent row —— RESTRICT；</li>
  *   <li>3819 check constraint violated —— CHECK。</li>
  * </ul>
  * 只断言"抛异常"是不够的：语法错误也会抛异常，但那是测试写错而不是约束生效。
+ *
+ * <p><b>V2 Step 4 删掉了 1451 / 1452 那一组</b>：V8 迁移把 V1~V7 建的 47 条物理外键
+ * 全部删除，MySQL 不会再返回这两个错误码，留着这些用例只会得到
+ * "预期抛异常、实际插入成功"的假失败。
+ *
+ * <p>它们原本守的三类不变式并没有消失，只是换了守卫：
+ * <table border="1">
+ *   <caption>外键约束的去处</caption>
+ *   <tr><th>原约束</th><th>现在由谁守</th></tr>
+ *   <tr><td>父实体必须存在（1452）</td>
+ *       <td>写入入口的显式校验，如 {@code EvaluationBatchService.require()}、
+ *           {@code experimentMapper.findById()} → {@code RESOURCE_NOT_FOUND}</td></tr>
+ *   <tr><td>子记录必须属于同一实验（复合外键）</td>
+ *       <td>{@code EvaluationBatchService.requireReevaluable()} →
+ *           "Run 不属于该实验"，由 {@code EvaluationEngineIT} 覆盖</td></tr>
+ *   <tr><td>父行被引用时不能删（1451）</td>
+ *       <td>没有删除 Run / 批次的入口，这条路径不存在</td></tr>
+ * </table>
+ *
+ * <p>唯一键与 CHECK 仍然留在数据库里——它们的开销远小于外键的锁成本，
+ * 而且防的是"两个并发请求撞同一行"这种应用层很难无锁判定的问题。
  */
 @Transactional
 class ConstraintIT extends AbstractDatabaseIT {
 
     private static final int DUPLICATE_ENTRY = 1062;
-    private static final int FOREIGN_KEY_MISSING = 1452;
-    private static final int DELETE_RESTRICTED = 1451;
     private static final int CHECK_VIOLATED = 3819;
 
     @Autowired
@@ -86,50 +103,9 @@ class ConstraintIT extends AbstractDatabaseIT {
     }
 
     @Test
-    void parentBatchFromAnotherExperimentShouldBeRejected() {
-        String otherExperiment = otherExperiment();
-
-        assertSqlState(FOREIGN_KEY_MISSING, () ->
-                fixtures.batch(otherExperiment, graph.planVersionId(), 1, "REEVALUATION", graph.batchId()));
-    }
-
-    @Test
     void registeringSameRunTwiceInBatchShouldBeRejected() {
         assertSqlState(DUPLICATE_ENTRY, () ->
                 fixtures.batchRun(graph.batchId(), graph.runId(), graph.experimentId()));
-    }
-
-    @Test
-    void registeringRunOfAnotherExperimentShouldBeRejected() {
-        String otherExperiment = otherExperiment();
-        String otherTarget = fixtures.target(otherExperiment, "target-other", graph.agentVersionId(), 1);
-        String otherRun = fixtures.run(otherExperiment, otherTarget, graph.caseId(), "ONLINE", 1);
-        String otherBatch = fixtures.batch(otherExperiment, graph.planVersionId(), 1, "INITIAL", null);
-
-        // 登记表 experiment_id 取被评测批次所属实验，两条复合外键就不可能同时满足
-        assertSqlState(FOREIGN_KEY_MISSING, () ->
-                fixtures.batchRun(otherBatch, graph.runId(), otherExperiment));
-        assertSqlState(FOREIGN_KEY_MISSING, () -> fixtures.batchRun(otherBatch, otherRun, graph.experimentId()));
-    }
-
-    @Test
-    void jobForRunNotRegisteredInBatchShouldBeRejected() {
-        String otherTarget = fixtures.target(graph.experimentId(), "target-b", graph.agentVersionId(), 1);
-        String unregisteredRun = fixtures.run(graph.experimentId(), otherTarget, graph.caseId(), "ONLINE", 1);
-
-        assertSqlState(FOREIGN_KEY_MISSING, () ->
-                fixtures.job(unregisteredRun, graph.batchId(), graph.planVersionId(), graph.planItemId()));
-    }
-
-    @Test
-    void jobWithPlanItemFromOtherPlanVersionShouldBeRejected() {
-        String secondPlanVersion = fixtures.secondPlanVersion(graph.planId(), 2);
-        String evaluatorId = fixtures.evaluator("rule.other", 1);
-        String foreignItem = fixtures.planItem(secondPlanVersion, evaluatorId, 1);
-
-        // Job 声明方案版本 V1，却引用 V2 的算子项：复合外键 (plan_version_id, plan_item_id) 拒绝
-        assertSqlState(FOREIGN_KEY_MISSING, () ->
-                fixtures.job(graph.runId(), graph.batchId(), graph.planVersionId(), foreignItem));
     }
 
     @Test
@@ -193,12 +169,6 @@ class ConstraintIT extends AbstractDatabaseIT {
     }
 
     @Test
-    void deletingReferencedRunShouldBeRestricted() {
-        assertSqlState(DELETE_RESTRICTED, () ->
-                jdbc.update("DELETE FROM evaluation_runs WHERE id = ?", graph.runId()));
-    }
-
-    @Test
     void duplicateTraceEventIdShouldBeRejected() {
         String eventId = Ulid.newId();
         Timestamp now = Timestamp.from(Instant.now());
@@ -215,12 +185,6 @@ class ConstraintIT extends AbstractDatabaseIT {
                         + " result_json, generated_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
                 Ulid.newId(), jobId, attemptId, "PASS", score, "{}", "RULE",
                 Timestamp.from(Instant.now()));
-    }
-
-    private String otherExperiment() {
-        String datasetVersionId = graph.datasetVersionId();
-        return fixtures.experiment("exp-other-" + Ulid.newId().substring(20), "ONLINE",
-                datasetVersionId, graph.planVersionId());
     }
 
     private void assertSqlState(int expectedCode, Runnable action) {

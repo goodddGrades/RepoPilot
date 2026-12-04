@@ -65,11 +65,11 @@ Run 的 required Job 必须全部达到 COMPLETED 才能技术完成；NOT_APPLI
 
 业务状态变化和 Outbox 插入同一事务。发布器短事务领取 PENDING 到租约；不持锁跨网络；持久化消息、durable 队列、publisher confirms、mandatory routing；确认成功且未被退回才标记 PUBLISHED。确认丢失可能重发，必须允许重复。
 
-消费者在数据库事务内写入 inbox 唯一(consumer_name,event_id)和短时调度效果，事务提交后手动 ACK。长时间 Agent 执行通过数据库 Attempt 承接，不保持 MQ 消息未确认直到模型完成。重复通知可 ACK；不支持的事件版本进入隔离队列，不能无限 requeue。消费成功不代表 Agent 成功。
+消费者把消息里的 (kind,id) 放进本地有界队列后手动 ACK；本地队列满则不 ACK，靠 prefetch=1 形成背压。长时间 Agent 执行通过数据库 Attempt 承接，不保持 MQ 消息未确认直到模型完成。重复通知也照常 ACK：去重由 claim-one 的条件更新保证，第二次只影响 0 行并返回 409；不支持的事件版本进入隔离队列，不能无限 requeue。消费成功不代表 Agent 成功。
 
-Outbox 超限置 FAILED并告警；人工重新投递保留同 event_id，增加发布次数；已成功 Inbox 消息不重新产生副作用。轮询扫描负责发现通知遗漏，MQ只是加速。Redis锁不是正确性前提。
+Outbox 超限置 FAILED并告警；人工重新投递保留同 event_id，增加发布次数；已经抢到 Run 的重复唤醒不会重新产生副作用（claim-one 影响 0 行）。轮询扫描负责发现通知遗漏，MQ只是加速。Redis锁不是正确性前提。
 
-发布确认回写须匹配当前claimToken和有效发布租约，失效发布器不能将新领取者的事件错误标为已发布。Inbox同eventId异payloadHash应隔离并告警，不能当作正常重复静默ACK。数据库通知消费只做短事务唤醒登记；Python消费者通过`POST /internal/v1/notifications/accept`完成inbox事务，不直连MySQL；路由见API契约。
+发布确认回写须匹配当前claimToken和有效发布租约，失效发布器不能将新领取者的事件错误标为已发布。V2删除了Inbox表与`POST /internal/v1/notifications/accept`入口：去重位置从"消息入口的唯一键"后移到"副作用入口的条件更新"，由`claim-one`一条带全部条件的UPDATE决定谁赢，影响行数1是赢家、0是输家。这解决了V1的一个真实代价——登记写在claim之前，后端抖一下这条唤醒就变成"待重试"，而任务其实还在库里等着。Python消费者不再向后端登记，只解析信封并本地排队，不直连MySQL；路由见API契约。
 
 ## 限流（TASK-014）
 

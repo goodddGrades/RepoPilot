@@ -29,9 +29,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * 把真实 DDL 与 {@code docs/contracts/database-schema.json} 逐项比对。
  *
- * <p>这是本任务最重要的一条测试：设计文档说"28 张表、47 条外键、每条外键都有显式索引"，
+ * <p>这是本任务最重要的一条测试：设计文档说"27 张表、每列类型可空性、每条关联都有显式索引"，
  * 但文档不会自己证明。这里读取 {@code information_schema}，逐表逐列比对，
  * 任何"迁移写漏了"或"InnoDB 偷偷建了索引"都会失败。
+ *
+ * <p><b>V2 Step 4 改了口径</b>：原来有一条断言"47 条物理外键必须存在且带前缀索引"。
+ * 去外键之后它变成两条——一条反向断言"整库 0 条物理外键"，
+ * 一条保留原断言里真正有价值的那一半"每条逻辑关联列必须有前缀索引"。
+ * 直接删掉的话，去外键会顺手把"索引也不能少"一起丢掉，
+ * 而那个才是 JOIN 性能的唯一保障。
  *
  * <p>不比对的项：列默认值（BOOLEAN 的 true 在库里是 1，属类型别名差异）与索引/约束名称
  * （名称不承载语义，且生成器会随长度截断）。
@@ -142,28 +148,50 @@ class SchemaDictionaryIT extends AbstractDatabaseIT {
         assertThat(problems).isEmpty();
     }
 
+    /**
+     * 反向断言：整库不该再有<b>任何</b>物理外键。
+     *
+     * <p>这条比"外键都在"更重要。V8 迁移里逐条写了 47 个 DROP FOREIGN KEY，
+     * 漏一条不会有任何报错——迁移照样成功、测试照样跑、只是那条约束还在。
+     * 而残留的物理外键正是要消除的东西：InnoDB 在插入子行时会先对被引用行
+     * 加共享锁，高并发下这把共享锁会参与锁升级，成为死锁的源头之一。
+     *
+     * <p>所以断言必须问"剩下几条"，而不是"我删的那几条还在不在"。
+     */
     @Test
-    void everyForeignKeyShouldExistWithExplicitLeadingIndex() {
+    void noPhysicalForeignKeyShouldRemain() {
+        Map<String, String> remaining = readForeignKeys();
+
+        assertThat(remaining)
+                .as("整库仍有物理外键，V8 迁移漏删了：%s", remaining.values())
+                .isEmpty();
+    }
+
+    /**
+     * 逻辑关联的列上必须仍有前缀索引。
+     *
+     * <p>字典里的 {@code foreign_keys} 现在只是"谁引用谁"的声明，不落成约束。
+     * 但这条索引不能跟着一起删：
+     * <ul>
+     *   <li>JOIN 与按父 ID 反查子行的性能全靠它；</li>
+     *   <li>应用层做"删父行前先确认没有子行"的校验时，走的也是这个索引；</li>
+     *   <li>它原本是外键的隐式索引，去外键后若不显式建，查询会静默退化成全表扫描。</li>
+     * </ul>
+     */
+    @Test
+    void everyLogicalRelationShouldStillHaveLeadingIndex() {
         JsonNode tables = dictionary().get("tables");
-        Map<String, String> actualForeignKeys = readForeignKeys();
         Map<String, List<String>> indexes = readIndexes();
         List<String> problems = new ArrayList<>();
 
         tables.fieldNames().forEachRemaining(table -> {
             for (JsonNode fk : tables.get(table).get("foreign_keys")) {
                 List<String> columns = toList(fk.get("columns"));
-                List<String> referenced = toList(fk.get("references_columns"));
-                String signature = table + "|" + String.join(",", columns) + "->"
-                        + fk.get("references_table").asText() + "|" + String.join(",", referenced)
-                        + "|" + fk.get("on_delete").asText();
-                if (!signature.equals(actualForeignKeys.get(table + "|" + String.join(",", columns)))) {
-                    problems.add("外键缺失或不一致: " + signature);
-                }
                 boolean hasLeadingIndex = indexes.values().stream()
                         .anyMatch(key -> key.size() >= columns.size()
                                 && key.subList(0, columns.size()).equals(columns));
                 if (!hasLeadingIndex) {
-                    problems.add("外键缺显式前缀索引: " + table + " " + columns);
+                    problems.add("逻辑关联缺前缀索引: " + table + " " + columns);
                 }
             }
         });

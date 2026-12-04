@@ -4,14 +4,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.repopilot.common.reliability.entity.OutboxEvent;
-import com.repopilot.common.reliability.mapper.InboxEventMapper;
 import com.repopilot.common.reliability.mapper.OutboxEventMapper;
 import com.repopilot.common.reliability.messaging.EventPublisher;
 import com.repopilot.common.reliability.messaging.PublishOutcome;
 import com.repopilot.common.reliability.messaging.RabbitTopology;
 import com.repopilot.common.reliability.messaging.RabbitTopologyDeclarer;
 import com.repopilot.common.reliability.service.DeadLetterService;
-import com.repopilot.common.reliability.service.InboxService;
 import com.repopilot.common.reliability.service.OutboxPublisherService;
 import com.repopilot.common.reliability.service.RetentionService;
 import org.junit.jupiter.api.DisplayName;
@@ -63,12 +61,6 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
 
     @Autowired
     private OutboxEventMapper outbox;
-
-    @Autowired
-    private InboxEventMapper inboxMapper;
-
-    @Autowired
-    private InboxService inbox;
 
     @Autowired
     private RetentionService retention;
@@ -285,51 +277,6 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
         assertThat(marked).as("token 不匹配 = 别的发布器持有").isEqualTo(0);
     }
 
-    // ------------------------------------------------------------------ D：Inbox 去重
-
-    @Test
-    @DisplayName("D1 同内容重复被识别为 DUPLICATE，不产生第二次副作用")
-    void duplicateIsDetected() throws Exception {
-        ObjectNode envelope = envelope(pendingEvent("run.ready", Instant.now()));
-        String consumer = "worker-dedup-" + System.nanoTime();
-
-        assertThat(inbox.accept(consumer, envelope).outcome())
-                .isEqualTo(InboxService.Outcome.ACCEPTED);
-        assertThat(inbox.accept(consumer, envelope).outcome())
-                .as("同 eventId 同内容 = 正常重复（confirm 丢失导致重发）")
-                .isEqualTo(InboxService.Outcome.DUPLICATE);
-        assertThat(inbox.accept(consumer, envelope).outcome())
-                .isEqualTo(InboxService.Outcome.DUPLICATE);
-    }
-
-    @Test
-    @DisplayName("D2 同 eventId 异内容被判为冲突：数据损坏必须让人看见")
-    void payloadConflictIsDetected() throws Exception {
-        OutboxEvent event = pendingEvent("run.ready", Instant.now());
-        ObjectNode envelope = envelope(event);
-        String consumer = "worker-conflict-" + System.nanoTime();
-        inbox.accept(consumer, envelope);
-
-        // 改 payload 但保留 eventId —— 模拟上游改写已发出事件或数据传输损坏
-        ObjectNode tampered = envelope.deepCopy();
-        ((ObjectNode) tampered.get("payload")).put("runId", "01M5B0000000000000000000000");
-
-        InboxService.Result result = inbox.accept(consumer, tampered);
-        assertThat(result.outcome())
-                .as("同 eventId 不同内容绝不能当正常重复静默吞掉")
-                .isEqualTo(InboxService.Outcome.PAYLOAD_CONFLICT);
-    }
-
-    @Test
-    @DisplayName("D3 未知信封版本进隔离，不尝试尽力解析")
-    void unsupportedVersionIsQuarantined() throws Exception {
-        ObjectNode envelope = envelope(pendingEvent("run.ready", Instant.now()));
-        envelope.put("schemaVersion", 99);
-        InboxService.Result result = inbox.accept(
-                "worker-unsupported-" + System.nanoTime(), envelope);
-        assertThat(result.outcome()).isEqualTo(InboxService.Outcome.UNSUPPORTED_VERSION);
-    }
-
     // ------------------------------------------------------------------ E：保留策略
 
     @Test
@@ -451,49 +398,6 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
     }
 
     @Test
-    @DisplayName("E4 Inbox 清理必须超过去重窗口，否则同一条消息会重新执行副作用")
-    void inboxRetentionRespectsDedupWindow() throws Exception {
-        ObjectNode envelope = envelope(pendingEvent("run.ready", Instant.now()));
-        String consumer = "worker-retention-" + System.nanoTime();
-        inbox.accept(consumer, envelope);
-        String eventId = envelope.get("eventId").asText();
-
-        // accept() 用 Instant.now() 写入 created_at，而默认保留期是 30 天——
-        // 直接跑清理当然清不掉。要测"超过保留期会被清"必须把时间**推进**，
-        // 而不是假装写了个 60 天前的时间（第一版就这么写，结果断言在
-        // "Optional 不为空"上失败：被测代码其实是对的，是测试造的数据不对）。
-        Instant beyondWindow = Instant.now().minus(Duration.ofDays(31));
-        jdbc.update("UPDATE inbox_events SET created_at = ? WHERE consumer_name = ?",
-                java.sql.Timestamp.from(beyondWindow), consumer);
-
-        retention.purgeExpired();
-
-        assertThat(inboxMapper.findPayloadHash(consumer, eventId))
-                .as("超过去重窗口的记录会被清理——这是配置生效的证明")
-                .isEmpty();
-        InboxService.Result afterCleanup = inbox.accept(consumer, envelope);
-        assertThat(afterCleanup.outcome())
-                .as("去重记录已清理 → 同消息会被重新受理并可能重复执行副作用，"
-                        + "所以 inbox-days 必须显著长于 Outbox 重试窗口")
-                .isEqualTo(InboxService.Outcome.ACCEPTED);
-    }
-
-    @Test
-    @DisplayName("E5 清理只删过期数据，未过期的 Inbox 记录必须保留")
-    void inboxRetentionKeepsFreshRecords() throws Exception {
-        ObjectNode envelope = envelope(pendingEvent("run.ready", Instant.now()));
-        String consumer = "worker-fresh-" + System.nanoTime();
-        inbox.accept(consumer, envelope);
-
-        retention.purgeExpired();
-
-        assertThat(inboxMapper.findPayloadHash(consumer,
-                        envelope.get("eventId").asText()))
-                .as("刚写入的去重记录必须保留")
-                .isPresent();
-    }
-
-    @Test
     @DisplayName("E6 人工清理 FAILED 必须显式指定时间下界")
     void failedPurgeRequiresExplicitCutoff() throws Exception {
         assertThat(org.junit.jupiter.api.Assertions.assertThrows(
@@ -591,27 +495,26 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
     }
 
     @Test
-    @DisplayName("F3 重放保留原 eventId，重放后 Inbox 去重仍然生效")
-    void replayPreservesEventIdAndDedupStillApplies() throws Exception {
+    @DisplayName("F3 重放保留原 eventId，消费者侧因此能识别为同一次投递")
+    void replayPreservesEventId() throws Exception {
         purgeDlq();
         // 用真实生成的 eventId，避免"测试自己造 ID"与生产路径不一致
         OutboxEvent event = insertPublishedOutbox();
         String eventId = event.getId();
         ObjectNode envelope = envelope(event);
-        // 把**与Inbox 登记完全相同的信封**投进 DLQ：
-        // 只有这样"重放后仍被去重"才是真的在验证同一个不变式
         publishRawToDlq(objectMapper.writeValueAsString(envelope));
-
-        // 先让消费者"看过"这条消息：Inbox 里已有记录
-        InboxService.Result first = inbox.accept("worker-replay", envelope);
-        assertThat(first.outcome()).isEqualTo(InboxService.Outcome.ACCEPTED);
-        assertThat(inboxMapper.findPayloadHash("worker-replay", eventId))
-                .as("前置条件：Inbox 里应有这条记录").isPresent();
 
         DeadLetterService.ReplayResult result = deadLetters.replay(List.of(eventId), 10);
 
         assertThat(result.replayed()).as("应重放成功").isEqualTo(1);
-        // 关键不变式：eventId 不变 → 消费者侧仍能去重 → 不会重复执行副作用
+        // 关键不变式：eventId 必须原样保留。
+        //
+        // V2 之前这条断言后面还跟一句"重放后 Inbox 去重仍然生效"——
+        // Inbox 删掉之后，能挡住重复副作用的只剩 claim 那条条件 UPDATE。
+        // 但它挡重复靠的不是 eventId，而是"这个 Run 已经被占用"，
+        // 所以"换 ID 会重复执行"这个担忧本身就消失了：换 ID 也照样抢不到。
+        // 保留 eventId 的价值变成了可追溯——同一条消息在 DLQ、Outbox
+        // 与消费者日志里能对上，排查时不必靠时间戳猜。
         assertThat(result.replayedEventIds()).containsExactly(eventId);
         assertThat(dlqDepth()).as("重放后死信应离开 DLQ").isZero();
     }

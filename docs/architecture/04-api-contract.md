@@ -215,6 +215,6 @@ HTTP重试只对超时、连接错误、429、503等暂时错误使用同一请�
 
 ## OpenAPI 落实
 
-TASK-011新增内部通知入口：`POST /internal/v1/notifications/accept`，Worker Bearer凭证校验consumerName权限，正文{consumerName,event:EventEnvelope}，信封遵守event-envelope.schema.json。Java在同一短事务校验资源与当前状态、写Inbox去重记录，返回200 data={eventId,status:ACCEPTED或DUPLICATE,resourceId}。同ID异正文409；无权限403；未知版本400；瞬时数据库错误503。Python收到200后ACK并唤醒本地领取循环；即便唤醒丢失，定期领取仍会恢复。此入口不创建第二份Run/Job，也不运行长任务。
+V2删除内部通知入口：~~`POST /internal/v1/notifications/accept`~~ 已随 Inbox 一起去掉（V2 Step 4）。消费者收到消息后不再向后端登记，而是解析信封里的 `(kind, id)` 直接调 `POST /internal/v1/work/claim-one` 点名抢占：200 返回可执行任务，409 `NOT_CLAIMABLE` 表示已被别人领走 / 状态未就绪 / 能力不匹配——对消费者是同一种处置（ACK 丢弃，等巡逻重投）。重复投递的去重因此从"消息入口的唯一键"后移到"副作用入口的条件更新"，`claim-one` 的 `affected rows` 是唯一权威判据。
 
 `docs/contracts/openapi-common.yaml`只提供公共组件，不宣称已覆盖全部路由。TASK-002需把公共响应、错误码、RequestId与健康接口接入现有springdoc方式；后续每TASK补齐新增路由的实际请求/响应Schema及示例，CI导出并检查与本路由表一致，不能只靠手写Markdown充当完整OpenAPI实现。

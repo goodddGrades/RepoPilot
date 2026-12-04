@@ -7,7 +7,7 @@ import org.apache.ibatis.annotations.Select;
  * 消息链路的<b>只读观测查询</b>（TASK-013-E）。
  *
  * <p><b>为什么不把这些方法加进各表的 Mapper</b>：它们跨越多张表
- * （outbox × inbox × runs × attempts），语义上属于"链路观测"而不是"某张表的读写"。
+ * （outbox × runs × attempts），语义上属于"链路观测"而不是"某张表的读写"。
  * 放在独立 Mapper 里，运维想找"这条指标从哪来"时只需要看一个文件。
  *
  * <p><b>这些查询全部只读</b>：观测路径绝不能修改业务数据。
@@ -70,38 +70,55 @@ public interface ReliabilityMetricsMapper {
     long countExpiredRunningAttempts();
 
     /**
-     * 消息端到端延迟：从发布者确认发出，到消费者登记进 Inbox，过去了多少秒。
+     * 消息端到端延迟：从发布者确认发出，到任务<b>第一次被领取</b>，过去了多少秒。
      *
-     * <p><b>关联方式</b>：{@code outbox_events.id} 就是事件的 eventId
-     * （{@code OutboxWriter} 写库时用同一个 ULID 做主键与信封 eventId），
-     * 而 {@code inbox_events.event_id} 记的也是同一个值，所以可以直接 JOIN。
+     * <p><b>口径为什么变了（V2 Step 4）</b>：原实现关联 {@code inbox_events}，
+     * 量的是"发布确认 → 消费者登记"。Inbox 删除后这条路没了，但问题本身还在：
+     * 我们仍然想知道"一条消息确认发出之后，隔了多久才真的有人开始干活"。
+     * 新的落点是 {@code run_attempts.started_at}（Run）与
+     * {@code evaluation_job_attempts.started_at}（评测 Job）——这比"登记"更贴近
+     * 用户感知：登记成功不代表有人执行，开始执行才是。
      *
-     * <p><b>为什么对 Inbox 侧先去重</b>：Inbox 的唯一键是
-     * {@code (consumer_name, event_id)}。同一个事件如果被两个不同的 consumer_name 登记过，
-     * 直接 JOIN 会让这一行出现两次，{@code AVG} 于是把它算了两遍——
-     * 样本量被悄悄放大，均值失真。去重后每个事件只贡献一次。
+     * <p><b>关联方式</b>：{@code OutboxWriter} 写库时用同一个 ULID 作为
+     * {@code outbox_events.id} 与信封 eventId，而 {@code aggregate_id} 就是
+     * 该事件指向的主体（{@code run.ready} → runId，{@code evaluation.ready} → jobId）。
      *
-     * <p><b>为什么过滤掉负值</b>：重放的消息，其 Inbox 记录是<b>首次</b>消费时写的
-     * （重放会命中去重），所以 {@code processed_at} 可能早于
-     * {@code published_at}。这属于正常现象（重放路径），不是"负延迟"，
-     * 混进平均值会把指标拉成负数，看起来像时钟错乱。
+     * <p><b>为什么要用相关子查询取 MIN(started_at)</b>：一个 Run 可能有多次 Attempt
+     * （重试），直接 JOIN 会让同一事件出现多行，把样本量悄悄放大、均值失真。
+     * 取最早一次开始时间，等于"这个消息第一次被响应是什么时候"。
+     * 顺带好处是只扫最近 100 条事件，每个事件一次索引查找，不做全表聚合。
+     *
+     * <p><b>为什么过滤掉负值</b>：重放的消息，其 Attempt 记录是<b>首次</b>执行时写的，
+     * 所以 {@code started_at} 可能早于 {@code published_at}。这属于正常现象，
+     * 不是"负延迟"，混进平均值会把它拉成负数，看起来像时钟错乱。
      */
     @Select("""
             SELECT COALESCE(AVG(lag_seconds), 0)
-              FROM (SELECT DISTINCT
-                           o.id,
-                           TIMESTAMPDIFF(MICROSECOND, o.published_at, i.processed_at) / 1000000.0
-                             AS lag_seconds
-                      FROM (SELECT id, published_at
+              FROM (SELECT TIMESTAMPDIFF(MICROSECOND, o.published_at,
+                                  (SELECT MIN(a.started_at)
+                                     FROM run_attempts a
+                                    WHERE a.run_id = o.aggregate_id)) / 1000000.0
+                              AS lag_seconds
+                      FROM (SELECT aggregate_id, published_at
                               FROM outbox_events
                              WHERE status = 'PUBLISHED'
                                AND published_at IS NOT NULL
+                               AND event_type = 'run.ready'
                              ORDER BY published_at DESC
                              LIMIT 100) o
-                      JOIN (SELECT event_id, MIN(processed_at) AS processed_at
-                              FROM inbox_events
-                             GROUP BY event_id) i ON i.event_id = o.id
-                     WHERE i.processed_at >= o.published_at) d
+                    UNION ALL
+                    SELECT TIMESTAMPDIFF(MICROSECOND, o.published_at,
+                                  (SELECT MIN(a.started_at)
+                                     FROM evaluation_job_attempts a
+                                    WHERE a.job_id = o.aggregate_id)) / 1000000.0
+                      FROM (SELECT aggregate_id, published_at
+                              FROM outbox_events
+                             WHERE status = 'PUBLISHED'
+                               AND published_at IS NOT NULL
+                               AND event_type = 'evaluation.ready'
+                             ORDER BY published_at DESC
+                             LIMIT 100) o) d
+             WHERE lag_seconds >= 0
             """)
     double averageDeliveryLatencySeconds();
 
@@ -113,20 +130,31 @@ public interface ReliabilityMetricsMapper {
      */
     @Select("""
             SELECT COALESCE(MAX(lag_seconds), 0)
-              FROM (SELECT DISTINCT
-                           o.id,
-                           TIMESTAMPDIFF(MICROSECOND, o.published_at, i.processed_at) / 1000000.0
-                             AS lag_seconds
-                      FROM (SELECT id, published_at
+              FROM (SELECT TIMESTAMPDIFF(MICROSECOND, o.published_at,
+                                  (SELECT MIN(a.started_at)
+                                     FROM run_attempts a
+                                    WHERE a.run_id = o.aggregate_id)) / 1000000.0
+                              AS lag_seconds
+                      FROM (SELECT aggregate_id, published_at
                               FROM outbox_events
                              WHERE status = 'PUBLISHED'
                                AND published_at IS NOT NULL
+                               AND event_type = 'run.ready'
                              ORDER BY published_at DESC
                              LIMIT 100) o
-                      JOIN (SELECT event_id, MIN(processed_at) AS processed_at
-                              FROM inbox_events
-                             GROUP BY event_id) i ON i.event_id = o.id
-                     WHERE i.processed_at >= o.published_at) d
+                    UNION ALL
+                    SELECT TIMESTAMPDIFF(MICROSECOND, o.published_at,
+                                  (SELECT MIN(a.started_at)
+                                     FROM evaluation_job_attempts a
+                                    WHERE a.job_id = o.aggregate_id)) / 1000000.0
+                      FROM (SELECT aggregate_id, published_at
+                              FROM outbox_events
+                             WHERE status = 'PUBLISHED'
+                               AND published_at IS NOT NULL
+                               AND event_type = 'evaluation.ready'
+                             ORDER BY published_at DESC
+                             LIMIT 100) o) d
+             WHERE lag_seconds >= 0
             """)
     double maxDeliveryLatencySeconds();
 }
