@@ -70,6 +70,7 @@ public class JobAttemptService {
     private final ExperimentMapper experimentMapper;
     private final EvidenceValidator evidenceValidator;
     private final EvaluationAggregationService aggregation;
+    private final com.repopilot.common.reliability.service.OutboxWriter outbox;
     private final WorkerProperties props;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate tx;
@@ -81,6 +82,7 @@ public class JobAttemptService {
                              ExperimentMapper experimentMapper,
                              EvidenceValidator evidenceValidator,
                              EvaluationAggregationService aggregation,
+                             com.repopilot.common.reliability.service.OutboxWriter outbox,
                              WorkerProperties props,
                              ObjectMapper objectMapper,
                              PlatformTransactionManager transactionManager) {
@@ -91,9 +93,26 @@ public class JobAttemptService {
         this.experimentMapper = experimentMapper;
         this.evidenceValidator = evidenceValidator;
         this.aggregation = aggregation;
+        this.outbox = outbox;
         this.props = props;
         this.objectMapper = objectMapper;
         this.tx = new TransactionTemplate(transactionManager);
+    }
+
+    /**
+     * Job 到达终态后唤醒同一 Run 的下一个可执行 Job（串行链）。
+     *
+     * <p>为什么必须在终态事务内写 Outbox：Job 终态提交了而唤醒没写进去，
+     * 这个 Run 的后续算子就只能等巡逻重投——能跑，但白白慢一个窗口；
+     * 反过来先写唤醒再改状态，会让指向"还没就绪"的 Job 的消息先被消费掉。
+     *
+     * <p>只派发<b>一个</b>：按 {@code execution_order} 取最早的非终态 Job，
+     * 其前序此时必然已终态。多个 Worker 同时完成不同 Run 的 Job 互不影响。
+     */
+    private void dispatchNext(EvaluationJob job, Instant now) {
+        jobMapper.findNextRunnableJobId(job.getRunId(), job.getBatchId(), now,
+                        props.maxAttemptsPerJob())
+                .ifPresent(nextJobId -> outbox.writeEvaluationReady(nextJobId, job.getRunId()));
     }
 
     // ------------------------------------------------------------------ 心跳
@@ -155,6 +174,9 @@ public class JobAttemptService {
                 // 回滚 Attempt 与 Result：三者必须同时成立
                 throw stale("Job 已被其他尝试接管: " + job.getId());
             }
+            // 串行链的下一环：同一 Run 同批次的下一个 Job 由这里唤醒。
+            // 缺了它就只剩"消息丢了一次就永久停摆"——除巡逻外没有第二条路。
+            dispatchNext(job, now);
             return new WorkerDtos.JobCompleteResult(attemptId, "COMPLETED", job.getId());
         });
 
@@ -228,6 +250,8 @@ public class JobAttemptService {
                 return new Outcome(attemptStatus.name(), job.getId(), true, nextRetryAt);
             }
             jobMapper.markFailed(job.getId(), attemptId, errorCode, errorMessage, now);
+            // 技术失败也是终态：后续取证算子照常推进，不自动跳过
+            dispatchNext(job, now);
             return new Outcome(attemptStatus.name(), job.getId(), false, null);
         });
 
@@ -316,6 +340,7 @@ public class JobAttemptService {
                     "租约已过期，等待重试", now);
         } else {
             jobMapper.markFailed(job.getId(), attemptId, errorCode, "租约已过期，重试预算耗尽", now);
+            dispatchNext(job, now);
         }
         return job.getId();
     }

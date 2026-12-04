@@ -167,6 +167,73 @@ public interface OutboxEventMapper {
                         @Param("now") Instant now);
 
     /**
+     * 批量锁定候选（V2 重构 Step 2）。
+     *
+     * <p>与 {@link #lockPublishable} 条件逐条一致，只是把 id 集合一次锁住再返回完整行：
+     * 这样"领取"从 N 次往返变成 1 次，且返回的行直接带 {@code payload_json} 与
+     * {@code retry_count}，不需要再逐条回查。
+     *
+     * <p>{@code SKIP LOCKED} 仍然必需：候选查询与加锁不是同一时刻，
+     * 期间别的发布器可能已经领走其中几条。
+     */
+    @Select("""
+            <script>
+            SELECT id,
+                   aggregate_type,
+                   aggregate_id,
+                   event_type,
+                   event_version,
+                   payload_json,
+                   status,
+                   retry_count,
+                   next_retry_at,
+                   publisher_id,
+                   lease_until,
+                   claim_token_hash,
+                   published_at,
+                   created_at,
+                   updated_at
+              FROM outbox_events
+             WHERE id IN
+               <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+               AND status = 'PENDING'
+               AND retry_count &lt; #{maxAttempts}
+               AND (lease_until IS NULL OR lease_until &lt;= #{now})
+             FOR UPDATE SKIP LOCKED
+            </script>
+            """)
+    List<OutboxEvent> lockPublishableBatch(@Param("ids") List<String> ids,
+                                           @Param("now") Instant now,
+                                           @Param("maxAttempts") int maxAttempts);
+
+    /**
+     * 批量领取：把整批挂上同一个租约与令牌。
+     *
+     * <p>为什么批内共用一个 claimToken 是安全的：token 表达的是"这批租约是谁领的"，
+     * 不是消息身份。回写时 {@code id + claim_token_hash + 租约有效} 三者一起校验，
+     * 任何一方被重新领取都会写入新 token，失效方拿到 0 行。
+     */
+    @Update("""
+            <script>
+            UPDATE outbox_events
+               SET publisher_id = #{publisherId},
+                   lease_until = #{leaseUntil},
+                   claim_token_hash = #{claimTokenHash},
+                   next_retry_at = NULL,
+                   updated_at = #{now}
+             WHERE id IN
+               <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+               AND status = 'PENDING'
+               AND (lease_until IS NULL OR lease_until &lt;= #{now})
+            </script>
+            """)
+    int claimForPublishBatch(@Param("ids") List<String> ids,
+                             @Param("publisherId") String publisherId,
+                             @Param("leaseUntil") Instant leaseUntil,
+                             @Param("claimTokenHash") String claimTokenHash,
+                             @Param("now") Instant now);
+
+    /**
      * 确认已发布：broker confirm + mandatory 路由检查都通过后才调用。
      *
      * <p><b>fencing 在 WHERE 里</b>：{@code claim_token_hash} 必须等于本次领取写入的摘要，

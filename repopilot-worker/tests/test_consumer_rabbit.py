@@ -139,7 +139,7 @@ def test_message_is_acked_and_removed_from_queue(queue: str):
     这是替身给不出的断言——它只能验证"调用了 ack"，
     验证不了"broker 真的把它移走了"。
     """
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
     publish(envelope_bytes())
     time.sleep(0.5)
     assert queue_depth(queue) == 1
@@ -154,7 +154,7 @@ def test_message_is_acked_and_removed_from_queue(queue: str):
 
 
 def test_empty_queue_reports_empty(queue: str):
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
     result = consumer.drain_once()
     assert result["empty"] is True
     assert result["acked"] == 0
@@ -167,7 +167,7 @@ def test_duplicate_delivery_acks_each_time_without_error(queue: str):
     如果它导致进死信，死信队列会被正常重投塞满。
     """
     body = envelope_bytes()
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
 
     publish(body)
     time.sleep(0.4)
@@ -221,7 +221,7 @@ def test_contract_violation_reaches_dead_letter_queue(queue: str):
     日志显示"已拒绝"、计数显示 deadLettered=1，而 DLQ 里什么都没有。
     所以这个断言不能只检查 summary，必须检查 DLQ 的真实深度。
     """
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
 
     # 场景 1：非法 JSON
     publish(b"{not json at all")
@@ -242,7 +242,7 @@ def test_contract_violation_reaches_dead_letter_queue(queue: str):
 
 def test_dead_letter_preserves_original_envelope_and_death_reason(queue: str):
     """死信必须保留原始信封与 x-death 元数据，否则无法排查。"""
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
     publish(b'{"broken":')
     time.sleep(0.4)
     consumer.drain_once()
@@ -268,7 +268,7 @@ def test_dead_letter_preserves_original_envelope_and_death_reason(queue: str):
 
 def test_unknown_schema_version_goes_to_dead_letter_not_infinite_retry(queue: str):
     """未知信封版本重投多少次都不会变合法，必须一次性隔离。"""
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
     body = json.dumps({
         "schemaVersion": 99,
         "eventId": "01M5BZZZZZZZZZZZZZZZZZZZZZ",
@@ -279,13 +279,14 @@ def test_unknown_schema_version_goes_to_dead_letter_not_infinite_retry(queue: st
     time.sleep(0.4)
     result = consumer.drain_once()
     assert result["deadLettered"] == 1
-    assert result["retried"] == 0, \
-        "不可重试的消息绝不能 requeue——那会形成打死循环"
+    assert result["deferred"] == 0, \
+        "契约错误不能走『失败但已 ACK』这条路——那会把坏消息藏起来"
+    assert result["acked"] == 0, "不可重试的消息绝不能 ACK 掉"
 
 
 def test_valid_messages_never_reach_dead_letter_queue(queue: str):
     """反向断言：正常消息绝不能进死信。"""
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
     publish(envelope_bytes())
     time.sleep(0.4)
     consumer.drain_once()
@@ -313,435 +314,87 @@ def test_only_bound_routing_key_is_delivered(queue: str):
     drain("repopilot.run.ready")
 
 
-# ----------------------------------------------------------------- 真实退避重试
-#
-# 下面这些用例需要"重试层拓扑"存在：headers 交换机 + 3 档 TTL 队列。
-# 生产环境由 Java 侧 RabbitTopologyDeclarer 在启动时声明；
-# 这里自己声明一份，是为了让这一类测试能在**不起后端**的情况下跑。
+# ----------------------------------------------------------------- 失败结局（V2）
 
 
-RETRY_EXCHANGE = "repopilot.events.retry.v2"
-REPUBLISH_EXCHANGE = "repopilot.events.republish"
-REPUBLISH_QUEUE = "repopilot.retry.republish"
-RK_REPUBLISH = "retry.republish"
-RETRY_QUEUES = ["repopilot.retry.wait.t1", "repopilot.retry.wait.t2",
-                "repopilot.retry.wait.t3"]
-# 退避 TTL，**与 Java 侧 RabbitTopology.RETRY_BACKOFF_MILLIS 保持一致**。
-#
-# 曾经想用更短的 TTL（1.5 秒）让测试跑得快，但那是错的：
-# ``x-message-ttl`` 是**声明期参数**，``queue_declare`` 无法事后修改。
-# 测试用短 TTL 声明的队列，会让演示脚本 / 后端按生产 TTL 声明时抛
-# ``PRECONDITION_FAILED`` 并关掉 channel——两个"消费者"互相破坏对方的拓扑。
-# 运维在生产上改 TTL 时也会遇到完全一样的启动失败。
-#
-# 因此这里用**生产值**：慢，但与生产一字不差。
-# 需要快速验证机制时用一次性的隔离 vhost，不要动共享队列的参数。
-RETRY_TTL_MILLIS = {"t1": 5_000, "t2": 30_000, "t3": 120_000}
+def test_wakeup_failure_acks_and_leaves_no_copy_behind(queue: str):
+    """唤醒失败时消息必须被 ACK 掉，且不在任何队列里留副本。
 
-# 再发布队列的声明参数。x-dead-letter-exchange 是**声明期参数**，
-# queue_declare 无法事后修改：参数不一致时 broker 抛 PRECONDITION_FAILED
-# 并**关掉整个 channel**，后续声明全部失败。比直接失败更难排查。
-REPUBLISH_QUEUE_ARGS = {
-    "x-queue-type": "quorum",
-    # 必须配 DLX：这里会 basic_reject(requeue=false)，
-    # 没有 DLX 时 broker 直接丢弃被 reject 的消息，日志却显示"已拒绝"
-    "x-dead-letter-exchange": DLX,
-}
+    这条验证的是 V2 最关键的行为改变：**退避不在 broker 侧做**。
+    唤醒失败（后端不可用）只记 ``deferred``，任务由数据库
+    ``next_retry_at`` + ``WorkService.maintain()`` 兜底。
 
-
-def _delete_queue(queue: str) -> None:
-    """删队列（用于参数不符时重建）。失败不抛：队列可能不存在。"""
-    conn = connection()
-    try:
-        conn.channel().queue_delete(queue=queue)
-    except Exception:  # noqa: BLE001
-        pass
-    finally:
-        conn.close()
-
-
-def _is_precondition_failed(exc: BaseException) -> bool:
-    """判断异常是否是 broker 的 PRECONDITION_FAILED。
-
-    不能只看 ``str(exc)``：AMQP 客户端收到 channel.close 帧时抛
-    ``AMQPChannelError``，真正的 broker 回复在 ``repr`` 里。
+    为什么必须在真实 broker 上验证：``basic_ack`` 与"消息是否真的离开队列"
+    之间隔着 prefetch、未确认集合与连接状态。替身只能证明"我们调用了 ack"，
+    证明不了"队列深度真的变成 0"。
     """
-    text = f"{exc!r}"
-    cursor: BaseException | None = exc
-    guard = 0
-    while cursor is not None and guard < 5:
-        text += " " + str(cursor)
-        cursor = cursor.__cause__
-        guard += 1
-    return "PRECONDITION_FAILED" in text or " inequivalent arg " in text
-
-
-@pytest.fixture()
-def retry_topology(queue: str):
-    """声明一份与生产同构的退避拓扑（topic 重试交换机 + 等待队列 + 再发布）。
-
-    **队列名、交换机名、队列参数都与生产完全一致**——消费者代码里的
-    RETRY_EXCHANGE / REPUBLISH_QUEUE 是硬编码常量，名字必须对上；
-    TTL 也用生产值，因为它是声明期参数（见 RETRY_TTL_MILLIS 的说明）。
-    唯一差别是没有"删除并重建"的兜底之外的任何偏离。
-    """
-    # 先清掉可能存在的旧参数队列：x-dead-letter-exchange 是声明期参数，
-    # 参数不一致会 PRECONDITION_FAILED 并**关掉整个 channel**，
-    # 后续所有声明随之失败。队列里未消费的副本会丢——
-    # 这在测试环境可接受；生产环境由 Java 声明器的 deleteAndRedeclare
-    # 处理并记日志（权威副本在 outbox_events 里）。
-    for name in (REPUBLISH_QUEUE,) + tuple(RETRY_QUEUES):
-        _delete_queue(name)
-
-    conn = connection()
-    try:
-        channel = conn.channel()
-        # DLQ 由后端声明器创建，但本 fixture 要往它上面加 binding，
-        # 所以先确保它存在（幂等）
-        channel.queue_declare(queue=DLQ, durable=True,
-                              arguments={"x-queue-type": "quorum"})
-        channel.exchange_declare(exchange=RETRY_EXCHANGE, exchange_type="topic",
-                                 durable=True)
-        channel.exchange_declare(exchange=REPUBLISH_EXCHANGE, exchange_type="topic",
-                                 durable=True)
-        channel.queue_declare(queue=REPUBLISH_QUEUE, durable=True,
-                              arguments=REPUBLISH_QUEUE_ARGS)
-        channel.queue_bind(queue=REPUBLISH_QUEUE, exchange=REPUBLISH_EXCHANGE,
-                           routing_key=RK_REPUBLISH)
-        # 再发布队列的死信沿用 retry.republish 这个 routing key，
-        # DLQ 必须绑它，否则"无法复原 routing key"的消息会被静默丢弃
-        channel.queue_bind(queue=DLQ, exchange=DLX, routing_key=RK_REPUBLISH)
-
-        for tier, name in enumerate(RETRY_QUEUES, start=1):
-            channel.queue_declare(queue=name, durable=True, arguments={
-                "x-queue-type": "quorum",
-                "x-message-ttl": RETRY_TTL_MILLIS[f"t{tier}"],
-                # TTL 到期后不能直接死信回业务交换机：那时 routing key 是
-                # 合成键，业务交换机没有它的 binding，消息会被静默丢弃
-                "x-dead-letter-exchange": REPUBLISH_EXCHANGE,
-                "x-dead-letter-routing-key": RK_REPUBLISH,
-            })
-            # **精确键绑定**。这是本次迁移的核心：旧方案用 headers +
-            # x-match=all 分档，实测 x-match=all 会忽略 x- 前缀字段导致分档完全失效
-            channel.queue_bind(queue=name, exchange=RETRY_EXCHANGE,
-                               routing_key=f"retry.t{tier}")
-    finally:
-        conn.close()
-
-    for name in RETRY_QUEUES + [REPUBLISH_QUEUE]:
-        drain(name)
-    yield queue
-    for name in RETRY_QUEUES + [REPUBLISH_QUEUE]:
-        drain(name)
-
-
-def test_retryable_failure_lands_in_retry_queue_then_republishes(retry_topology: str):
-    """可重试失败的完整链路：t1 等待队列 → TTL 到期 → 再发布队列 → 回到业务队列。
-
-    这是 TASK-013-C 的核心验证：**退避靠带 TTL 的队列实现**，
-    消息留在 broker 里等，而不是靠 basic_nack(requeue=true) 打热循环。
-
-    注意链路里有<b>两段</b>而不是一段：TTL 到期后先到再发布队列，
-    由消费者复原 routing key 再投回业务交换机。
-    少这一段的话，消息会带着合成键 retry.republish 回到业务交换机，
-    匹配不到 binding 而被静默丢弃。
-    """
-    def boom() -> dict[str, int]:
+    def boom(*_: object) -> dict[str, int]:
         raise RuntimeError("后端暂时不可用")
 
-    consumer = RabbitConsumer(settings(retry_topology), boom)
+    consumer = RabbitConsumer(settings(queue), boom)
     publish(envelope_bytes())
     time.sleep(0.4)
+    assert queue_depth(queue) == 1
 
     result = consumer.drain_once()
 
-    assert result["retried"] == 1, "可重试失败必须进退避重试而不是死信"
-    assert result["deadLettered"] == 0
-    # 原件已被确认（重试副本已投递），业务队列立刻空出来
-    assert queue_depth(retry_topology) == 0
-    # 消息此刻在 t1 等待队列里
-    assert queue_depth(RETRY_QUEUES[0]) == 1, "重试副本必须真的进了 t1 队列"
-    # **关键**：不能同时出现在 t2/t3 队列里
-    assert queue_depth(RETRY_QUEUES[1]) == 0, "t2 队列不该收到 t1 档的消息"
-    assert queue_depth(RETRY_QUEUES[2]) == 0, "t3 队列不该收到 t1 档的消息"
-
-    # 等 TTL 到期，消息应当进入再发布队列
-    deadline = time.time() + 15
-    while time.time() < deadline and queue_depth(REPUBLISH_QUEUE) == 0:
-        time.sleep(0.5)
-    assert queue_depth(REPUBLISH_QUEUE) == 1, \
-        "TTL 到期后必须死信到再发布队列（x-dead-letter-exchange/routing-key 配错就不会到）"
-
-    # 再发布阶段：消费者复原 routing key 后投回业务交换机
-    republished = consumer.republish_once()
-    assert republished["republished"] == 1, "必须成功重新投递"
-    time.sleep(0.6)
-    assert queue_depth(retry_topology) == 1, \
-        "重新投递后必须回到原业务队列（依赖 x-original-routing-key 复原）"
-    assert queue_depth(REPUBLISH_QUEUE) == 0, "再发布成功后消息应离开再发布队列"
+    assert result["acked"] == 1
+    assert result["deferred"] == 1, "失败但已 ACK 的条数必须可观测"
+    assert result["deadLettered"] == 0, "后端抖动不该产生死信"
+    time.sleep(0.3)
+    assert queue_depth(queue) == 0, "ACK 之后消息必须真的离开队列"
+    assert queue_depth(DLQ) == 0, "可重试失败不该进死信队列"
 
 
-def test_retry_tier_routing_is_exact_not_broadcast(retry_topology: str):
-    """**分档路由必须精确**：t1/t2/t3 各进各的队列，一条都不多。
+def test_retryable_failure_does_not_publish_into_v1_retry_exchange(queue: str):
+    """反向断言：消费者不再向 V1 重试交换机投递任何消息。
 
-    这是本次迁移要验证的核心问题。旧方案用 headers 交换机
-    ``x-match=all, x-retry-tier=N`` 分档，实测 RabbitMQ 会**忽略 ``x-`` 前缀
-    的绑定字段**，于是所有消息都进了每一个档位队列——
-    "3 档指数退避"退化为"全部按第一档并发回流"。
-
-    这里对每一档分别验证：
-      * 消息只进目标队列；
-      * 其他两档队列深度保持 0。
-    只断言"进了 t1"是不够的——旧方案下t1 也是有消息的，
-    区别在于它**同时**还有 t2/t3。
+    V1 的失败路径是"自己 publish 到 republish/retry 交换机等 TTL"。
+    V2 删掉了这条路。如果某处代码还在发布，重试拓扑退役后会静默丢消息
+    （交换机不存在 → mandatory 退回或消息消失），而日志看起来一切正常。
+    这里通过"重试交换机不存在 + 消息确实没进 DLQ"来钉住这一点。
     """
-    conn = connection()
-    try:
-        channel = conn.channel()
-        for tier in (1, 2, 3):
-            channel.basic_publish(
-                RETRY_EXCHANGE, f"retry.t{tier}",
-                body=envelope_bytes(event_id=f"01TIER0000000000000000000000{tier}"),
-                properties=pika.BasicProperties(delivery_mode=2),
-            )
-        time.sleep(0.8)
+    def boom(*_: object) -> dict[str, int]:
+        raise RuntimeError("后端暂时不可用")
 
-        depths = {name: queue_depth(name) for name in RETRY_QUEUES}
-        assert depths == {RETRY_QUEUES[0]: 1, RETRY_QUEUES[1]: 1, RETRY_QUEUES[2]: 1}, \
-            f"每档队列应各收到 1 条，实际 {depths}——出现 >1 说明存在广播式误路由"
-    finally:
-        conn.close()
-
-
-def test_illegal_retry_routing_key_is_not_routed(retry_topology: str):
-    """非法档位（t0 / t4/ 带后缀）**不得**被投递到任何等待队列。
-
-    ``retry.t0`` 等于首次投递，没有退避语义，投递过去等于立刻回流形成热循环；
-    ``retry.t4`` 超出档位数，没有对应队列。两者都必须靠
-    confirm + mandatory 暴露成 ``UnroutableError``，
-    让消费者退回死信路径，而不是静默丢弃。
-    """
-    conn = connection()
-    try:
-        channel = conn.channel()
-        channel.confirm_delivery()
-        for bad_key in ("retry.t0", "retry.t4", "retry.t1x", "retry.tX"):
-            raised = False
-            try:
-                channel.basic_publish(RETRY_EXCHANGE, bad_key, body=envelope_bytes(),
-                                      properties=pika.BasicProperties(delivery_mode=2),
-                                      mandatory=True)
-            except pika.exceptions.UnroutableError:
-                raised = True
-            assert raised, f"{bad_key} 必须被判为不可路由（没有对应队列）"
-
-        time.sleep(0.5)
-        for name in RETRY_QUEUES:
-            assert queue_depth(name) == 0, f"非法档位的消息不该进 {name}"
-        assert queue_depth(REPUBLISH_QUEUE) == 0
-    finally:
-        conn.close()
-
-
-def test_retried_message_carries_original_routing_key_in_header(retry_topology: str):
-    """重试副本必须带上原 routing key 与递增的档位头。
-
-    这两点任一缺失，退避链路就断了：
-    *缺原 routing key → 再发布阶段无法复原，消息进死信；
-    * 档位不递增 → 耗尽判断永远不触发，消息无限重投。
-    """
-    def boom() -> dict[str, int]:
-        raise RuntimeError("持续失败")
-
-    consumer = RabbitConsumer(settings(retry_topology), boom)
-    publish(envelope_bytes())
+    consumer = RabbitConsumer(settings(queue), boom)
+    publish(envelope_bytes(event_id="01M5NORETRY000000000000001"))
     time.sleep(0.4)
     consumer.drain_once()
+    time.sleep(0.3)
 
-    conn = connection()
-    try:
-        channel = conn.channel()
-        method, properties, body = channel.basic_get(queue=RETRY_QUEUES[0], auto_ack=True)
-        assert method is not None, "重试副本应在 t1 队列里"
-        # 等待队列的 routing key 是合成键
-        assert method.routing_key == "retry.t1"
-        headers = properties.headers or {}
-        # 原业务 routing key 在头里，供再发布阶段复原
-        assert headers["x-original-routing-key"] == "evaluation.ready", \
-            "原 routing key 必须放进头里，否则再发布时不知道该投回哪个队列"
-        assert headers["x-retry-tier"] == 1
-        assert "持续失败" in headers["x-last-error"], "失败原因必须留存供排查"
-        assert headers["x-first-failed-at"], "首次失败时间必须被记录"
-        # 信封逐字节保留：重试不是重新构造消息
-        assert body == envelope_bytes()
-    finally:
-        conn.close()
+    # 消息被 ACK 走完，没有变成死信（若消费者尝试发布到不存在的交换机，
+    # 且实现里把发布失败退回 DLQ，这里就会非 0）
+    assert queue_depth(DLQ) == 0
+    assert queue_depth(queue) == 0
 
 
-def test_republish_restores_routing_key_and_returns_to_business_queue(retry_topology: str):
-    """再发布阶段必须把消息投回**原业务交换机与原 routing key**。
+def test_dead_letter_has_no_v1_retry_tier_header(queue: str):
+    """死信里不该再出现 V1 的 ``x-retry-tier`` 头。
 
-    验证的是完整回流的最后一跳：
-    再发布队列里的消息带着 ``retry.republish`` 这个合成 routing key，
-    消费者必须读 ``x-original-routing-key`` 复原后再投，
-    否则消息会因为匹配不到 binding 而消失。
+    那个头只在"发布到重试交换机"时写入。V2 没有发布动作，
+    出现它就说明有旧路径残留——而死信摘要正是靠这个头显示"重试了几档"，
+    留着会让运维误以为系统还在做多层退避。
     """
-    conn = connection()
-    try:
-        channel = conn.channel()
-        channel.basic_publish(
-            REPUBLISH_EXCHANGE, RK_REPUBLISH,
-            body=envelope_bytes(),
-            properties=pika.BasicProperties(
-                content_type="application/json", delivery_mode=2,
-                headers={"x-retry-tier": 1,
-                         "x-original-routing-key": "evaluation.ready",
-                         "x-first-failed-at": "2026-10-20T02:00:00.000Z",
-                         "x-last-error": "等待重试"}),
-        )
-        time.sleep(0.5)
-    finally:
-        conn.close()
-
-    consumer = RabbitConsumer(settings(retry_topology), lambda: None)
-    result = consumer.republish_once()
-
-    assert result["republished"] == 1
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
+    publish(b'{"broken":')
+    time.sleep(0.4)
+    consumer.drain_once()
     time.sleep(0.6)
-    assert queue_depth(retry_topology) == 1, \
-        "重新投递后必须回到原业务队列，而不是消失"
-    assert queue_depth(REPUBLISH_QUEUE) == 0
-
-    # 消息内容与诊断头都必须完整保留
-    conn = connection()
-    try:
-        channel = conn.channel()
-        method, properties, body = channel.basic_get(queue=retry_topology, auto_ack=True)
-        assert method is not None
-        assert json.loads(body)["eventId"] == "01M5BZZZZZZZZZZZZZZZZZZZZZ"
-        headers = properties.headers or {}
-        assert headers["x-retry-tier"] == 1, "档位必须保留，重投后消费端仍要能看到"
-        assert headers["x-last-error"] == "等待重试"
-    finally:
-        conn.close()
-
-
-def test_republish_without_original_key_does_not_guess(retry_topology: str):
-    """再发布时缺原 routing key 头 → 拒绝猜测，消息必须保留可查。
-
-    猜一个 routing key 意味着把消息投给错误的消费者：
-    看起来"处理完了"，实际业务根本没被触发。
-    """
-    conn = connection()
-    try:
-        channel = conn.channel()
-        channel.basic_publish(
-            REPUBLISH_EXCHANGE, RK_REPUBLISH, body=envelope_bytes(),
-            properties=pika.BasicProperties(delivery_mode=2,
-                                            headers={"x-retry-tier": 1}))
-        time.sleep(0.5)
-    finally:
-        conn.close()
-
-    consumer = RabbitConsumer(settings(retry_topology), lambda: None)
-    result = consumer.republish_once()
-
-    assert result["republished"] == 0, "缺原 routing key 时不该乱投"
-    # 消息进了死信（可查），而不是消失
-    time.sleep(1.0)
-    assert queue_depth(DLQ) == 1, "无法复原 routing key 的消息必须被隔离而不是丢掉"
-
-
-def test_exhausted_retries_reach_dead_letter_queue(retry_topology: str):
-    """退避档位用尽后消息必须真的进 DLQ，并保留完整排查信息。
-
-    直接从"已在最后一档"的消息开始，验证终态：
-    DLQ 里必须有消息，且信封、失败原因、档位、首次失败时间齐全——
-    "进了死信但查不出为什么"等于没隔离。
-    """
-    def boom() -> dict[str, int]:
-        raise RuntimeError("最后一击")
-
-    consumer = RabbitConsumer(settings(retry_topology), boom)
-
-    conn = connection()
-    try:
-        channel = conn.channel()
-        channel.basic_publish(
-            EXCHANGE, "evaluation.ready",
-            body=envelope_bytes(),
-            properties=pika.BasicProperties(
-                content_type="application/json", delivery_mode=2,
-                headers={"x-retry-tier": 3,  # 档位已用尽
-                         "x-first-failed-at": "2026-10-20T02:00:00.000Z",
-                         "x-last-error": "前几档的失败原因"}),
-        )
-        time.sleep(0.5)
-    finally:
-        conn.close()
-
-    result = consumer.drain_once()
-
-    assert result["deadLettered"] == 1
-    assert result["retried"] == 0, "档位用尽后不得再投重试队列"
-    time.sleep(1.0)
-
-    assert queue_depth(DLQ) == 1, "耗尽后必须真的落在 DLQ 里"
 
     conn = connection()
     try:
         channel = conn.channel()
         method, properties, body = channel.basic_get(queue=DLQ, auto_ack=False)
-        assert method is not None
+        assert method is not None, "契约错误必须进死信"
         headers = properties.headers or {}
-        # 排查所需的四项元数据一个都不能少
-        assert json.loads(body)["eventId"] == "01M5BZZZZZZZZZZZZZZZZZZZZZ", \
-            "死信必须保留原始信封（含 eventId），否则无法追溯业务事实"
-        assert headers["x-retry-tier"] == 3, "必须保留已重试的档位"
-        assert headers["x-first-failed-at"] == "2026-10-20T02:00:00.000Z"
-        assert headers["x-last-error"] == "前几档的失败原因"
-        assert "x-death" in headers
+        assert "x-retry-tier" not in headers, \
+            "V2 不再产生退避档位，死信里不该带 x-retry-tier"
         channel.basic_ack(method.delivery_tag)
     finally:
         conn.close()
+    drain(DLQ)
 
-
-def test_confirm_mode_makes_unroutable_retry_visible(retry_topology: str):
-    """confirm 模式下不可路由的重试消息必须**抛错**，不能静默丢弃。
-
-    这是本轮在真实 broker 上实测确认的关键行为：pika 只有在confirm 模式
-    开启时才检查 mandatory 与 NACK。不开 confirm 时，往没有 binding 的
-    交换机发消息会**静默成功**，而消费者随后 ACK 掉原件——消息彻底消失，
-    既不在重试队列也不在死信队列，日志里一切正常。
-
-    本用例锁定"confirm 生效"这个前提：它是上面那条链路的生命线。
-    """
-    conn = connection()
-    try:
-        channel = conn.channel()
-        channel.confirm_delivery()
-        unroutable_raised = False
-        try:
-            # retry.t99 超出档位数，重试交换机上没有对应 binding。
-            # 路由决策只看 routing key，不看 x-retry-tier 头——
-            # 头只用于诊断，这样"头"与"实际进了哪个队列"可以互相印证。
-            channel.basic_publish(
-                RETRY_EXCHANGE, "retry.t99", body=envelope_bytes(),
-                properties=pika.BasicProperties(delivery_mode=2,
-                                                headers={"x-retry-tier": 99}),
-                mandatory=True)
-        except pika.exceptions.UnroutableError:
-            unroutable_raised = True
-
-        assert unroutable_raised, \
-            "confirm 模式下不可路由必须抛 UnroutableError；" \
-            "若通过说明 confirm 未生效，mandatory 检查形同虚设"
-
-        # 且没有任何重试队列收到它
-        for name in RETRY_QUEUES:
-            assert queue_depth(name) == 0
-    finally:
-        conn.close()
 
 
 # ----------------------------------------------------------------- 死信受控重放
@@ -780,21 +433,16 @@ def test_replayed_dead_letter_keeps_original_event_id(queue: str):
 def test_dead_letter_queue_stays_empty_after_successful_processing(queue: str):
     """反向断言：正常消息走完全程后 DLQ 仍是空的。
 
-    这是对退避重试的"副作用检查"：如果重试逻辑写错
-    （比如把成功消息也发到重试交换机），DLQ 会莫名增长。
+    这是对失败路径的"副作用检查"：如果 ACK/reject 的分支写反
+    （比如把成功消息也 reject 掉），DLQ 会莫名增长。
     """
-    consumer = RabbitConsumer(settings(queue), lambda: None)
+    consumer = RabbitConsumer(settings(queue), lambda *_: None)
     publish(envelope_bytes())
     time.sleep(0.4)
     result = consumer.drain_once()
     assert result["acked"] == 1
+    assert result["deferred"] == 0, "成功路径不该计入 deferred"
     time.sleep(1.0)
 
     assert queue_depth(queue) == 0
     assert queue_depth(DLQ) == 0
-    for name in RETRY_QUEUES:
-        # 重试交换机可能还没被声明（无重试用例时），跳过不存在的队列
-        try:
-            assert queue_depth(name) == 0, f"{name} 不该有消息"
-        except Exception:  # noqa: BLE001
-            pass

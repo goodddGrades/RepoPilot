@@ -78,6 +78,16 @@ class BlockingPoller:
             self.release.wait(timeout=15)
         return PollSummary(claimed=claimed)
 
+    def run_once_by_id(self, kind: str, task_id: str) -> PollSummary:
+        """V2 的执行线程按 ID 抢占，所以替身必须实现这个入口。
+
+        **不实现它的后果是静默的**：``run_task`` 会抛 ``AttributeError``，
+        被 ``_loop`` 的 except 吞掉并记一条日志，于是"执行线程一直没跑"
+        被误读成"消费者没唤醒它"。测试当时就是这么红的——
+        断言写的是 ``slow.entered.wait(5)``，看不出真正原因是替身接口过时。
+        """
+        return self.run_once()
+
 
 class CountingPoller:
     """有 ``work`` 个任务可领，领完之后返回 0。"""
@@ -95,6 +105,10 @@ class CountingPoller:
                 return PollSummary(claimed=1)
         return PollSummary(claimed=0)
 
+    def run_once_by_id(self, kind: str, task_id: str) -> PollSummary:
+        """同 BlockingPoller：替身要跟上 runtime 真正调用的入口。"""
+        return self.run_once()
+
 
 class FlakyPoller:
     """第一次执行抛异常，第二次正常返回。"""
@@ -109,6 +123,10 @@ class FlakyPoller:
             raise RuntimeError("模拟执行崩溃")
         self.entered.set()
         return PollSummary()
+
+    def run_once_by_id(self, kind: str, task_id: str) -> PollSummary:
+        """同 BlockingPoller：替身要跟上 runtime 真正调用的入口。"""
+        return self.run_once()
 
 
 def runtime_settings(**overrides: Any) -> Settings:
@@ -200,13 +218,13 @@ def envelope_bytes(event_id: str, routing_key: str = "evaluation.ready") -> byte
 
 
 QUEUE = "repopilot.evaluation.ready"
-RETRY_QUEUE_T1 = "repopilot.retry.wait.t1"
+DLQ = "repopilot.events.dlq"
 
 
 @pytest.fixture()
 def broker_runtime() -> Any:
     """真实 broker 上的 runtime：消费者 + 执行线程都真启动。"""
-    for name in (QUEUE, RETRY_QUEUE_T1, "repopilot.events.dlq"):
+    for name in (QUEUE, DLQ):
         try:
             drain(name)
         except Exception:  # noqa: BLE001 - 队列可能还不存在
@@ -225,7 +243,7 @@ def broker_runtime() -> Any:
     runtime = WorkerRuntime(settings)
     yield runtime
     runtime.stop()
-    for name in (QUEUE, RETRY_QUEUE_T1, "repopilot.events.dlq"):
+    for name in (QUEUE, DLQ):
         try:
             drain(name)
         except Exception:  # noqa: BLE001
@@ -270,17 +288,23 @@ def test_long_run_does_not_block_consumer(broker_runtime: WorkerRuntime) -> None
 
         totals = broker_runtime.consumer.status()["totals"]  # type: ignore[union-attr]
         assert totals["wakeups"] >= 2
-        assert totals["retried"] == 0
         assert totals["deadLettered"] == 0
+        assert totals["deferred"] == 0, "这两条都是正常消息，不该有失败"
     finally:
         slow.release.set()
         broker_runtime.stop()
 
 
 @broker_required
-def test_retryable_failure_still_retries_while_run_executes(
+def test_retryable_failure_is_acked_while_run_executes(
         broker_runtime: WorkerRuntime) -> None:
-    """Run 执行期间，后来的消息若登记失败，仍要进退避队列而不是被吞掉。"""
+    """Run 执行期间，后来的消息若登记失败，仍要离开队列并计入 deferred。
+
+    V2 的语义变化：不再"投到 retry.wait.t1 等 TTL"，而是直接 ACK——
+    退避由数据库 next_retry_at 与 WorkService.maintain() 负责。
+    这里要证明的是"执行线程忙不是丢消息的理由"：
+    消息要么被处理、要么被 ACK 后交给数据库，绝不能挂在 unacked 上。
+    """
     slow = BlockingPoller()
     broker_runtime.poller = slow
 
@@ -298,9 +322,14 @@ def test_retryable_failure_still_retries_while_run_executes(
 
         publish(envelope_bytes(EVENT_ID_B))
 
-        # t1 的 TTL 是 5 秒：必须在它到期前看到消息落在等待队列里。
-        assert wait_until(lambda: queue_depth(RETRY_QUEUE_T1) >= 1, 3), (
-            "可重试失败必须进入退避队列，即使执行线程正忙")
+        # 消息必须被 ACK 掉（队列深度归零），而不是挂在 unacked 上。
+        assert wait_until(lambda: queue_depth(QUEUE) == 0, 3), (
+            f"可重试失败也必须离开队列，实际深度={queue_depth(QUEUE)}")
+        # 也不该进死信：后端抖动不是契约错误
+        assert queue_depth(DLQ) == 0, "可重试失败不该产生死信"
+        totals = broker_runtime.consumer.status()["totals"]  # type: ignore[union-attr]
+        assert totals["deferred"] >= 1, "失败但已 ACK 的条数必须可观测"
+        assert totals["deadLettered"] == 0
         assert not slow.release.is_set()
     finally:
         slow.release.set()

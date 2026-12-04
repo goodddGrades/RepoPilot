@@ -15,24 +15,34 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Optional;
+import java.util.Map;
 import java.util.Random;
 
 /**
- * Outbox 发布器（TASK-011）。
+ * Outbox 发布器（TASK-011，V2 重构 Step 2 改为批量）。
  *
- * <p><b>三条不可违反的规则</b>：
+ * <p><b>三条不可违反的规则</b>（与改造前一致，只是从"一条一事务"变成"一批两事务"）：
  * <ol>
  *   <li><b>不持锁跨网络</b>：领取在短事务里完成（加锁→改租约→提交），
- *       网络往返在事务外做。否则一条慢消息会把整行锁住 5 秒，
- *       期间所有其他发布器都卡在这行上。</li>
+ *       网络往返在事务外做。否则一条慢消息会把整批行锁住数秒。</li>
  *   <li><b>确认回写必须 fencing</b>：只有 claimToken 匹配**且租约未过期**的发布器
  *       才能标 PUBLISHED。租约过期的失效发布器回来写确认必须拿到 0 行——
  *       否则它会把新领取者正在处理的事件误标成已发布，该事件就永远不会再被投递。</li>
  *   <li><b>不确定不等于失败</b>：confirm 超时按可重试处理而不是直接判死。
- *       代价是可能重复投递，由消费者 inbox 去重兜住。</li>
+ *       代价是可能重复投递，由消费端的事件 ID 去重兜住。</li>
  * </ol>
+ *
+ * <p><b>改造前后的差别只有一个：事务次数。</b>
+ * 旧实现每条事件 2 个短事务（领取 + 回写）并且每条消息新建连接与通道；
+ * 新实现一批事件 2 个短事务（批量领取 + 批量回写），连接与通道由发布器复用。
+ * 批内共用同一个 claimToken：它不是"消息身份"，只是"这批租约是谁领的"，
+ * 重新领取会写入新 token，fencing 语义不变。
+ *
+ * <p><b>崩溃窗口</b>：发布成功但批量回写前被 kill，事件仍持租约，
+ * 租约到期后重新发布一次。这是"重复投递"而不是"丢失"，与改造前一致。
  *
  * <p><b>MQ 只是加速</b>：{@link #scanOnce()} 在 MQ 不可用时照常工作——它扫的是数据库。
  * 因此"消息丢了"不会变成"任务永远不做"，最坏只是慢一个轮询周期。
@@ -78,7 +88,7 @@ public class OutboxPublisherService {
     }
 
     /**
-     * 一轮扫描：领取一批、逐条发布、逐条回写。
+     * 一轮扫描：领取一批、逐条发布、批量回写。
      *
      * <p>返回本轮成功发布的条数，供指标采集。<b>不抛异常</b>——
      * 发布器是后台任务，单条消息的问题不该让整个循环停下来。
@@ -92,109 +102,121 @@ public class OutboxPublisherService {
         }
         Instant now = Instant.now();
         List<String> candidates = outbox.listPublishableIds(now, maxAttempts, batchLimit);
-        int published = 0;
-        for (String id : candidates) {
-            if (publishOne(id)) {
-                published++;
-            }
+        if (candidates.isEmpty()) {
+            return 0;
         }
-        return published;
+        Map<String, Claim> claims = claimBatch(candidates);
+        if (claims.isEmpty()) {
+            // 全被别的发布器抢走，或候选查询之后状态已变
+            return 0;
+        }
+
+        List<Result> results = new ArrayList<>(claims.size());
+        for (Claim claim : claims.values()) {
+            results.add(new Result(claim, publish(claim)));
+        }
+        return applyBatch(results);
     }
 
-    /** 领取 → 发布 → 回写，一条事件一个短事务。 */
-    private boolean publishOne(String eventId) {
-        Claim claim = claim(eventId);
-        if (claim == null) {
-            // 被别的发布器抢走，或候选查询之后状态已变
-            return false;
-        }
+    /** 发布一条（事务外，纯网络 IO）。异常一律收敛成可重试结果。 */
+    private PublishOutcome publish(Claim claim) {
         try {
-            PublishOutcome outcome = publisher.publish(claim.eventType(), claim.envelope());
-            return applyOutcome(eventId, claim.claimTokenHash(), outcome);
+            return publisher.publish(claim.eventType(), claim.envelope());
         } catch (RuntimeException ex) {
-            log.warn("发布事件 {} 异常，安排重试: {}", eventId, ex.getMessage());
-            applyOutcome(eventId, claim.claimTokenHash(),
-                    PublishOutcome.failed("发布异常: " + ex.getMessage()));
-            return false;
+            log.warn("发布事件 {} 异常，安排重试: {}", claim.eventId(), ex.getMessage());
+            return PublishOutcome.failed("发布异常: " + ex.getMessage());
         }
     }
 
     /**
-     * 短事务领取：加锁 → 校验 → 写租约与令牌 → 提交。
+     * 批量领取：**一个短事务**里加锁全部候选并写入租约。
      *
-     * <p>事务在这一步就结束了，返回后才做网络 IO。
+     * <p>{@code SKIP LOCKED} 保证同一事件只会被一个发布器抢到；
+     * 条件里重新校验租约，避免"候选查询之后被别人抢走"导致两个发布器同时发布。
+     * 批内共用同一个 claimToken（见类注释）。
      */
-    private Claim claim(String eventId) {
-        return tx.execute(status -> {
-            Instant now = Instant.now();
-            Optional<OutboxEvent> locked = outbox.lockPublishable(eventId, now, maxAttempts);
+    private Map<String, Claim> claimBatch(List<String> candidates) {
+        Instant now = Instant.now();
+        String claimToken = Ulid.newId();
+        String claimTokenHash = Sha256.ofUtf8(claimToken);
+        Instant leaseUntil = now.plusSeconds(leaseSeconds);
+
+        Map<String, Claim> claims = new LinkedHashMap<>();
+        Boolean claimed = tx.execute(status -> {
+            List<OutboxEvent> locked = outbox.lockPublishableBatch(candidates, now, maxAttempts);
             if (locked.isEmpty()) {
-                return null;
+                return false;
             }
-            OutboxEvent event = locked.get();
-            String claimToken = Ulid.newId();
-            Instant leaseUntil = now.plusSeconds(leaseSeconds);
-            int updated = outbox.claimForPublish(eventId, publisher.publisherId(),
-                    leaseUntil, Sha256.ofUtf8(claimToken), now);
-            if (updated != 1) {
-                return null;
+            List<String> ids = locked.stream().map(OutboxEvent::getId).toList();
+            outbox.claimForPublishBatch(ids, publisher.publisherId(), leaseUntil,
+                    claimTokenHash, now);
+            for (OutboxEvent event : locked) {
+                // 投递的是**原始信封 JSON**：发布器不解释内容，只搬运。
+                // 在这里反序列化成对象再序列化一次没有任何收益，却多一次字段丢失的机会
+                claims.put(event.getId(), new Claim(event.getId(), event.getEventType(),
+                        event.getPayloadJson(), claimTokenHash,
+                        event.getRetryCount() == null ? 0 : event.getRetryCount()));
             }
-            // 路由键就是 eventType：交换机按类型分发，队列按需要绑定
-            // 投递的是**原始信封 JSON**：发布器不解释内容，只搬运。
-            // 在这里反序列化成对象再序列化一次没有任何收益，却多一次字段丢失的机会
-            return new Claim(eventId, event.getEventType(), event.getPayloadJson(),
-                    Sha256.ofUtf8(claimToken));
+            return true;
         });
+        return Boolean.TRUE.equals(claimed) ? claims : Map.of();
     }
 
     /**
-     * 按发布结果回写。
+     * 批量回写：**一个事务**里处理整批结果，三种结果对应三种数据库动作。
      *
-     * <p>三种结果对应三种数据库动作，没有第四种：
      * <ul>
      *   <li>确认路由成功 → PUBLISHED（终态）；</li>
      *   <li>失败/退回 → 退避重试，仍是 PENDING；</li>
      *   <li>重试次数已超上限 → FAILED，等待人工重新投递。</li>
      * </ul>
+     *
+     * <p>指标在事务外记：观测行为不该影响事务语义，也避免观测异常回滚发布结果。
      */
-    private boolean applyOutcome(String eventId, String claimTokenHash, PublishOutcome outcome) {
-        boolean[] exhausted = {false};
-        boolean published = Boolean.TRUE.equals(tx.execute(status -> {
-            Instant now = Instant.now();
-            if (outcome.routed()) {
-                int updated = outbox.markPublished(eventId, claimTokenHash, now);
-                if (updated != 1) {
-                    // fencing 挡住了：这条事件的租约已过期并被别人领走。
-                    // 不做任何写入——新领取者会重新发布它
-                    log.warn("事件 {} 的发布确认被 fencing 拒绝（租约已失效），不标记已发布", eventId);
-                    return false;
+    private int applyBatch(List<Result> results) {
+        Instant now = Instant.now();
+        List<boolean[]> flags = new ArrayList<>(results.size());
+        Integer published = tx.execute(status -> {
+            int ok = 0;
+            for (Result result : results) {
+                Claim claim = result.claim();
+                PublishOutcome outcome = result.outcome();
+                if (outcome.routed()) {
+                    if (outbox.markPublished(claim.eventId(), claim.claimTokenHash(), now) == 1) {
+                        ok++;
+                    } else {
+                        // fencing 挡住了：这条事件的租约已过期并被别人领走。
+                        // 不做任何写入——新领取者会重新发布它
+                        log.warn("事件 {} 的发布确认被 fencing 拒绝（租约已失效），不标记已发布",
+                                claim.eventId());
+                    }
+                    flags.add(new boolean[]{true, false});
+                    continue;
                 }
-                return true;
-            }
 
-            int attempt = retryCountOf(eventId);
-            if (attempt + 1 >= maxAttempts) {
-                int failed = outbox.markFailedPermanently(eventId, claimTokenHash, now);
-                if (failed == 1) {
-                    exhausted[0] = true;
-                    log.error("事件 {} 发布重试 {} 次仍失败，置 FAILED 等待人工重新投递。原因: {}",
-                            eventId, attempt + 1, outcome.detail());
+                int attempt = claim.retryCount() + 1;
+                if (attempt >= maxAttempts) {
+                    if (outbox.markFailedPermanently(claim.eventId(), claim.claimTokenHash(), now) == 1) {
+                        log.error("事件 {} 发布重试 {} 次仍失败，置 FAILED 等待人工重新投递。原因: {}",
+                                claim.eventId(), attempt, outcome.detail());
+                        flags.add(new boolean[]{false, true});
+                    } else {
+                        flags.add(new boolean[]{false, false});
+                    }
+                } else {
+                    outbox.scheduleRetry(claim.eventId(), claim.claimTokenHash(),
+                            now.plus(backoff(attempt - 1)), now);
+                    log.warn("事件 {} 发布未成功（{}），稍后重试（第 {}/{} 次）",
+                            claim.eventId(), outcome.detail(), attempt, maxAttempts);
+                    flags.add(new boolean[]{false, false});
                 }
-                return false;
             }
-            outbox.scheduleRetry(eventId, claimTokenHash, now.plus(backoff(attempt)), now);
-            log.warn("事件 {} 发布未成功（{}），{} 秒后重试（第 {}/{} 次）",
-                    eventId, outcome.detail(), backoff(attempt).getSeconds(), attempt + 1, maxAttempts);
-            return false;
-        }));
-        // 指标在事务外记：观测行为不该影响事务语义，也避免观测异常回滚发布结果。
-        observer.onResult(published, exhausted[0]);
-        return published;
-    }
-
-    private int retryCountOf(String eventId) {
-        return outbox.findById(eventId).map(e -> e.getRetryCount() == null ? 0 : e.getRetryCount())
-                .orElse(0);
+            return ok;
+        });
+        for (boolean[] flag : flags) {
+            observer.onResult(flag[0], flag[1]);
+        }
+        return published == null ? 0 : published;
     }
 
     /**
@@ -220,6 +242,9 @@ public class OutboxPublisherService {
 
     private record Claim(String eventId, String eventType,
                          com.fasterxml.jackson.databind.JsonNode envelope,
-                         String claimTokenHash) {
+                         String claimTokenHash, int retryCount) {
+    }
+
+    private record Result(Claim claim, PublishOutcome outcome) {
     }
 }

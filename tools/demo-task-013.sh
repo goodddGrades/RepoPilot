@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # TASK-013 端到端演示：可靠消息链路闭环（真实 RabbitMQ + 真实 MySQL）。
 #
+# ⚠️  历史脚本（V1）。它演示的是 **broker 侧四层退避拓扑**（重试交换机 +
+#    3 个 TTL 等待队列 + 再发布交换机 + 再发布队列）。V2 已把这套拓扑整体退役，
+#    退避改由数据库 next_retry_at 表达（见 docs/architecture/05-event-contract.md）。
+#    因此场景 6（逐档退避）与场景 7 里与档位相关的断言，在当前代码上**不再成立**。
+#    保留本脚本是为了追溯 V1 的验收方式；要跑它必须先按
+#    deploy/RUNBOOK-retire-retry-topology.md 的反向步骤恢复 V1 拓扑。
+#    当前的验收入口是 repopilot-worker/tests/ 下的 pytest 与
+#    repopilot-server 的 `./mvnw verify`，不是这个脚本。
+#
 # 本脚本**不接受 Mock**。任务书明确要求"真实端到端验证必须使用真实 RabbitMQ
 # 和真实 MySQL，禁止仅以 Mock 或内存 Broker 作为最终验收依据"。
 # 因此每一步都直接查 broker 状态与数据库，断言的是**真实消息去了哪个队列**，

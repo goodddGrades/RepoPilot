@@ -204,6 +204,111 @@ public class WorkService {
         return new WorkerDtos.ClaimResult(tasks == null ? List.of() : tasks);
     }
 
+    // -------------------------------------------------------------- 按 ID 抢占（V2 Step 1）
+
+    /**
+     * 按 ID 抢占一个任务。
+     *
+     * <p>与 {@link #claim} 的关系：{@code claim} 是"扫库找工作"（HTTP 轮询降级通道，
+     * 保留以便回滚），这里是"拿着消息里的 ID 去抢"。两者共用同一套能力校验与
+     * Attempt 语义，区别只在于候选怎么来——这也是重构想要的效果：
+     * <b>消息只是触发器，谁能执行仍由数据库的条件更新裁决。</b>
+     *
+     * <p>失败统一抛 {@link ErrorCode#NOT_CLAIMABLE}（409）：已被别人领走、
+     * 状态或退避未就绪、能力不匹配、重试预算耗尽，对消费者是同一种处置——ACK 丢弃，
+     * 任务留在库里等下一轮巡逻重投。
+     */
+    public WorkerDtos.WorkItem claimOne(WorkerDtos.ClaimOneRequest request) {
+        String workerId = requireWorkerId(request.workerId());
+        if (!props.allowedWorkerIds().isEmpty() && !props.allowedWorkerIds().contains(workerId)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "workerId 不在允许列表内: " + workerId);
+        }
+        if (request.id() == null || request.id().isBlank()) {
+            throw BusinessException.field("id", "id 不能为空");
+        }
+        String kind = request.kind() == null ? "" : request.kind().trim().toUpperCase();
+        com.repopilot.common.registry.WorkerCapabilities capabilities =
+                com.repopilot.common.registry.WorkerCapabilities.parse(request.capabilities());
+        Instant now = Instant.now();
+
+        try {
+            return switch (kind) {
+                case "RUN" -> claimRunById(workerId, request.id(), capabilities.runners(), now);
+                // 死锁重试与批量领取同源：多个 Worker 抢同一 Job 时会同时插 Attempt（对父行加
+                // 共享锁）再更新 Job，交叉的行锁顺序会偶发循环等待。这不是故障，是并发数据库的
+                // 正常噪声——整事务重试才安全，因为 InnoDB 已经把半个事务回滚掉了。
+                case "EVALUATION" -> DeadlockRetry.execute(tx, () -> evaluationClaimService.claimById(
+                        workerId, request.id(),
+                        evaluationClaimService.requireSupportedKeys(capabilities.evaluatorKeys()), now));
+                default -> throw BusinessException.field("kind",
+                        "kind 必须是 RUN 或 EVALUATION: " + request.kind());
+            };
+        } catch (RuntimeException ex) {
+            // 重试耗尽仍是锁冲突：这是"这次没抢到"，不是服务故障。
+            // 任务仍在库里，下一轮巡逻会重新投递；把它暴露成 500 会让 Worker
+            // 以为"后端坏了"而做无谓的重试，反而放大争抢。
+            if (DeadlockRetry.isRetryableLockFailure(ex)) {
+                log.warn("按 ID 抢占 {} 时锁冲突未能在重试内收敛，按不可领取处理: {}",
+                        request.id(), ex.getMessage());
+                throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
+                        "任务当前不可领取（并发争抢未收敛）: " + request.id());
+            }
+            throw ex;
+        }
+    }
+
+    private WorkerDtos.WorkItem claimRunById(String workerId, String runId,
+                                             List<com.repopilot.common.state.RunnerType> runnerTypes,
+                                             Instant now) {
+        if (runnerTypes.isEmpty()) {
+            throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
+                    "Worker 未声明任何 RUN 能力，无法领取执行任务");
+        }
+        List<String> typeNames = runnerTypes.stream().map(Enum::name).toList();
+        // 廉价预检：绝大多数"重复投递"在这里就返回，不必进入"插 Attempt + 条件更新"
+        // 的写路径。8 个 Worker 抢同一 Run 时，这一步把 8 路插入冲突收敛成 1 路写。
+        // 它不是权威判据——权威判据仍是下面那条 UPDATE 的 WHERE。
+        EvaluationRun preview = runStore.requireRun(runId);
+        if (preview.getActiveAttemptId() != null) {
+            throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
+                    "Run 已被其他执行者占用: " + runId);
+        }
+        return DeadlockRetry.execute(tx, () -> {
+            EvaluationRun run = runStore.requireRun(runId);
+            String token = LeaseTokens.newToken();
+            Instant deadline = now.plus(props.taskDeadline());
+            Instant leaseUntil = min(now.plus(props.lease()), deadline);
+            RunAttempt attempt;
+            try {
+                attempt = runStore.insertAttempt(run, workerId, LeaseTokens.hash(token),
+                        now, leaseUntil, deadline);
+            } catch (org.springframework.dao.DuplicateKeyException ex) {
+                // (run_id, attempt_no) 唯一索引：两个 Worker 同时读到同一个 attempt_count，
+                // 后手必然撞在这里。这不是 500，是"我抢输了"。
+                throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
+                        "Run 已被其他执行者占用（attempt_no 冲突）: " + runId);
+            }
+            if (runStore.claimById(runId, attempt.getId(), attempt.getAttemptNo(), typeNames, now) != 1) {
+                // 唯一可恢复的失败原因：提交事务刚提交、后台推进器还没把它推成 QUEUED。
+                // 这时先推进再抢一次；其余原因（被领走/退避未到点/能力不匹配）抢了也是 0 行。
+                if (run.getStatus() == com.repopilot.common.state.RunStatus.PENDING) {
+                    runStore.promotePendingById(runId, now);
+                    if (runStore.claimById(runId, attempt.getId(), attempt.getAttemptNo(),
+                            typeNames, now) == 1) {
+                        experimentMapper.markRunning(run.getExperimentId(), now);
+                        return toWorkItem(run, attempt, token);
+                    }
+                }
+                // 抛异常让整个事务回滚，刚插入的 Attempt 一并消失，不留孤儿
+                throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
+                        "Run 当前不可领取（已领走/未就绪/退避未到点/能力不匹配）: " + runId);
+            }
+            // 有任务真正被领走，实验才从 QUEUED 进入 RUNNING（条件更新，已取消则影响 0 行）
+            experimentMapper.markRunning(run.getExperimentId(), now);
+            return toWorkItem(run, attempt, token);
+        });
+    }
+
     private WorkerDtos.WorkItem toWorkItem(EvaluationRun run, RunAttempt attempt, String token) {
         Experiment experiment = experimentMapper.findById(run.getExperimentId())
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND,
@@ -609,11 +714,69 @@ public class WorkService {
         int reaped = reapExpired(now);
         // 评测 Attempt 与执行 Attempt 分开回收：两者的重试预算与终态语义不同
         int reapedJobs = jobAttemptService.reapExpired();
-        return new MaintenanceResult(promotedPending, promotedRetries, reaped, reapedJobs);
+        int redispatched = redispatchOrphans(now);
+        return new MaintenanceResult(promotedPending, promotedRetries, reaped, reapedJobs, redispatched);
     }
 
     public record MaintenanceResult(int promotedPending, int promotedRetries, int reaped,
-                                    int reapedJobs) {
+                                    int reapedJobs, int redispatched) {
+    }
+
+    /**
+     * 孤儿任务重投：可执行、无人认领、且已超过节流窗口的任务，补发一条唤醒消息。
+     *
+     * <p>为什么必须有它：V2 之后 MQ 只是<b>触发器</b>，数据库是唯一事实源。
+     * 以下三种情况都会让任务停在就绪态而没有人被唤醒——
+     * <ol>
+     *   <li>消息发布成功但消费端 ACK 后进程崩溃，本地队列丢了；</li>
+     *   <li>Worker 能力不匹配，抢占返回 409 后消息被丢弃；</li>
+     *   <li>串行链上"下一个 Job"的派发没写进 Outbox（链式派发失败被吞）。</li>
+     * </ol>
+     * 没有这个巡检，它们会永久静默卡住：状态看着正常，就是没人跑。
+     *
+     * <p>节流方式：每重投一次就把 {@code updated_at} 推到当前，
+     * 于是同一任务在一个窗口内最多被重投一次，不会形成"投递—抢不到—立刻再投"的空转。
+     * 代价是恢复延迟上界 = 一个节流窗口，这一点写在可靠性设计文档里，不靠猜。
+     */
+    private int redispatchOrphans(Instant now) {
+        Instant staleBefore = now.minus(props.redispatchStale());
+        int limit = props.redispatchBatch();
+        int redispatched = 0;
+
+        for (String runId : runStore.redispatchCandidates(now, staleBefore, limit)) {
+            try {
+                Boolean written = tx.execute(status -> {
+                    if (runStore.touch(runId, now) != 1) {
+                        return false;
+                    }
+                    outbox.writeRunReady(runId, runId);
+                    return true;
+                });
+                if (Boolean.TRUE.equals(written)) {
+                    redispatched++;
+                }
+            } catch (RuntimeException ex) {
+                log.warn("重投 Run {} 失败（下一轮再试）: {}", runId, ex.getMessage());
+            }
+        }
+
+        for (String jobId : evaluationClaimService.redispatchCandidates(now, staleBefore, limit)) {
+            try {
+                Boolean written = tx.execute(status -> {
+                    if (evaluationClaimService.touch(jobId, now) != 1) {
+                        return false;
+                    }
+                    outbox.writeEvaluationReady(jobId, jobId);
+                    return true;
+                });
+                if (Boolean.TRUE.equals(written)) {
+                    redispatched++;
+                }
+            } catch (RuntimeException ex) {
+                log.warn("重投评测 Job {} 失败（下一轮再试）: {}", jobId, ex.getMessage());
+            }
+        }
+        return redispatched;
     }
 
     private int reapExpired(Instant now) {

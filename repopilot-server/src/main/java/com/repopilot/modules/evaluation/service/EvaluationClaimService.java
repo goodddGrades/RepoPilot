@@ -142,9 +142,71 @@ public class EvaluationClaimService {
         Instant leaseUntil = now.plus(props.lease()).isBefore(deadline)
                 ? now.plus(props.lease()) : deadline;
 
+        EvaluationJobAttempt attempt = newAttempt(row.jobId, workerId, attemptNo, token, leaseUntil, deadline, now);
+        try {
+            attemptMapper.insert(attempt);
+        } catch (org.springframework.dao.DuplicateKeyException ex) {
+            // (job_id, attempt_no) 唯一索引：并发下后手会撞在这里
+            throw new BusinessException(ErrorCode.STALE_ATTEMPT,
+                    "评测 Job 已被其他执行者占用: " + row.jobId);
+        }
+
+        if (jobMapper.markRunning(row.jobId, attempt.getId(), attemptNo, now) != 1) {
+            // 抢到了行锁却改不动状态：说明另一个执行者已经把 Job 推走。回滚本次 Attempt。
+            throw new BusinessException(ErrorCode.STALE_ATTEMPT,
+                    "评测 Job 已被其他执行者占用: " + row.jobId);
+        }
+
+        return toWorkItem(row, attempt, token);
+    }
+
+    /**
+     * 按 ID 抢占评测 Job（V2 重构 Step 1）。
+     *
+     * <p>与批量领取的区别只有"怎么定位候选"：这里不扫候选表，直接拿消息里的 jobId
+     * 做一条全条件 UPDATE。串行门控（前序 {@code execution_order} 未终态则不可领）
+     * 写在 UPDATE 的 WHERE 里，是**唯一**的判据，不依赖调用顺序。
+     *
+     * <p>事务边界由调用方（{@code WorkService.claimOne}）控制：插入 Attempt 与
+     * 条件 UPDATE 必须同事务，抢占失败时回滚把 Attempt 抹掉。
+     */
+    public WorkerDtos.WorkItem claimById(String workerId, String jobId,
+                                         List<String> evaluatorKeys, Instant now) {
+        if (evaluatorKeys.isEmpty()) {
+            throw notClaimable("Worker 未声明任何 EVAL 能力，无法领取评测任务");
+        }
+        EvaluationJobRow row = jobMapper.findJobDetail(jobId)
+                .orElseThrow(() -> new com.repopilot.common.exception.BusinessException(
+                        ErrorCode.RESOURCE_NOT_FOUND, "评测 Job 不存在: " + jobId));
+
+        int attemptNo = (row.attemptCount == null ? 0 : row.attemptCount) + 1;
+        String token = LeaseTokens.newToken();
+        Instant deadline = now.plus(props.taskDeadline());
+        Instant leaseUntil = now.plus(props.lease()).isBefore(deadline)
+                ? now.plus(props.lease()) : deadline;
+
+        EvaluationJobAttempt attempt = newAttempt(row.jobId, workerId, attemptNo, token,
+                leaseUntil, deadline, now);
+        try {
+            attemptMapper.insert(attempt);
+        } catch (org.springframework.dao.DuplicateKeyException ex) {
+            throw notClaimable("评测 Job 已被其他执行者占用（attempt_no 冲突）: " + jobId);
+        }
+
+        int claimed = jobMapper.claimById(jobId, attempt.getId(), attemptNo,
+                evaluatorKeys, now, props.maxAttemptsPerJob());
+        if (claimed != 1) {
+            // 已被别人领走 / 前序未终态 / 退避未到点 / 能力不匹配 / 重试预算耗尽
+            throw notClaimable("评测 Job 当前不可领取: " + jobId);
+        }
+        return toWorkItem(row, attempt, token);
+    }
+
+    private EvaluationJobAttempt newAttempt(String jobId, String workerId, int attemptNo, String token,
+                                            Instant leaseUntil, Instant deadline, Instant now) {
         EvaluationJobAttempt attempt = new EvaluationJobAttempt();
         attempt.setId(Ulid.newId());
-        attempt.setJobId(row.jobId);
+        attempt.setJobId(jobId);
         attempt.setAttemptNo(attemptNo);
         attempt.setWorkerId(workerId);
         attempt.setStatus(AttemptStatus.RUNNING);
@@ -154,17 +216,38 @@ public class EvaluationClaimService {
         attempt.setStartedAt(now);
         attempt.setCreatedAt(now);
         attempt.setUpdatedAt(now);
-        attemptMapper.insert(attempt);
+        return attempt;
+    }
 
-        if (jobMapper.markRunning(row.jobId, attempt.getId(), attemptNo, now) != 1) {
-            // 抢到了行锁却改不动状态：说明另一个执行者已经把 Job 推走。回滚本次 Attempt。
-            throw new BusinessException(ErrorCode.STALE_ATTEMPT,
-                    "评测 Job 已被其他执行者占用: " + row.jobId);
-        }
-
+    private WorkerDtos.WorkItem toWorkItem(EvaluationJobRow row, EvaluationJobAttempt attempt,
+                                           String token) {
         EvaluationRun run = runStore.requireRun(row.runId);
-        return new WorkerDtos.WorkItem("EVALUATION", row.runId, attempt.getId(), attemptNo,
-                token, leaseUntil, deadline,
+        return new WorkerDtos.WorkItem("EVALUATION", row.runId, attempt.getId(),
+                attempt.getAttemptNo(), token, attempt.getLeaseUntil(), attempt.getDeadlineAt(),
                 objectMapper.valueToTree(inputService.build(row, run)), row.jobId);
+    }
+
+    private static com.repopilot.common.exception.BusinessException notClaimable(String message) {
+        return new com.repopilot.common.exception.BusinessException(ErrorCode.NOT_CLAIMABLE, message);
+    }
+
+    /**
+     * 某个 Run 在批次内下一个可执行 Job（Job 终态后的链式派发用）。
+     *
+     * <p>按 {@code execution_order} 取最早的非终态 Job：它的前序必然已全部终态，
+     * 所以可以直接派发，不需要再跑一遍 NOT EXISTS。
+     */
+    public java.util.Optional<String> nextRunnableJob(String runId, String batchId, Instant now) {
+        return jobMapper.findNextRunnableJobId(runId, batchId, now, props.maxAttemptsPerJob());
+    }
+
+    /** 巡逻重投候选：可执行、无活跃 Attempt、超过节流窗口的 Job。 */
+    public List<String> redispatchCandidates(Instant now, Instant staleBefore, int limit) {
+        return jobMapper.listRedispatchCandidates(now, staleBefore, props.maxAttemptsPerJob(), limit);
+    }
+
+    /** 重投节流：把 updated_at 推到当前，避免同一 Job 被每轮巡逻重复重投。 */
+    public int touch(String jobId, Instant now) {
+        return jobMapper.touch(jobId, now);
     }
 }

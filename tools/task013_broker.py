@@ -44,7 +44,13 @@ REPUBLISH_QUEUE = "repopilot.retry.republish"
 WAIT_QUEUES = ["repopilot.retry.wait.t1", "repopilot.retry.wait.t2",
                "repopilot.retry.wait.t3"]
 
-# 退避档位（毫秒），与 Java 侧 RabbitTopology.RETRY_BACKOFF_MILLIS **保持一致**。
+# ⚠️  以下 V1 重试拓扑常量只服务于**历史演示脚本** tools/demo-task-013.sh。
+#
+# `declare-topology` 已经不再声明它们（V2 只声明两层拓扑）；
+# 但 `publish-retry` / `republish-once` / `probe-tier` 等命令仍按 V1 语义构造消息，
+# 供演示脚本回放历史场景。退役清理见 tools/retire_retry_topology.py。
+#
+# 退避档位（毫秒），与 V1 的 Java 侧常量 **保持一致**。
 #
 # **不能为了让演示跑得更快而改小**：x-message-ttl 是声明期参数，
 # queue_declare 无法事后修改，与既有队列的参数不一致会 PRECONDITION_FAILED
@@ -233,24 +239,28 @@ def cmd_bindings_of(args: list[str]) -> int:
 
 
 def cmd_declare_topology(_: list[str]) -> int:
-    """按生产拓扑声明全部实体（幂等）。
+    """按 V2 的两层拓扑声明全部实体（幂等）。
 
-    与Java 侧 RabbitTopologyDeclarer 同一套参数。
+    与 Java 侧 RabbitTopologyDeclarer 同一套参数。
     参数不一致时先删除再重建——x-dead-letter-exchange 是声明期参数，
     queue_declare 无法事后修改，参数冲突会 PRECONDITION_FAILED 并关掉 channel。
+
+    **V2 只声明业务交换机 + DLX/DLQ + 3 个业务队列**：重试交换机、
+    再发布交换机、3 个 TTL 等待队列与再发布队列全部退役
+    （退避改由数据库 next_retry_at 表达）。
+    残留实体的清理走 ``tools/retire_retry_topology.py``，
+    **不在这里顺手删**——自动删除会连带丢掉队列里尚未处理的历史消息。
     """
     conn = connect()
     try:
         channel = conn.channel()
         _declare(channel, DLX, "topic")
         _declare(channel, EVENTS_EXCHANGE, "topic")
-        _declare(channel, RETRY_EXCHANGE, "topic")
-        _declare(channel, REPUBLISH_EXCHANGE, "topic")
 
-        # 死信队列：绑全部业务键 + 再发布键
+        # 死信队列：只绑四个业务键
         _declare_queue(channel, DLQ, {"x-queue-type": "quorum"})
         for key in ("run.ready", "run.finished", "evaluation.ready",
-                    "experiment.finished", "retry.republish"):
+                    "experiment.finished"):
             channel.queue_bind(queue=DLQ, exchange=DLX, routing_key=key)
 
         # 业务队列：配 DLX，让 basic_reject(requeue=false) 的消息有去处
@@ -265,27 +275,6 @@ def cmd_declare_topology(_: list[str]) -> int:
         channel.queue_bind(queue="repopilot.experiment.finished",
                            exchange=EVENTS_EXCHANGE, routing_key="experiment.finished")
 
-        # 三档等待队列：TTL 到期后死信到再发布交换机
-        for tier, name in enumerate(WAIT_QUEUES, start=1):
-            _declare_queue(channel, name, {
-                "x-queue-type": "quorum",
-                "x-message-ttl": RETRY_TTL_MILLIS[f"t{tier}"],
-                # 不能直接死信回业务交换机：那时 routing key 是合成键
-                # retry.tN，业务交换机没有它的 binding，消息会被静默丢弃
-                "x-dead-letter-exchange": REPUBLISH_EXCHANGE,
-                "x-dead-letter-routing-key": "retry.republish",
-            })
-            # **精确键绑定**，不用通配符
-            channel.queue_bind(queue=name, exchange=RETRY_EXCHANGE,
-                               routing_key=f"retry.t{tier}")
-
-        # 再发布队列：必须配 DLX，它会 basic_reject 掉无法复原 routing key 的消息
-        _declare_queue(channel, REPUBLISH_QUEUE, {
-            "x-queue-type": "quorum",
-            "x-dead-letter-exchange": DLX,
-        })
-        channel.queue_bind(queue=REPUBLISH_QUEUE, exchange=REPUBLISH_EXCHANGE,
-                           routing_key="retry.republish")
         out("ok")
     finally:
         conn.close()

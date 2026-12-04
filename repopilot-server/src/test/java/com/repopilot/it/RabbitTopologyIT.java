@@ -95,64 +95,46 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
     @Test
     @DisplayName("A2 业务队列都带死信交换机：否则 reject 的消息会被静默丢弃")
     void businessQueuesDeadLetter() {
-        // **必须按队列类别区分，不能一刀切**（这是 topic 方案带来的真实差异）：
+        // V2 只剩两层拓扑，断言因此变得简单而严格：
         //
         // * 业务队列（run.ready / evaluation.ready / experiment.finished）
-        //   的 DLX 指向 repopilot.events.dlx——消费失败且重试耗尽时 reject 进 DLQ。
-        // * 退避等待队列（retry.wait.tN）的 DLX 指向 repopilot.events.republish——
-        //   TTL 到期后必须去**再发布队列**复原 routing key，而不是进死信。
-        //   若给它们配上业务 DLX，退避消息会在 TTL 到期时被判为死信，
-        //   "可重试故障"就永远拿不到重试机会。
-        // * 再发布队列（retry.republish）额外指向业务 DLX：
-        //   那是"无法复原 routing key"的最后一道兜底。
+        //   的 DLX 指向 repopilot.events.dlx——消费失败且不可重试时 reject 进 DLQ。
+        // * 死信队列自己不带 DLX（它是终点）。
         //
-        // 之前的版本用 `allMatch(dlx->events.dlx)` 覆盖所有队列，
-        // 在 topic 方案下必然失败——测试的假设跟不上拓扑的真实演进。
+        // V1 还有 3 个退避等待队列（DLX→再发布交换机）与 1 个再发布队列，
+        // 那些断言随拓扑一起删除了——留着会要求一个不存在的 DLX，
+        // 让"测试全绿"变成"测试在验证历史"。
         List<String> declared = declarer.declare();
 
         List<String> businessQueues = declared.stream()
                 .filter(s -> s.startsWith("queue repopilot."))
                 .filter(s -> !s.contains(RabbitTopology.DEAD_LETTER_QUEUE))
-                .filter(s -> !isRetryWaitQueue(s))
-                .filter(s -> !s.contains(RabbitTopology.REPUBLISH_QUEUE))
                 .toList();
         assertThat(businessQueues)
                 .as("业务队列必须存在，否则本用例等于什么都没验证")
                 .isNotEmpty();
         assertThat(businessQueues)
+                .as("每个业务队列都必须配 DLX，否则 basic_reject 会静默丢消息")
                 .allMatch(s -> s.contains("dlx->" + RabbitTopology.DLX_EXCHANGE));
-
-        List<String> retryQueues = declared.stream()
-                .filter(RabbitTopologyIT::isRetryWaitQueue)
-                .toList();
-        assertThat(retryQueues)
-                .as("三档退避等待队列都必须声明")
-                .hasSize(RabbitTopology.RETRY_TIER_COUNT);
-        assertThat(retryQueues)
-                .as("退避队列的 DLX 必须指向再发布交换机，否则退避消息会被判死信")
-                .allMatch(s -> s.contains("dlx->" + RabbitTopology.REPUBLISH_EXCHANGE));
-
-        assertThat(declared.stream()
-                .filter(s -> s.contains("queue " + RabbitTopology.REPUBLISH_QUEUE)))
-                .as("再发布队列必须有兜底 DLX：无法复原 routing key 的消息不能被静默丢弃")
-                .anyMatch(s -> s.contains("dlx->" + RabbitTopology.DLX_EXCHANGE));
     }
 
-    private static boolean isRetryWaitQueue(String declaredLine) {
-        // 声明器返回的行里**队列声明与 binding 是分开的两类**：
-        //   "queue repopilot.retry.wait.t1 (durable,quorum,ttl=5000ms)"
-        //   "bind  repopilot.retry.wait.t1 <- repopilot.events.retry.v2 [retry.t1]"
-        // 只按名字匹配会把 bind 行也算进来，断言 size 就从 3 变成 6。
-        // 而且 bind 行**不含 dlx-> 字样**，混进来还会让DLX 断言失真。
-        if (!declaredLine.startsWith("queue ")) {
-            return false;
-        }
-        for (int tier = 1; tier <= RabbitTopology.RETRY_TIER_COUNT; tier++) {
-            if (declaredLine.contains(RabbitTopology.retryQueueName(tier))) {
-                return true;
-            }
-        }
-        return false;
+    @Test
+    @DisplayName("A2b 只声明两层拓扑：V1 的重试交换机与等待队列一个都不该出现")
+    void noRetryTopologyIsDeclared() {
+        // 反向断言。这条比"断言存在"更重要：
+        // 如果声明器里还留着 retry 队列，重启就会把它们重新创建出来，
+        // 于是运维刚清理干净的 broker 又长回 V1 的形状，
+        // 而所有人都以为退役已经完成。
+        List<String> declared = declarer.declare();
+
+        assertThat(declared)
+                .as("V1 的重试/再发布交换机不该再被声明")
+                .noneMatch(s -> s.startsWith("exchange ")
+                        && (s.contains("retry") || s.contains("republish")));
+        assertThat(declared)
+                .as("V1 的等待队列与再发布队列不该再被声明")
+                .noneMatch(s -> s.startsWith("queue ")
+                        && (s.contains("wait.t") || s.contains("retry.republish")));
     }
 
     @Test

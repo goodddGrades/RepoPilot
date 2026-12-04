@@ -131,6 +131,22 @@ class WorkerClient:
         })
         return data.get("tasks") or []
 
+    def claim_one(self, worker_id: str, kind: str, task_id: str,
+                  capabilities: list[str]) -> dict[str, Any]:
+        """按 ID 抢占一个任务（V2 重构 Step 1）。
+
+        返回可执行任务；后端返回 409 ``NOT_CLAIMABLE`` 表示"抢不到"——
+        已被别人领走、状态/退避未就绪、或本 Worker 能力不匹配。
+        这是正常结果而不是错误，**不做重试**：任务仍在数据库里，
+        由后端巡逻重投；在传输层重试只会把消息变成热循环。
+        """
+        return self._request("POST", "/internal/v1/work/claim-one", {
+            "workerId": worker_id,
+            "kind": kind,
+            "id": task_id,
+            "capabilities": capabilities,
+        })
+
     def get(self, path: str) -> dict[str, Any]:
         """读取相对路径（例如评测输入里的 eventsUrl）。"""
         return self._request("GET", path)

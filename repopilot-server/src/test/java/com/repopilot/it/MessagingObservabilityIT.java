@@ -64,12 +64,17 @@ class MessagingObservabilityIT extends AbstractDatabaseIT {
         assertThat(registry.find("repopilot.outbox.pending").gauge()).isNotNull();
         assertThat(registry.find("repopilot.outbox.oldest.pending.age.seconds").gauge()).isNotNull();
         assertThat(registry.find("repopilot.outbox.publish.failed").counter()).isNotNull();
-        // 消费侧
+        // 消费侧：V2 的七类消费计数。
+        // 注意这里断言的是 deferred / held，而不是 V1 的 retried / republished：
+        // broker 侧退避拓扑退役后，"重试"不再是一个消息结局，
+        // 取而代之的是"可重试失败但已 ACK"（deferred）与"背压故意不确认"（held）。
         assertThat(registry.find("repopilot.consumer.consumed").counter()).isNotNull();
         assertThat(registry.find("repopilot.consumer.failed").counter()).isNotNull();
-        assertThat(registry.find("repopilot.consumer.retried").counter()).isNotNull();
         assertThat(registry.find("repopilot.consumer.dead_lettered").counter()).isNotNull();
         assertThat(registry.find("repopilot.consumer.duplicate").counter()).isNotNull();
+        assertThat(registry.find("repopilot.consumer.rejected").counter()).isNotNull();
+        assertThat(registry.find("repopilot.consumer.deferred").counter()).isNotNull();
+        assertThat(registry.find("repopilot.consumer.held").counter()).isNotNull();
         // Inbox 侧
         assertThat(registry.find("repopilot.inbox.duplicate").counter()).isNotNull();
         // 消费者延迟 / 积压 / 租约超时
@@ -99,17 +104,34 @@ class MessagingObservabilityIT extends AbstractDatabaseIT {
     @DisplayName("消费统计上报会累加到指标上")
     void consumerStatsAreAccumulated() {
         double before = registry.get("repopilot.consumer.consumed").counter().count();
-        consumerMetrics.record(3, 1, 2, 1, 4, 5, 1);
+        // 参数顺序：consumed / failed / deadLettered / duplicate / rejected
+        //          / deferred / held
+        //
+        // V2 删掉了 retried 与 republished：broker 侧退避拓扑退役后，
+        // 一条消息只有"ACK"和"进 DLQ"两种结局，没有"重试"这个中间态。
+        // 新增的 deferred（失败但已 ACK）与 held（背压不确认）是两种新的结局，
+        // 告警含义相反，必须分别可见。
+        consumerMetrics.record(3, 1, 1, 4, 1, 1, 1);
         double after = registry.get("repopilot.consumer.consumed").counter().count();
         assertThat(after - before).isEqualTo(3.0);
         assertThat(registry.get("repopilot.consumer.failed").counter().count()).isGreaterThan(0.0);
-        assertThat(registry.get("repopilot.consumer.retried").counter().count()).isGreaterThan(0.0);
         assertThat(registry.get("repopilot.consumer.dead_lettered").counter().count())
                 .isGreaterThan(0.0);
         assertThat(registry.get("repopilot.consumer.duplicate").counter().count()).isGreaterThan(0.0);
-        assertThat(registry.get("repopilot.consumer.republished").counter().count())
-                .isGreaterThan(0.0);
         assertThat(registry.get("repopilot.consumer.rejected").counter().count()).isGreaterThan(0.0);
+        assertThat(registry.get("repopilot.consumer.deferred").counter().count()).isGreaterThan(0.0);
+        assertThat(registry.get("repopilot.consumer.held").counter().count()).isGreaterThan(0.0);
+    }
+
+    @Test
+    @DisplayName("V1 的 retried / republished 指标不再注册")
+    void retiredCountersAreGone() {
+        // 反向断言：指标名留着但永远不增长，比删掉更危险——
+        // 看板上会出现一条恒为 0 的曲线，让人以为"没有重试"而不是"没有重试机制"。
+        assertThat(registry.find("repopilot.consumer.retried").counter()).isNull();
+        assertThat(registry.find("repopilot.consumer.republished").counter()).isNull();
+        assertThat(com.repopilot.common.reliability.service.ConsumerMetrics.metricNames())
+                .noneMatch(name -> name.contains("retried") || name.contains("republished"));
     }
 
     @Test
@@ -192,9 +214,10 @@ class MessagingObservabilityIT extends AbstractDatabaseIT {
     @DisplayName("消费统计上报端点接受增量并累加")
     void consumerStatsEndpointAccumulates() {
         double before = registry.get("repopilot.consumer.consumed").counter().count();
+        // 报文字段与 Worker 侧 ConsumeSummary 对齐（V2 的七个结局计数）
         String body = """
-                {"consumerName":"it-consumer","stats":{"acked":2,"failed":1,"retried":0,
-                 "deadLettered":1,"duplicates":0,"republished":0,"rejectFailed":0}}
+                {"consumerName":"it-consumer","stats":{"acked":2,"failed":1,
+                 "deadLettered":1,"duplicates":0,"rejectFailed":0,"deferred":1,"held":0}}
                 """;
         ResponseEntity<String> response = restTemplate.exchange(
                 "/internal/v1/messaging/consumer-stats", HttpMethod.POST,
@@ -207,14 +230,15 @@ class MessagingObservabilityIT extends AbstractDatabaseIT {
     }
 
     @Test
-    @DisplayName("Worker 只报 retried/deadLettered 时 failed 由后端求和推导")
-    void failedCounterIsDerivedFromRetriedAndDeadLettered() {
-        // 本项目的 Worker **从不发 failed**：它只报"进了重试"和"进了死信"
-        // 两个互斥的结局。若端点直接读 failed，那个计数器会永远是 0，
+    @DisplayName("Worker 不报 failed 时由后端按 deadLettered 推导")
+    void failedCounterFallsBackToDeadLettered() {
+        // 本项目的 Worker **从不发 failed**：它只对每个消息给出一个具体结局
+        // （acked / dead_lettered / reject_failed / deferred / held）。
+        // 若端点直接读 failed，那个计数器会永远是 0，
         // 而它已经写进了运行手册与告警建议——恒为 0 的失败计数器比没有更糟。
         double before = registry.get("repopilot.consumer.failed").counter().count();
         String body = """
-                {"consumerName":"it-worker","stats":{"acked":5,"retried":2,"deadLettered":1}}
+                {"consumerName":"it-worker","stats":{"acked":5,"deadLettered":1}}
                 """;
         ResponseEntity<String> response = restTemplate.exchange(
                 "/internal/v1/messaging/consumer-stats", HttpMethod.POST,
@@ -223,8 +247,29 @@ class MessagingObservabilityIT extends AbstractDatabaseIT {
         assertThat(response.getStatusCode().value()).isEqualTo(200);
         double after = registry.get("repopilot.consumer.failed").counter().count();
         assertThat(after - before)
-                .as("失败数 = 进重试 + 进死信，缺 failed 字段时必须推导而不是记 0")
-                .isEqualTo(3.0);
+                .as("缺 failed 字段时按 deadLettered 推导，而不是记 0")
+                .isEqualTo(1.0);
+    }
+
+    @Test
+    @DisplayName("V1 的 retried 字段不再参与 failed 推导")
+    void retriedFieldNoLongerContributesToFailed() {
+        // 反向断言，防"接线掉了但测试还绿"：
+        // 若有人把 retried 重新加回推导，失败数就会依赖一个 Worker 永远不发、
+        // 恒为 0 的字段——看板上表现为"没有失败"，而真实原因是"没有接线"。
+        double before = registry.get("repopilot.consumer.failed").counter().count();
+        String body = """
+                {"consumerName":"it-legacy-worker","stats":{"acked":5,"retried":2}}
+                """;
+        ResponseEntity<String> response = restTemplate.exchange(
+                "/internal/v1/messaging/consumer-stats", HttpMethod.POST,
+                new HttpEntity<>(body, jsonHeaders()), String.class);
+
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        double after = registry.get("repopilot.consumer.failed").counter().count();
+        assertThat(after - before)
+                .as("retried 已随退避拓扑退役，不该再计入失败数")
+                .isEqualTo(0.0);
     }
 
     @Test

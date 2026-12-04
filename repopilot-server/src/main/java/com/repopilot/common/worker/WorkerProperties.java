@@ -46,7 +46,21 @@ public record WorkerProperties(
          * <p>放在记录末尾而不是中间：Spring Boot 的构造器绑定按名称匹配，
          * 新增字段不会影响已有配置文件；缺省时由下面的紧凑构造器补 3。
          */
-        Integer maxAttemptsPerJob
+        Integer maxAttemptsPerJob,
+
+        /**
+         * 巡逻重投的节流窗口：可执行但超过该时长仍无人认领的任务，会被补发一次 MQ 消息。
+         *
+         * <p>存在的理由：V2 重构后 MQ 只是<b>触发器</b>，数据库才是唯一事实源。
+         * 消息丢失、Worker 能力不匹配导致 409、或串行链上一条唤醒没发出去，
+         * 都会让任务停在就绪态没有任何人知道。这个巡检把它拉回来。
+         *
+         * <p>取 30 秒是"最坏延迟"与"重投风暴"的折中：窗口越小收敛越快，
+         * 但每次重投都会产生一条 MQ 消息，窗口太小会让不可执行的任务反复空转。
+         */
+        Duration redispatchStale,
+        /** 每轮巡逻最多重投多少个任务（Run 与 Job 各自计）。 */
+        Integer redispatchBatch
 ) {
 
     public WorkerProperties {
@@ -61,6 +75,8 @@ public record WorkerProperties(
         taskDeadline = taskDeadline == null ? Duration.ofMinutes(10) : taskDeadline;
         scanInterval = scanInterval == null ? Duration.ofSeconds(2) : scanInterval;
         maxAttemptsPerJob = maxAttemptsPerJob == null || maxAttemptsPerJob <= 0 ? 3 : maxAttemptsPerJob;
+        redispatchStale = redispatchStale == null ? Duration.ofSeconds(30) : redispatchStale;
+        redispatchBatch = redispatchBatch == null || redispatchBatch <= 0 ? 100 : redispatchBatch;
     }
 
     /** 解析白名单；空白项被忽略。 */

@@ -98,20 +98,7 @@ public class RabbitTopologyDeclarer {
             channel.exchangeDeclare(RabbitTopology.EVENTS_EXCHANGE, "topic", true);
             declared.add("exchange " + RabbitTopology.EVENTS_EXCHANGE + " (topic,durable)");
 
-            // 3) 重试交换机（topic）
-            //
-            // 用 topic 而不是 headers 的原因见 RabbitTopology.RETRY_EXCHANGE 的说明：
-            // headers + x-match=all 在真实 broker 上会忽略 x- 前缀的绑定字段，
-            // 导致分档完全失效。这里改为 topic + 精确 routing key（retry.tN）。
-            channel.exchangeDeclare(RabbitTopology.RETRY_EXCHANGE, "topic", true);
-            declared.add("exchange " + RabbitTopology.RETRY_EXCHANGE + " (topic,durable)");
-
-            // 3b) 再发布交换机：TTL 到期后的消息先到这里，由 Worker 复原
-            // routing key 后重新投递回业务交换机。原因见REPUBLISH_EXCHANGE 的说明。
-            channel.exchangeDeclare(RabbitTopology.REPUBLISH_EXCHANGE, "topic", true);
-            declared.add("exchange " + RabbitTopology.REPUBLISH_EXCHANGE + " (topic,durable)");
-
-            // 4) 死信队列：只从 DLX 收消息。
+            // 3) 死信队列：只从 DLX 收消息。
             //
             // binding 必须覆盖**全部业务 routing key**：AMQP 的 reject/nack
             // 无法改写死信的 routing key，死信必然沿用原 key 到达 DLX。
@@ -154,68 +141,22 @@ public class RabbitTopologyDeclarer {
                 }
             }
 
-            // 6) 退避重试等待队列（每档一个，TTL 固定）
+            // 6) 退避不在 broker 侧做（V2）
             //
-            // 链路：业务队列 →（消费者显式重发）retry.v2 交换机 retry.tN →
-            //      本队列（TTL 等待）→ TTL 到期死信到 republish 交换机 →
-            //      再发布队列 → Worker 复原routing key 后重投业务交换机。
+            // V1 曾在这里声明 3 个「带 x-message-ttl 的等待队列」+ 重试交换机 +
+            // 再发布交换机 + 再发布队列，靠 TTL 到期死信来实现指数退避。
+            // V2 全部删除，理由写在 RabbitTopology 的类注释里，核心是两条：
+            //   * 任务的重试权威在数据库 next_retry_at，broker 里再放一套 TTL 时钟
+            //     会让「下次什么时候重试」有两个互相独立的答案；
+            //   * 消息只是唤醒信号，丢了只是慢一个扫描周期
+            //     （WorkService.maintain() 会重新发 *_ready），不值得为它维护四层拓扑。
             //
-            // TTL 到期后**不能**直接死信回业务交换机：那时 routing key 仍是
-            // 合成键 retry.tN，业务交换机上没有它的 binding，消息会被静默丢弃。
-            //
-            // 业务队列**不直接指向重试交换机**——那会让"消费失败→重试队列→回原队列"
-            // 变成无限循环（消息在两个队列之间来回，永远消费不完）。
-            // 走重试必须由**消费者显式重新发布**到重试交换机，
-            // 这样"该不该重试、重试几档"是消费者的决定，而不是 broker 的副作用。
-            for (int tier = 1; tier <= RabbitTopology.RETRY_TIER_COUNT; tier++) {
-                long ttl = RabbitTopology.RETRY_BACKOFF_MILLIS.get(tier - 1);
-                String queue = RabbitTopology.retryQueueName(tier);
-                Map<String, Object> retryArgs = new LinkedHashMap<>();
-                retryArgs.put("x-queue-type", "quorum");
-                retryArgs.put("x-message-ttl", ttl);
-                // TTL 到期后进"再发布"交换机，而不是业务交换机。
-                // x-dead-letter-routing-key 固定为 retry.republish：
-                // 等待队列的 routing key 无意义，统一改写成这个合成键，
-                // 由再发布交换机按精确键路由到再发布队列。
-                retryArgs.put("x-dead-letter-exchange", RabbitTopology.REPUBLISH_EXCHANGE);
-                retryArgs.put("x-dead-letter-routing-key", RabbitTopology.RK_REPUBLISH);
-                channel.queueDeclare(queue, true, false, false, retryArgs);
-                // 描述文本必须**如实反映声明的参数**。之前这里只写了 ttl，
-                // 漏掉了 DLX —— 于是"退避队列的 DLX 指向再发布交换机"
-                // 这条关键不变式在声明结果里根本看不到，只能靠读代码确认。
-                // 集成测试正是靠断言这段文本才发现了这个偏差：
-                // 声明的逻辑是对的，但**可观测的描述与真实拓扑不一致**，
-                // 运维排查时会因此得出错误结论。
-                declared.add("queue " + queue + " (durable,quorum,ttl=" + ttl
-                        + "ms,dlx->" + RabbitTopology.REPUBLISH_EXCHANGE
-                        + ",dlx-rk->" + RabbitTopology.RK_REPUBLISH + ")");
-                // **精确键绑定，不用通配符**：retry.t1 只进t1 队列。
-                // 用 retry.# 会让一条消息同时进 3 个队列，退避变成三倍投递。
-                String retryKey = RabbitTopology.retryRoutingKey(tier);
-                channel.queueBind(queue, RabbitTopology.RETRY_EXCHANGE, retryKey);
-                declared.add("bind " + queue + " <- " + RabbitTopology.RETRY_EXCHANGE
-                        + " [" + retryKey + "]");
-            }
-
-            // 7) 再发布队列：TTL 到期后的消息落在这里，等 Worker 重新投递。
-            //
-            // 队列**不放回业务队列**：直接死信回业务交换机时 routing key 是
-            // retry.republish，匹配不到任何 binding，消息会被静默丢弃。
-            //
-            // **必须配 DLX**：这里会basic_reject(requeue=false)
-            // （例如消息缺 x-original-routing-key 头、无法复原 routing key）。
-            // 没有 x-dead-letter-exchange 时 broker 会**直接丢弃**被 reject 的消息——
-            // 日志显示"已拒绝"、计数显示进了死信，而 DLQ 里什么都没有。
-            // 这正是"看起来实现了隔离、实际消息在消失"的静默故障。
-            channel.queueDeclare(RabbitTopology.REPUBLISH_QUEUE, true, false, false,
-                    Map.of("x-queue-type", "quorum",
-                            "x-dead-letter-exchange", RabbitTopology.DLX_EXCHANGE));
-            declared.add("queue " + RabbitTopology.REPUBLISH_QUEUE
-                    + " (durable,quorum,dlx->" + RabbitTopology.DLX_EXCHANGE + ")");
-            channel.queueBind(RabbitTopology.REPUBLISH_QUEUE,
-                    RabbitTopology.REPUBLISH_EXCHANGE, RabbitTopology.RK_REPUBLISH);
-            declared.add("bind " + RabbitTopology.REPUBLISH_QUEUE + " <- "
-                    + RabbitTopology.REPUBLISH_EXCHANGE + " [" + RabbitTopology.RK_REPUBLISH + "]");
+            // **队列与交换机不会被自动删除**：broker 上 V1 留下的
+            // repopilot.events.retry.v2 / .republish 与 3 个 retry.wait.tN 队列
+            // 会继续存在。它们的消费者已不再订阅、也没有生产者，
+            // 是纯粹的静态残留。清理动作走运维手册（见 deploy/ 下的回滚 runbook），
+            // 不在这里做「启动时自动删队列」——自动删除会连带丢掉队列里
+            // 尚未处理的历史消息，把一个可逆的清理变成不可逆的数据丢失。
         } catch (Exception ex) {
             throw new IllegalStateException("声明 RabbitMQ 拓扑失败: " + describe(ex), ex);
         }
@@ -223,19 +164,13 @@ public class RabbitTopologyDeclarer {
     }
 
     /**
-     * DLQ 需要绑定的全部 routing key = 全部业务键 + 再发布键。
+     * DLQ 需要绑定的全部 routing key。
      *
-     * <p><b>为什么要加 {@link RabbitTopology#RK_REPUBLISH}</b>：
-     * 再发布队列里的消息 routing key 是 {@code retry.republish}，
-     * 它被 {@code basic_reject(requeue=false)} 时死信沿用这个键到达 DLX。
-     * 只绑业务键的话，这条死信会被 DLX 收到但<b>匹配不到队列</b>，
-     * 然后被 broker 直接丢弃——"无法复原 routing key 的消息"恰恰是
-     * 最需要人工介入的消息，丢掉它等于让故障无从排查。
+     * <p>V2 删掉了「再发布键」（{@code retry.republish}）——再发布队列本身不存在了，
+     * 自然也不会有带着这个键的死信。只剩四个业务键。
      */
     private List<String> deadLetterKeys() {
-        List<String> keys = new ArrayList<>(RabbitTopology.DEAD_LETTER_KEYS);
-        keys.add(RabbitTopology.RK_REPUBLISH);
-        return keys;
+        return new ArrayList<>(RabbitTopology.DEAD_LETTER_KEYS);
     }
 
     /**

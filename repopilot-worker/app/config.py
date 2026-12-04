@@ -80,6 +80,14 @@ class Settings(BaseSettings):
     poll_interval: float = Field(default=1.0, validation_alias="WORKER_POLL_INTERVAL")
     # 是否在进程启动后自动开始轮询；默认关闭，演示/测试用 /worker/run-once 显式触发。
     autostart: bool = Field(default=False, validation_alias="WORKER_AUTOSTART")
+    # 领取方式（V2 重构）：
+    #   mq   —— 按消息里的 ID 调 /work/claim-one（默认，消息是触发器）
+    #   poll —— 调 /work/claim 扫库领取（降级通道，也是回滚开关）
+    # 两者共用同一套租约与 Attempt 语义，切换只影响"候选怎么来"。
+    claim_mode: str = Field(default="mq", validation_alias="WORKER_CLAIM_MODE")
+    # 本地待执行队列上限。满了就不再 ACK，靠 prefetch 形成背压——
+    # 绝不在排队期间持有租约（持有 = 排队等执行时租约先过期）。
+    task_queue_size: int = Field(default=256, validation_alias="WORKER_TASK_QUEUE_SIZE")
     # 优雅关闭时等待"正在执行的那一轮"结束的上限（秒）。
     #
     # 关闭流程是"先停消费 → 再等执行线程"，执行线程只在两轮之间检查停止标志，

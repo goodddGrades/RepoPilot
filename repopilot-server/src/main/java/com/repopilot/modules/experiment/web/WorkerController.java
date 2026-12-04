@@ -41,6 +41,19 @@ public class WorkerController {
         return Responses.ok(workService.claim(request));
     }
 
+    /**
+     * 按 ID 抢占（V2 重构 Step 1）：消息带什么 ID 就抢什么。
+     *
+     * <p>200 返回可执行任务；409 {@code NOT_CLAIMABLE} 表示已被别人领走、
+     * 状态/退避未就绪或能力不匹配——对消费者是同一种处置（ACK 丢弃，等巡逻重投）。
+     * 保留 {@link #claim} 作为扫库降级通道，切换由 Worker 侧开关控制。
+     */
+    @PostMapping("/work/claim-one")
+    public ResponseEntity<ApiResponse<WorkerDtos.WorkItem>> claimOne(
+            @RequestBody WorkerDtos.ClaimOneRequest request) {
+        return Responses.ok(workService.claimOne(request));
+    }
+
     @PostMapping("/run-attempts/{id}/heartbeat")
     public ResponseEntity<ApiResponse<WorkerDtos.HeartbeatResult>> heartbeat(
             @PathVariable String id, @RequestBody WorkerDtos.HeartbeatRequest request) {

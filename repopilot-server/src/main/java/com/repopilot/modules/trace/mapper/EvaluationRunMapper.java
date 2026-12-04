@@ -279,6 +279,102 @@ public interface EvaluationRunMapper {
                     @Param("updatedAt") Instant updatedAt);
 
     /**
+     * 按 ID 抢占（V2 重构 Step 1）：**一条 UPDATE 承担全部领取条件**。
+     *
+     * <p>与 {@link #lockClaimCandidate} 的条件逐条对应，一个都不少：
+     * 实验未取消、无活跃 Attempt、状态就绪或退避到点、Worker 能力匹配。
+     * 区别只是<b>不再先扫候选再逐行加锁</b>——调用方拿着消息里的 runId 直接来抢，
+     * 影响行数 1 就是赢、0 就是输，输的一方由调用方回滚整个事务。
+     *
+     * <p>为什么去掉 {@code FOR UPDATE SKIP LOCKED}：两方并发更新同一主键行时，
+     * 后者会等行锁，拿到锁后 InnoDB 重新读取最新版本，发现
+     * {@code active_attempt_id} 已被挂上，于是影响 0 行。条件更新本身就是互斥，
+     * 不需要额外的悲观锁，也不需要"候选窗口"。
+     */
+    @Update("""
+            <script>
+            UPDATE evaluation_runs r
+              JOIN experiments e        ON e.id = r.experiment_id
+              JOIN experiment_targets t ON t.id = r.experiment_target_id
+              JOIN agent_versions av    ON av.id = t.agent_version_id
+               SET r.status = 'RUNNING',
+                   r.active_attempt_id = #{attemptId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   r.attempt_count = #{attemptCount},
+                   r.next_retry_at = NULL,
+                   r.started_at = COALESCE(r.started_at, #{startedAt}),
+                   r.updated_at = #{updatedAt}
+             WHERE r.id = #{id}
+               AND e.status IN ('QUEUED', 'RUNNING')
+               AND r.active_attempt_id IS NULL
+               AND (r.status = 'QUEUED'
+                    OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
+               AND av.runner_type IN
+               <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>
+            </script>
+            """)
+    int claimById(@Param("id") String id,
+                  @Param("attemptId") String attemptId,
+                  @Param("attemptCount") int attemptCount,
+                  @Param("runnerTypes") List<String> runnerTypes,
+                  @Param("now") Instant now,
+                  @Param("startedAt") Instant startedAt,
+                  @Param("updatedAt") Instant updatedAt);
+
+    /**
+     * 巡逻重投的候选：**可执行但长时间没人领**的 Run。
+     *
+     * <p>{@code updated_at < staleBefore} 是节流阀：每重投一次就把 {@code updated_at}
+     * 推到当前（见 {@link #touch}），于是同一个任务最多每 N 秒被重投一次，
+     * 不会形成"投递—抢不到—立刻再投"的空转。
+     */
+    @Select("""
+            SELECT r.id
+              FROM evaluation_runs r
+              JOIN experiments e ON e.id = r.experiment_id
+             WHERE e.status IN ('QUEUED', 'RUNNING')
+               AND r.active_attempt_id IS NULL
+               AND (r.status = 'QUEUED'
+                    OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at <= #{now}))
+               AND r.updated_at < #{staleBefore}
+             ORDER BY r.updated_at ASC
+             LIMIT #{limit}
+            """)
+    List<String> listRedispatchCandidates(@Param("now") Instant now,
+                                          @Param("staleBefore") Instant staleBefore,
+                                          @Param("limit") int limit);
+
+    /** 重投节流：只碰仍无人认领的行，避免把正在跑的任务的 updated_at 改成"刚更新"。 */
+    @Update("""
+            UPDATE evaluation_runs
+               SET updated_at = #{now}
+             WHERE id = #{id}
+               AND active_attempt_id IS NULL
+               AND status IN ('QUEUED', 'RUNNING')
+            """)
+    int touch(@Param("id") String id, @Param("now") Instant now);
+
+    /**
+     * 单个 Run 的 PENDING → QUEUED 推进（按 ID）。
+     *
+     * <p>为什么按 ID 抢占需要它：提交事务提交后、后台推进器下一轮扫描之前，
+     * {@code run.ready} 消息可能已经到达并开始抢占。此时 Run 还是 PENDING，
+     * 条件更新影响 0 行，任务要等一个巡逻窗口才会被重投——首条消息等于白跑。
+     * 抢占侧发现"唯一的问题是还没推进"时先推进再抢，把这条竞态消掉，
+     * 而不是靠调小巡逻窗口去掩盖。
+     */
+    @Update("""
+            UPDATE evaluation_runs r
+              JOIN experiments e ON e.id = r.experiment_id
+               SET r.status = 'QUEUED',
+                   r.updated_at = #{updatedAt}
+             WHERE r.id = #{id}
+               AND r.status = 'PENDING'
+               AND r.mode = 'ONLINE'
+               AND e.status IN ('QUEUED', 'RUNNING')
+            """)
+    int promotePendingById(@Param("id") String id, @Param("updatedAt") Instant updatedAt);
+
+    /**
      * 成功封口：Run 转 EVALUATING，锁定 accepted Attempt 并清空 active Attempt。
      *
      * <p>条件里带 {@code active_attempt_id = 本次 Attempt}：被回收器接管后旧 Worker 的完成回调

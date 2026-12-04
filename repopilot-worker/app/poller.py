@@ -69,26 +69,54 @@ class WorkerPoller:
                                   self.settings.max_tasks)
         summary.claimed = len(tasks)
         for task in tasks:
-            try:
-                if task.get("kind") == "EVALUATION":
-                    self.execute_evaluation(task, summary)
-                else:
-                    self.execute(task, summary)
-            except WorkerApiError as exc:
-                if exc.is_stale:
-                    summary.abandoned += 1
-                    log.warning("任务已失效，跳过回传: %s", exc.message)
-                else:
-                    summary.errors.append(str(exc))
-                    log.error("任务回传失败: %s", exc)
-            except Exception as exc:  # noqa: BLE001 - 单个任务失败不能拖垮循环
-                summary.errors.append(str(exc))
-                log.exception("执行任务异常")
-                if task.get("kind") == "EVALUATION":
-                    self._try_job_fail(task, "EVALUATOR_CRASHED", str(exc), retryable=False)
-                else:
-                    self._try_fail(task, "WORKER_INTERNAL_ERROR", str(exc), retryable=False)
+            self._execute_task(task, summary)
         return summary
+
+    def run_once_by_id(self, kind: str, task_id: str) -> PollSummary:
+        """按 ID 抢占并执行**一个**任务（V2 重构 Step 1）。
+
+        与 :meth:`run_once` 的唯一区别是候选来源：这里不做扫描，
+        直接拿消息里的 ID 去抢。抢不到（409 ``NOT_CLAIMABLE``）就当作"这一轮没活"，
+        不重试也不报错——任务还在库里，后端巡逻会重新投递。
+
+        为什么不在回调里调用它：claim 会给任务一个租约。领完排在执行线程里等待时，
+        租约可能先过期，任务被别的 Worker 接手，这里就成了"领了但没执行"的僵尸。
+        """
+        summary = PollSummary()
+        try:
+            task = self.client.claim_one(self.settings.worker_id, kind, task_id,
+                                         self.settings.capabilities)
+        except WorkerApiError as exc:
+            if exc.status in (404, 409):
+                log.info("任务不可领取，跳过: kind=%s id=%s (%s)", kind, task_id, exc.code)
+                return summary
+            raise
+        if not task:
+            return summary
+        summary.claimed = 1
+        self._execute_task(task, summary)
+        return summary
+
+    def _execute_task(self, task: dict[str, Any], summary: PollSummary) -> None:
+        try:
+            if task.get("kind") == "EVALUATION":
+                self.execute_evaluation(task, summary)
+            else:
+                self.execute(task, summary)
+        except WorkerApiError as exc:
+            if exc.is_stale:
+                summary.abandoned += 1
+                log.warning("任务已失效，跳过回传: %s", exc.message)
+            else:
+                summary.errors.append(str(exc))
+                log.error("任务回传失败: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - 单个任务失败不能拖垮循环
+            summary.errors.append(str(exc))
+            log.exception("执行任务异常")
+            if task.get("kind") == "EVALUATION":
+                self._try_job_fail(task, "EVALUATOR_CRASHED", str(exc), retryable=False)
+            else:
+                self._try_fail(task, "WORKER_INTERNAL_ERROR", str(exc), retryable=False)
 
     # ------------------------------------------------------------------ 评测任务
 

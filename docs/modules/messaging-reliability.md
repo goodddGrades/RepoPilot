@@ -35,8 +35,25 @@ OutboxScheduler（每 1s）                      ← 数据库扫描是恢复通
 
 消费者（Python Worker）
   └─ POST /internal/v1/notifications/accept   ← 只做 inbox 登记，不跑任务
-       └─ 200 → ACK → 唤醒本地领取循环 → 走 POST /internal/v1/work/claim
+       └─ 200 → 把消息点名的 (kind, id) 交给本地队列 → ACK
+            └─ 执行线程 → POST /internal/v1/work/claim-one   ← 按 ID 抢占
 ```
+
+**退避由数据库表达，不在 broker 里**（V2）：
+
+```
+任务失败（Worker 调 /fail）
+  └─ 写 next_retry_at = now + backoff   ← 唯一的重试时钟
+        │
+WorkService.maintain()（每轮巡逻）
+  ├─ 退避到点的记录 → 重新写 *_ready 事件（走 Outbox，与首次投递同一条路径）
+  └─ 孤儿记录（无 active_attempt_id 且 updated_at < now-30s）→ 同样重投
+```
+
+消息只是"该干活了"的唤醒信号。它丢了、被 ACK 掉、甚至进了 DLQ，
+任务本身都还在数据库里，靠上面这条链路自愈。
+broker 侧的 TTL 退避队列已在 V2 删除，清理步骤见
+`deploy/RUNBOOK-retire-retry-topology.md`。
 
 **领取与回写都是短事务，中间那次网络往返在事务外。** 这是 `06-reliability-design.md`
 "不持锁跨网络"的直接落地：否则一条 5 秒的慢消息会把整行锁住 5 秒，期间所有发布器卡在这行上。
@@ -114,13 +131,22 @@ ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执
 | --- | --- | --- |
 | `repopilot.consumer.consumed` | 消费成功并 ACK 的消息数（Counter） | — |
 | `repopilot.consumer.failed` | 消费失败的消息数（Counter） | 增长 → 消费者侧有系统性问题 |
-| `repopilot.consumer.retried` | 进入退避重试的消息数（Counter） | 占比升高 → 下游依赖抖动 |
 | `repopilot.consumer.dead_lettered` | 进入死信队列的消息数（Counter） | **增长即需人工介入** |
 | `repopilot.consumer.duplicate` | 命中 Inbox 去重被跳过副作用的消息数（Counter） | 突增 → 有消费者在 ACK 前崩溃 |
-| `repopilot.consumer.republished` | 退避到期后重新投递回业务交换机的消息数（Counter） | 与 `retried` 一起看，确认退避链路通畅 |
+| `repopilot.consumer.deferred` | 可重试失败但已 ACK 的消息数（Counter） | 增长 → 后端一度不可用；任务靠数据库退避自愈，无需人工 |
+| `repopilot.consumer.held` | 因本地队列满而故意不确认的消息数（Counter） | 增长 → Worker 消费能力不足或本地队列太小 |
 | `repopilot.consumer.rejected` | 拒绝动作本身失败的消息数（Counter） | >0 → 连接不稳定，消息由 broker 重投 |
 | `repopilot.consumer.dlq.depth` | 死信队列**当前存量** | >0 → 有死信待排查 |
 | `repopilot.consumer.backlog.runs` | 待 Worker 领取的 Run 数（QUEUED） | 持续增长 → Worker 不足或消费者掉线 |
+
+消费者侧的计数不变量是 `delivered == acked + dead_lettered + reject_failed + held`。
+`deferred` 是 `acked` 的**子集**（ACK 了但没干活），不参与等式；
+`held` 参与等式，因为"故意不确认"是另一类结论，不是 ACK 的变体。
+
+**V1 的 `repopilot.consumer.retried` / `republished` 已删除**：
+broker 侧退避拓扑退役后，消息只有"ACK"与"进 DLQ"两种结局，没有中间态。
+保留恒为 0 的计数器比删除更危险——看板上会出现一条平线，
+让人以为"没有重试"而不是"没有重试机制"。
 | `repopilot.consumer.backlog.oldest.age.seconds` | 最老的待领取 Run 已等待的秒数 | >300s → 任务在排队等 Worker |
 | `repopilot.consumer.lease.expired` | 租约已过期但仍是 RUNNING 的 Attempt 数 | **持续 >0 → Worker 失联** |
 | `repopilot.consumer.delivery.latency.avg.seconds` | 消息端到端平均延迟（发布确认→Inbox 登记） | 升高 → 链路排队 |
@@ -436,32 +462,42 @@ PENDING / FAILED 永不自动删除。FAILED 的人工清理只在代码里
 "进 DLQ"（要重放）与"没人消费"（要查消费者为什么没启动）在数据库里
 完全一样，所以这个计数只能由消费者自己上报。
 
-## 10. 重试拓扑迁移（headers v1 → topic v2）
+## 10. 重试拓扑退役（四层 → 两层，V2）
 
-TASK-013 初版用 headers + `x-match=all` + `x-retry-tier` 分档，
-在真实 broker 上**分档完全失效**（`x-` 前缀字段不参与匹配，退化成全部按第一档回流）。
-现网若已部署该版本，用下面的工具受控迁移：
+V2 删除了 broker 侧的整套退避拓扑（重试交换机 + 3 个 TTL 等待队列 +
+再发布交换机 + 再发布队列），退避改由数据库 `next_retry_at` 表达。
+理由见 `docs/architecture/05-event-contract.md` 的「V2 实际拓扑（两层）」。
+
+**代码删除后 broker 上的实体仍然存在**——声明器故意不自动删除，
+因为自动删除会连带丢掉队列里尚未处理的消息。清理走专用工具：
 
 ```bash
 # 1. 只看现状（只读，不改任何实体）
-python tools/migrate_retry_topology.py --verify-only
+python tools/retire_retry_topology.py --verify-only
 
-# 2. 排空旧队列并按档位重新投递到新拓扑
-python tools/migrate_retry_topology.py --phase drain
+# 2. 把残留消息投回业务交换机（从信封 eventType 恢复 routing key）
+python tools/retire_retry_topology.py --phase drain
 
-# 3. 校验旧队列已排空、新拓扑已收到
-python tools/migrate_retry_topology.py --phase verify
+# 3. 校验残留队列已排空、保留拓扑仍在
+python tools/retire_retry_topology.py --phase verify
 
-# 4. 确认无误后删除旧实体（**对仍有消息的队列会拒绝删除**）
-python tools/migrate_retry_topology.py --phase purge
+# 4. 确认无误后删除残留实体（**对仍有消息的队列会拒绝删除**）
+python tools/retire_retry_topology.py --phase purge
 ```
 
-**顺序不能换**：先删后迁 = 丢消息。工具会强制这个顺序，
-且 `verify` 在有积压时返回非 0 并阻止 `purge`。
+**顺序不能换**：先删后迁 = 丢消息。工具强制这个顺序，
+且 `verify` 在有积压时返回非 0 并阻止 `purge`；`purge` 前还会**重新检查深度**，
+不信任"上次 verify 通过"（两次执行之间可能有新消息进来）。
 
-迁移保留 eventId 与全部诊断头，并打上 `x-migrated-from` 以便追溯。
-旧拓扑下消息被广播到全部 3 个队列（一变三），工具会**忠实按头里的档位
-把三份副本各自归位**——三份的 eventId 相同，去重后等价于一条。
+投回的消息保留 eventId，并在头上打 `x-retired-from-queue` 以便追溯。
+Inbox 的 `(consumer_name, event_id)` 唯一键保证重投不会重复产生副作用。
+
+**解不出 `eventType` 的消息不猜**：工具会原样放回并中止。
+猜一个 routing key 会把评测消息投进执行队列——消息不丢，
+但被错误的消费者处理，且从日志上看不出来。
+
+完整的运维步骤、`rabbitmqctl` 兜底命令与排障对照表见
+`deploy/RUNBOOK-retire-retry-topology.md`。
 
 ## 11. 尚未实现 / 已知限制
 
@@ -483,10 +519,10 @@ python tools/migrate_retry_topology.py --phase purge
 # 真实 RabbitMQ + 真实 MySQL 的 9 场景端到端演示
 PY=/path/to/python RABBIT_PASSWORD=repopilot_dev_pwd bash tools/demo-task-013.sh
 
-# 重试拓扑迁移工具的自动化测试（真实 broker，含"拒绝删除非空队列"等安全断言）
+# 重试拓扑退役工具的自动化测试（真实 broker，含"拒绝删除非空队列"等安全断言）
 cd repopilot-worker
 WORKER_TEST_RABBIT_HOST=127.0.0.1 WORKER_TEST_RABBIT_USER=repopilot \
-WORKER_TEST_RABBIT_PASSWORD=repopilot_dev_pwd pytest tests/test_migrate_retry_topology.py -v
+WORKER_TEST_RABBIT_PASSWORD=repopilot_dev_pwd pytest tests/test_retire_retry_topology.py -v
 
 # 后端全量（含真实 broker 的 RabbitTopologyIT）
 cd ../repopilot-server
@@ -495,8 +531,15 @@ REPOPILOT_IT_DB_HOST=127.0.0.1 REPOPILOT_IT_DB_PORT=13306 \
 REPOPILOT_IT_DB_NAME=repopilot_it REPOPILOT_IT_DB_USER=repopilot \
 REPOPILOT_IT_DB_PASSWORD=repopilot_it_only \
 REPOPILOT_IT_RABBIT_HOST=127.0.0.1 REPOPILOT_IT_RABBIT_USER=repopilot \
-REPOPILOT_IT_RABBIT_PASSWORD=repopilot_dev_pwd ./mvnw -o verify
+REPOPILOT_IT_RABBIT_PASSWORD=repopilot_dev_pwd \
+REPOPILOT_IT_REDIS_HOST=127.0.0.1 REPOPILOT_IT_REDIS_PORT=16379 \
+REPOPILOT_IT_REDIS_PASSWORD=repopilot_dev_pwd \
+REPOPILOT_IT_REQUIRE_ALL_UP=true ./mvnw -o verify
 ```
+
+> 不给 `REPOPILOT_IT_REDIS_*` 时 `RateLimitIT` 会整类 skip（8 条），
+> 不给 `REPOPILOT_IT_REQUIRE_ALL_UP=true` 时 `ApiHealthIT` 的 readiness 用例会 skip（1 条）。
+> 两者都不报错，只在汇总里安静地少几条——验收时按"0 skip"核对，别按"BUILD SUCCESS"核对。
 
 **注意环境变量前缀不同**：应用读 `MYSQL_*`，集成测试读 `REPOPILOT_IT_DB_*`。
 用错前缀会得到 `Communications link failure`——看起来像连不上库，

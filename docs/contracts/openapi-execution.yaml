@@ -326,6 +326,68 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /internal/v1/work/claim-one:
+    post:
+      operationId: claimWorkById
+      summary: Worker 按 ID 抢占指定任务（V2）
+      description: |
+        消息里只有一个 ID（`run.ready` 的 `payload.runId`、`evaluation.ready` 的
+        `payload.jobId`），Worker 用这个端点**点名抢占**，不再为一条消息扫一遍候选表。
+
+        与 `POST /internal/v1/work/claim` 的差别只有候选来源：本端点不做扫描，
+        直接对给定 ID 做**单条全条件原子 UPDATE**。
+        全部前置条件（实验状态、`active_attempt_id IS NULL`、
+        `next_retry_at` 已到点、Runner 能力匹配；评测 Job 还要加
+        「前序 `execution_order` 全部终态」的串行门控）都写在同一条 UPDATE 的
+        `WHERE` 里，以**影响行数**作为唯一权威判据：
+        1 行 = 抢到，0 行 = 没抢到。
+
+        并发语义：
+
+        * 抢占成功返回 200 与 `WorkItem`（含明文 `leaseToken`）；
+        * 已被别人领走 / 退避未到点 / 能力不匹配 / 串行门控未放开 →
+          **409 `NOT_CLAIMABLE`**。这是一个**正常**结果，Worker 不应重试，
+          任务还在库里，后端巡逻会把孤儿重新投递；
+        * ID 不存在 → **404**。
+
+        为什么用 409 而不是 200 + 空对象：调用方必须能区分
+        「没抢到（正常）」和「抢到了但内容为空（不该发生）」。后者是缺陷，
+        把它混进成功路径会让缺陷永远看不见。
+
+        实现注意：V7 的外键要求先插 Attempt 再写 `active_attempt_id`，
+        而 `(run_id, attempt_no)` / `(job_id, attempt_no)` 有唯一索引，
+        所以并发下后手方会在插 Attempt 时撞 `DuplicateKeyException`——
+        这同样收敛成 409 `NOT_CLAIMABLE`，而不是 500。
+      security:
+        - WorkerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClaimOneRequest' }
+      responses:
+        '200':
+          description: 抢占成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: './openapi-common.yaml#/components/schemas/Success'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/WorkItem' }
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 任务不存在
+        '409':
+          description: |
+            `NOT_CLAIMABLE` —— 任务已被领取或当前不可领取（退避未到点、
+            能力不匹配、串行门控未放开、并发争抢未收敛）。
+            这是正常结果，不是错误。
+
   /internal/v1/run-attempts/{attemptId}/heartbeat:
     post:
       operationId: heartbeat
@@ -765,6 +827,25 @@ components:
           maxItems: 32
           items: { type: string, pattern: '^(RUN|EVAL):[A-Z0-9_]+$' }
         maxTasks: { type: integer, minimum: 1, maximum: 10 }
+
+    ClaimOneRequest:
+      type: object
+      required: [workerId, kind, id, capabilities]
+      description: |
+        `kind` 必须与消息的 `eventType` 对应：
+        `run.ready` / `run.finished` → `RUN`（`id` 是 runId）；
+        `evaluation.ready` → `EVALUATION`（`id` 是 jobId）。
+
+        `capabilities` 必须一起带上：抢占的 `WHERE` 里要校验 Runner 能力匹配，
+        不带的话后端无法判断"这个 Worker 能不能跑这个任务"。
+      properties:
+        workerId: { type: string, maxLength: 64 }
+        kind: { type: string, enum: [RUN, EVALUATION] }
+        id: { type: string, maxLength: 64 }
+        capabilities:
+          type: array
+          maxItems: 32
+          items: { type: string, pattern: '^(RUN|EVAL):[A-Z0-9_]+$' }
 
     ClaimResult:
       type: object

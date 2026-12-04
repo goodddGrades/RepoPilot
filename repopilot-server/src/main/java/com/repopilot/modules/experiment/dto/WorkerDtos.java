@@ -19,6 +19,19 @@ public final class WorkerDtos {
     public record ClaimRequest(String workerId, List<String> capabilities, Integer maxTasks) {
     }
 
+    /**
+     * 按 ID 抢占（V2 重构 Step 1）。
+     *
+     * <p>{@code kind} 决定抢的是 Run 还是评测 Job：{@code RUN} / {@code EVALUATION}。
+     * {@code id} 就是消息信封里的 {@code aggregateId}（run.ready → runId，
+     * evaluation.ready → jobId），Worker 不需要自己拼。
+     *
+     * <p>有意不带 {@code maxTasks}：一条消息只对应一个任务，
+     * 并发度由 Worker 本地执行槽决定，而不是由一次请求领几个决定。
+     */
+    public record ClaimOneRequest(String workerId, String kind, String id, List<String> capabilities) {
+    }
+
     public record ClaimResult(List<WorkItem> tasks) {
     }
 

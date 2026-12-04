@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import threading
+from collections import deque
 from dataclasses import asdict
 from typing import Any
 
@@ -98,6 +99,10 @@ class WorkerRuntime:
         self._wakeup = threading.Event()
         self._wakeup_lock = threading.Lock()
         self._pending_wakeups = 0
+        # 消息点名的任务队列（V2）：元素是 (kind, id)，**不是**已领取的任务。
+        # 有界，满了就让消费者不 ACK，用 prefetch 形成背压。
+        self._pending_tasks: deque[tuple[str, str]] = deque()
+        self._task_lock = threading.Lock()
         self._lock = threading.Lock()
         self.last_summary: dict[str, Any] | None = None
         # 消费者默认不创建：未启用时连pika 都不必import。
@@ -109,7 +114,7 @@ class WorkerRuntime:
                 raise RuntimeError(
                     "已启用 WORKER_RABBITMQ_ENABLED 但 RABBITMQ_PASSWORD 为空；"
                     "请配置与后端一致的凭据")
-            self.consumer = RabbitConsumer(settings, self.schedule_wakeup,
+            self.consumer = RabbitConsumer(settings, self.schedule_task_or_wakeup,
                                            register=self.register_event,
                                            report_stats=self.report_consumer_stats)
             log.info("RabbitMQ 消费已启用 queue=%s（HTTP 轮询同时保留为降级通道）",
@@ -194,6 +199,58 @@ class WorkerRuntime:
             self._pending_wakeups = 0
         return pending
 
+    # ------------------------------------------------------- 消息点名的任务（V2）
+
+    def schedule_task_or_wakeup(self, kind: str | None,
+                                task_id: str | None) -> bool:
+        """消息回调的统一入口：能点名任务就排队，点不出名就退化为扫库兜底。
+
+        **返回 ``False`` 时消费者不会 ACK**——这是背压的唯一信号，
+        所以这里的每个分支都必须如实返回是否接住，不能一律返回 True。
+
+        为什么"点不出名"要退化成 ``schedule_wakeup`` 而不是报错：
+        ``experiment.finished`` 这类事件本来就不点任务（它只是通知"收口了"），
+        把它判成契约错误会让正常事件进死信。而扫库兜底本来就是设计内的行为
+        （见 ``start()`` 里"两条通道"的说明）。
+        """
+        if kind and task_id:
+            return self.schedule_task(kind, task_id)
+        self.schedule_wakeup()
+        return True
+
+    def schedule_task(self, kind: str, task_id: str) -> bool:
+        """把消息里的 ``(kind, id)`` 投进本地待执行队列。
+
+        **返回 False 表示本地队列已满**，调用方（消费者）此时**不得 ACK**：
+        消息留在 broker，prefetch 会自然停止继续投递。这就是背压——
+        比"照单全收再在内存里堆着"安全，因为内存里的任务没有租约，
+        进程一崩就只剩一条消息要重投；而"抢完再排队"会让任务带着租约干等。
+
+        **这里不 claim**：claim 会给任务一个租约，排队等执行时租约先过期，
+        任务被别的 Worker 接手，本进程就成了"领了但没执行"的僵尸。
+        """
+        with self._task_lock:
+            if self._stop.is_set():
+                raise RuntimeError("执行线程已停止，拒绝接收新的任务")
+            if len(self._pending_tasks) >= int(self.settings.task_queue_size):
+                log.warning("本地待执行队列已满（%d），暂不确认消息以形成背压",
+                            len(self._pending_tasks))
+                return False
+            self._pending_tasks.append((kind, task_id))
+        self._wakeup.set()
+        return True
+
+    def _take_task(self) -> tuple[str, str] | None:
+        with self._task_lock:
+            return self._pending_tasks.popleft() if self._pending_tasks else None
+
+    def run_task(self, kind: str, task_id: str) -> dict[str, Any]:
+        """按 ID 抢占并执行一个任务（供执行线程与 ``/worker/run-once`` 共用）。"""
+        with self._lock:
+            summary = self.poller.run_once_by_id(kind, task_id)
+            self.last_summary = asdict(summary)
+            return self.last_summary
+
     # ------------------------------------------------------------------ 后台
 
     def start(self) -> None:
@@ -243,16 +300,23 @@ class WorkerRuntime:
                 self._thread = None
 
     def _loop(self) -> None:
-        """执行线程：等唤醒 / 按间隔轮询，**串行**跑 ``run_once``。
+        """执行线程：等唤醒 / 按间隔轮询，**串行**跑任务。
 
         串行是刻意的：一个 Worker 同时跑多个 Agent Run 会改变
         ``WORKER_MAX_TASKS``、心跳与租约的语义，CLI 本身也吃资源。
+
+        **两种领取方式共存**（``WORKER_CLAIM_MODE``）：
+
+        * ``mq``（默认）：消息里带 ``(kind, id)``，逐个按 ID 抢，
+          抢不到就跳过——不扫描、不重试，任务由后端巡逻重投；
+        * ``poll``：沿用扫库领取，作为回滚开关与降级通道。
 
         每次被唤醒后按"待处理唤醒计数"跑相应轮次；**某一轮 claim 为空就提前收敛**：
         那说明活已经被别人领走了（或本来就没了），继续跑只是空转。
         """
         autostart = self.settings.autostart
         interval = max(0.05, float(self.settings.poll_interval))
+        by_id = self.settings.claim_mode == "mq"
         while not self._stop.is_set():
             # autostart 时按间隔轮询；纯消息模式下无限等，靠 stop() 置位唤醒退出。
             signaled = self._wakeup.wait(timeout=interval if autostart else None)
@@ -261,20 +325,36 @@ class WorkerRuntime:
                 break
             if not autostart and not signaled:
                 continue
-            # 被唤醒：按计数跑（多条消息 → 最多多轮）；纯轮询超时则跑一轮。
-            budget = max(1, self._take_pending_wakeups()) if signaled else 1
-            for _ in range(budget):
-                if self._stop.is_set():
-                    break
-                try:
-                    summary = self.run_once()
-                except Exception:  # noqa: BLE001 - 单轮失败不能让线程退出
-                    log.exception("执行轮次失败（线程继续）")
-                    break
-                if int(summary.get("claimed", 0) or 0) <= 0:
-                    # 没领到任务：剩下的唤醒已无意义。计数不再清理——
-                    # 若此刻真有新消息进来，它会把 Event 重新置位，下一轮照常处理。
-                    break
+            handled = 0
+            if by_id:
+                # 先把消息点名要的任务逐个跑完；抢不到的直接跳过，继续下一个
+                while not self._stop.is_set():
+                    item = self._take_task()
+                    if item is None:
+                        break
+                    try:
+                        summary = self.run_task(*item)
+                    except Exception:  # noqa: BLE001 - 单轮失败不能让线程退出
+                        log.exception("按 ID 执行失败（线程继续）")
+                        break
+                    handled += 1
+                    if int(summary.get("claimed", 0) or 0) <= 0:
+                        continue
+            # 轮询模式，或 mq 模式下显式要求兜底时，再扫一轮库
+            if not by_id or (autostart and handled == 0):
+                budget = max(1, self._take_pending_wakeups()) if signaled else 1
+                for _ in range(budget):
+                    if self._stop.is_set():
+                        break
+                    try:
+                        summary = self.run_once()
+                    except Exception:  # noqa: BLE001 - 单轮失败不能让线程退出
+                        log.exception("执行轮次失败（线程继续）")
+                        break
+                    if int(summary.get("claimed", 0) or 0) <= 0:
+                        # 没领到任务：剩下的唤醒已无意义。计数不再清理——
+                        # 若此刻真有新消息进来，它会把 Event 重新置位，下一轮照常处理。
+                        break
 
     def status(self) -> dict[str, Any]:
         runner_detail: dict[str, Any] = {}

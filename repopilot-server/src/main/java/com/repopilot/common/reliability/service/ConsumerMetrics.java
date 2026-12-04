@@ -12,7 +12,7 @@ import org.springframework.stereotype.Component;
  *
  * <p><b>为什么用"回调上报"而不是"消费者轮询数据库"</b>：
  * 消费结果的<b>真相在消费者进程里</b>——它知道一条消息是 ACK 了、
- * 进了退避队列还是进了死信。后端数据库看不到这些：
+ * 被跳过了还是进了死信。后端数据库看不到这些：
  * 一条被 reject 进 DLQ 的消息在 {@code outbox_events} 里仍然是
  * {@code PUBLISHED}（发布确实成功了），在 {@code inbox_events} 里
  * 也可能<b>没有</b>记录（它压根没被处理到登记那一步）。
@@ -21,8 +21,14 @@ import org.springframework.stereotype.Component;
  * 而消费者报上来的计数是精确的。两个来源都要有：
  * <ul>
  *   <li>后端侧：队列深度、DLQ 深度（外部可观测，不依赖消费者在线）；</li>
- *   <li>消费者侧：成功/失败/重试的精确计数（依赖消费者上报）。</li>
+ *   <li>消费者侧：成功/失败/死信的精确计数（依赖消费者上报）。</li>
  * </ul>
+ *
+ * <p><b>V2 起没有"重试"计数器了</b>：broker 侧的 TTL 退避拓扑被整体删除，
+ * 消费失败只剩两个结局——ACK（消息已被消费，退避由数据库
+ * {@code next_retry_at} 负责）或 reject 进 DLQ（契约错误，需人工介入）。
+ * 因此计数收敛为 {@code consumed / failed / dead_lettered / duplicate / rejected}，
+ * 与消费者侧的不变量 {@code delivered == acked + dead_lettered + reject_failed} 对齐。
  *
  * <p><b>为什么计数是无方向的累计值而不是速率</b>：
  * Micrometer 的 {@code Counter} 语义是"单调递增的事件数"，
@@ -36,27 +42,28 @@ public class ConsumerMetrics {
 
     private final Counter consumedCounter;
     private final Counter failedCounter;
-    private final Counter retriedCounter;
     private final Counter deadLetteredCounter;
     private final Counter duplicateCounter;
-    private final Counter republishedCounter;
     private final Counter rejectedCounter;
+    private final Counter deferredCounter;
+    private final Counter heldCounter;
 
     public ConsumerMetrics(MeterRegistry registry) {
         this.consumedCounter = Counter.builder("repopilot.consumer.consumed")
                 .description("消费成功并 ACK 的消息数").register(registry);
         this.failedCounter = Counter.builder("repopilot.consumer.failed")
                 .description("消费失败的消息数（不论是否可重试）").register(registry);
-        this.retriedCounter = Counter.builder("repopilot.consumer.retried")
-                .description("进入退避重试的消息数").register(registry);
         this.deadLetteredCounter = Counter.builder("repopilot.consumer.dead_lettered")
                 .description("进入死信队列的消息数：需要人工介入").register(registry);
         this.duplicateCounter = Counter.builder("repopilot.consumer.duplicate")
                 .description("命中 Inbox 去重被跳过副作用的消息数").register(registry);
-        this.republishedCounter = Counter.builder("repopilot.consumer.republished")
-                .description("退避到期后被重新投递回业务交换机��消息数").register(registry);
         this.rejectedCounter = Counter.builder("repopilot.consumer.rejected")
                 .description("拒绝动作本身失败的消息数：消息将由 broker 重投").register(registry);
+        this.deferredCounter = Counter.builder("repopilot.consumer.deferred")
+                .description("可重试失败但已 ACK 的消息数：退避由数据库 next_retry_at 负责")
+                .register(registry);
+        this.heldCounter = Counter.builder("repopilot.consumer.held")
+                .description("因本地队列满而故意不确认的消息数（背压）").register(registry);
     }
 
     /**
@@ -65,23 +72,28 @@ public class ConsumerMetrics {
      * <p>参数是<b>本轮的增量</b>而不是累计值：调用方手里通常只有增量
      * （本轮处理了几条），累计值的差分由上报方自己负责。
      *
-     * @param consumed   本轮成功处理并 ACK 的条数
-     * @param failed     本轮处理失败的条数
-     * @param retried    本轮进入退避重试的条数
+     * @param consumed    本轮成功处理并 ACK 的条数
+     * @param failed      本轮处理失败的条数
      * @param deadLettered 本轮进入死信的条数
-     * @param duplicate  本轮命中 Inbox 去重的条数
-     * @param republished 本轮重新投递回业务交换机的条数
-     * @param rejected   本轮拒绝动作失败的条数
+     * @param duplicate   本轮命中 Inbox 去重的条数
+     * @param rejected    本轮拒绝动作失败的条数
+     * @param deferred    本轮"可重试失败但已 ACK"的条数（``consumed`` 的子集）
+     * @param held        本轮因本地队列满而故意不确认的条数（背压）
+     *
+     * <p>{@code deferred} 与 {@code held} 是两个不同的东西，别混：
+     * 前者是"消息已经被确认，退避交给数据库"，后者是"消息故意留着不确认"。
+     * 两者的告警含义完全相反——{@code deferred} 涨说明后端抖过，
+     * {@code held} 涨说明 Worker 消费能力不够。
      */
-    public void record(int consumed, int failed, int retried, int deadLettered,
-                       int duplicate, int republished, int rejected) {
+    public void record(int consumed, int failed, int deadLettered,
+                       int duplicate, int rejected, int deferred, int held) {
         add(consumedCounter, consumed);
         add(failedCounter, failed);
-        add(retriedCounter, retried);
         add(deadLetteredCounter, deadLettered);
         add(duplicateCounter, duplicate);
-        add(republishedCounter, republished);
         add(rejectedCounter, rejected);
+        add(deferredCounter, deferred);
+        add(heldCounter, held);
     }
 
     private void add(Counter counter, int delta) {
@@ -126,10 +138,10 @@ public class ConsumerMetrics {
         return java.util.List.of(
                 "repopilot.consumer.consumed",
                 "repopilot.consumer.failed",
-                "repopilot.consumer.retried",
                 "repopilot.consumer.dead_lettered",
                 "repopilot.consumer.duplicate",
-                "repopilot.consumer.republished",
-                "repopilot.consumer.rejected");
+                "repopilot.consumer.rejected",
+                "repopilot.consumer.deferred",
+                "repopilot.consumer.held");
     }
 }

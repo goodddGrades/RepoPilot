@@ -88,6 +88,11 @@ public class RunStore {
         return runMapper.promotePending(now);
     }
 
+    /** 单个 Run 的 PENDING → QUEUED：按 ID 抢占发现"只是还没推进"时先推进再抢。 */
+    public int promotePendingById(String runId, Instant now) {
+        return runMapper.promotePendingById(runId, now);
+    }
+
     public int promoteRetries(Instant now) {
         return runMapper.promoteRetries(now, now);
     }
@@ -99,6 +104,30 @@ public class RunStore {
      * 抛出的异常会让整个事务回滚，不会留下"有 Attempt 但没有 Run 引用"的孤儿行。
      */
     public RunAttempt createAttempt(EvaluationRun run, String workerId, String tokenHash,
+                                    Instant now, Instant leaseUntil, Instant deadlineAt) {
+        RunAttempt attempt = insertAttempt(run, workerId, tokenHash, now, leaseUntil, deadlineAt);
+
+        int updated = runMapper.markRunning(run.getId(), attempt.getId(), attempt.getAttemptNo(), now, now);
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.STALE_ATTEMPT,
+                    "Run 已被其他执行者领取或状态已变化: " + run.getId());
+        }
+        return attempt;
+    }
+
+    /**
+     * 只插入 Attempt，不推进 Run 状态（V2 重构 Step 1 的按 ID 抢占用）。
+     *
+     * <p>拆分理由：按 ID 抢占时"推进状态"由 {@code claimById} 一条全条件 UPDATE 完成，
+     * 它的 WHERE 比 {@code markRunning} 更严（还要实验未取消、退避到点、能力匹配）。
+     * 两步仍在调用方同一事务内：UPDATE 影响 0 行时调用方抛异常回滚，
+     * 这条 Attempt 随之消失，不会留下"有 Attempt 但没有 Run 引用"的孤儿行。
+     *
+     * <p>并发下先手/后手都可能算出同一个 {@code attempt_no}，
+     * 后手会在 {@code (run_id, attempt_no)} 唯一索引上拿到 {@code DuplicateKeyException}——
+     * 调用方必须把它也收敛成"抢占失败"，而不是 500。
+     */
+    public RunAttempt insertAttempt(EvaluationRun run, String workerId, String tokenHash,
                                     Instant now, Instant leaseUntil, Instant deadlineAt) {
         int attemptNo = (run.getAttemptCount() == null ? 0 : run.getAttemptCount()) + 1;
         RunAttempt attempt = new RunAttempt();
@@ -114,13 +143,23 @@ public class RunStore {
         attempt.setCreatedAt(now);
         attempt.setUpdatedAt(now);
         attemptMapper.insert(attempt);
-
-        int updated = runMapper.markRunning(run.getId(), attempt.getId(), attemptNo, now, now);
-        if (updated != 1) {
-            throw new BusinessException(ErrorCode.STALE_ATTEMPT,
-                    "Run 已被其他执行者领取或状态已变化: " + run.getId());
-        }
         return attempt;
+    }
+
+    /** 按 ID 抢占：全部条件都在一条 UPDATE 的 WHERE 里，影响行数 1 即抢占成功。 */
+    public int claimById(String runId, String attemptId, int attemptCount,
+                         List<String> runnerTypes, Instant now) {
+        return runMapper.claimById(runId, attemptId, attemptCount, runnerTypes, now, now, now);
+    }
+
+    /** 巡逻重投的候选（可执行但长时间无人认领）。 */
+    public List<String> redispatchCandidates(Instant now, Instant staleBefore, int limit) {
+        return runMapper.listRedispatchCandidates(now, staleBefore, limit);
+    }
+
+    /** 重投节流：把 updated_at 推到当前，使同一任务至少隔一个窗口才会再次被重投。 */
+    public int touch(String runId, Instant now) {
+        return runMapper.touch(runId, now);
     }
 
     public Optional<RunAttempt> lockAttempt(String id) {

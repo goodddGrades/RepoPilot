@@ -307,6 +307,130 @@ public interface EvaluationJobMapper {
                     @Param("attemptCount") int attemptCount,
                     @Param("now") Instant now);
 
+    /**
+     * 按 ID 抢占（V2 重构 Step 1）：一条 UPDATE 承担全部领取条件。
+     *
+     * <p>条件与 {@link #lockClaimCandidate} 逐条对应，包含最容易在改写中丢掉的那条
+     * ——<b>串行门控</b>（同一 Run 同批次内前序 {@code execution_order} 必须已终态）。
+     *
+     * <p><b>为什么用派生表而不是 {@code NOT EXISTS}</b>：MySQL 8 下
+     * {@code UPDATE evaluation_jobs ... WHERE NOT EXISTS (SELECT ... FROM evaluation_jobs ...)}
+     * 直接报 {@code ERROR 1093 (You can't specify target table for update in FROM clause)}。
+     * 实测把"每个 (batch_id, run_id) 最小的未终态 order"物化成派生表再 LEFT JOIN 可以通过；
+     * 派生表里的 GROUP BY 阻止了 derived_merge，MySQL 才会先物化它。
+     * 判定等价：{@code min_order >= i.execution_order} 说明没有更早的未终态 Job。
+     */
+    @Update("""
+            <script>
+            UPDATE evaluation_jobs j
+              JOIN evaluation_batches b     ON b.id = j.batch_id
+              JOIN experiments e            ON e.id = b.experiment_id
+              JOIN evaluation_plan_items i  ON i.id = j.evaluation_plan_item_id
+              JOIN evaluator_definitions d  ON d.id = i.evaluator_definition_id
+              LEFT JOIN (
+                    SELECT prev.batch_id AS pend_batch, prev.run_id AS pend_run,
+                           MIN(pi.execution_order) AS min_order
+                      FROM evaluation_jobs prev
+                      JOIN evaluation_plan_items pi ON pi.id = prev.evaluation_plan_item_id
+                     WHERE prev.status NOT IN ('COMPLETED', 'FAILED', 'SKIPPED')
+                     GROUP BY prev.batch_id, prev.run_id
+              ) pend ON pend.pend_batch = j.batch_id AND pend.pend_run = j.run_id
+               SET j.status = 'RUNNING',
+                   j.active_attempt_id = #{attemptId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   j.attempt_count = #{attemptCount},
+                   j.next_retry_at = NULL,
+                   j.started_at = COALESCE(j.started_at, #{now}),
+                   j.updated_at = #{now}
+             WHERE j.id = #{jobId}
+               AND b.status IN ('PENDING', 'RUNNING')
+               AND e.status IN ('QUEUED', 'RUNNING', 'COMPLETED')
+               AND j.active_attempt_id IS NULL
+               AND (j.status = 'PENDING'
+                    OR (j.status = 'RUNNING' AND j.next_retry_at IS NOT NULL
+                        AND j.next_retry_at &lt;= #{now}))
+               AND j.attempt_count &lt; #{maxAttempts}
+               AND d.evaluator_key IN
+               <foreach collection="evaluatorKeys" item="k" open="(" separator="," close=")">#{k}</foreach>
+               AND (pend.min_order IS NULL OR pend.min_order &gt;= i.execution_order)
+            </script>
+            """)
+    int claimById(@Param("jobId") String jobId,
+                  @Param("attemptId") String attemptId,
+                  @Param("attemptCount") int attemptCount,
+                  @Param("evaluatorKeys") List<String> evaluatorKeys,
+                  @Param("now") Instant now,
+                  @Param("maxAttempts") int maxAttempts);
+
+    /**
+     * 某个 Run 在批次内**下一个可执行**的 Job（用于 Job 终态后的链式派发）。
+     *
+     * <p>为什么需要它：{@code evaluation.ready} 是在建 Job 时给该 Run 的<b>所有</b> Job
+     * 一次性发的，串行只靠领取条件的 SQL 谓词挡着。改成按 ID 抢占之后，
+     * 前一个 Job 完成时不会再有任何消息去唤醒下一个——串行链会停在第二个 Job。
+     * 这里按 {@code execution_order} 取最早的非终态 Job，它的前序必然已全部终态。
+     */
+    @Select("""
+            SELECT j.id
+              FROM evaluation_jobs j
+              JOIN evaluation_plan_items i ON i.id = j.evaluation_plan_item_id
+             WHERE j.run_id = #{runId}
+               AND j.batch_id = #{batchId}
+               AND j.status IN ('PENDING', 'RUNNING')
+               AND j.active_attempt_id IS NULL
+               AND j.attempt_count < #{maxAttempts}
+               AND (j.status = 'PENDING'
+                    OR (j.next_retry_at IS NOT NULL AND j.next_retry_at <= #{now}))
+             ORDER BY i.execution_order ASC
+             LIMIT 1
+            """)
+    Optional<String> findNextRunnableJobId(@Param("runId") String runId,
+                                            @Param("batchId") String batchId,
+                                            @Param("now") Instant now,
+                                            @Param("maxAttempts") int maxAttempts);
+
+    /** 巡逻重投候选：可执行、无活跃 Attempt、且已超过重投节流窗口的评测 Job。 */
+    @Select("""
+            <script>
+            SELECT j.id
+              FROM evaluation_jobs j
+              JOIN evaluation_batches b    ON b.id = j.batch_id
+              JOIN experiments e           ON e.id = b.experiment_id
+              JOIN evaluation_plan_items i ON i.id = j.evaluation_plan_item_id
+             WHERE b.status IN ('PENDING', 'RUNNING')
+               AND e.status IN ('QUEUED', 'RUNNING', 'COMPLETED')
+               AND j.active_attempt_id IS NULL
+               AND (j.status = 'PENDING'
+                    OR (j.status = 'RUNNING' AND j.next_retry_at IS NOT NULL
+                        AND j.next_retry_at &lt;= #{now}))
+               AND j.attempt_count &lt; #{maxAttempts}
+               AND j.updated_at &lt; #{staleBefore}
+               AND NOT EXISTS (
+                     SELECT 1
+                       FROM evaluation_jobs prev
+                       JOIN evaluation_plan_items pi ON pi.id = prev.evaluation_plan_item_id
+                      WHERE prev.batch_id = j.batch_id
+                        AND prev.run_id = j.run_id
+                        AND pi.execution_order &lt; i.execution_order
+                        AND prev.status NOT IN ('COMPLETED', 'FAILED', 'SKIPPED'))
+             ORDER BY j.updated_at ASC
+             LIMIT #{limit}
+            </script>
+            """)
+    List<String> listRedispatchCandidates(@Param("now") Instant now,
+                                          @Param("staleBefore") Instant staleBefore,
+                                          @Param("maxAttempts") int maxAttempts,
+                                          @Param("limit") int limit);
+
+    /** 重投节流：只碰仍无人认领的行。 */
+    @Update("""
+            UPDATE evaluation_jobs
+               SET updated_at = #{now}
+             WHERE id = #{jobId}
+               AND active_attempt_id IS NULL
+               AND status IN ('PENDING', 'RUNNING')
+            """)
+    int touch(@Param("jobId") String jobId, @Param("now") Instant now);
+
     /** Attempt 完成 → Job COMPLETED；条件要求 active Attempt 仍是本次尝试。 */
     @Update("""
             UPDATE evaluation_jobs

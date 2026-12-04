@@ -14,7 +14,7 @@ import java.util.Map;
 /**
  * 消费统计上报入口（{@code POST /internal/v1/messaging/consumer-stats}）。
  *
- * <p><b>为什么需要这个接口</b>：消费结果的真��只在消费者进程里。
+ * <p><b>为什么需要这个接口</b>：消费结果的真相只在消费者进程里。
  * 一条被 reject 进死信的消息，在 {@code outbox_events} 里仍然是
  * {@code PUBLISHED}（发布确实成功了），在 {@code inbox_events} 里也可能没有记录
  * （它压根没走到登记那一步）。后端数据库<b>无法</b>回答
@@ -59,26 +59,24 @@ public class ConsumerStatsController {
         Map<String, Integer> stats = request.stats() == null ? Map.of() : request.stats();
         // failed 允许两种来源：
         //   1. 消费者直接报 failed（自定义消费者可以这么做）；
-        //   2. 消费者只报 retried / deadLettered（本项目 Worker 就是这样），
-        //      由后端求和推导。
+        //   2. 消费者没报 failed，但有 deadLettered —— 由后端推导。
         //
-        // **为什么必须有第 2 条**：Worker 上报的是"进重试"与"进死信"两个
-        // 互斥的结局，从不发 failed。若这里直接读 failed，那个指标会
-        // **永远是 0** ——而它已经写进了运行手册与告警建议。
-        // 一个恒为 0 的失败计数器比没有更糟：它让人以为"没有失败"。
-        int retried = intOf(stats, "retried");
+        // **V2 起不再用 retried 参与推导**：broker 侧的 TTL 退避拓扑已删除，
+        // 消费失败只剩"ACK（退避交给数据库 next_retry_at）"和"进 DLQ"两个结局，
+        // 消费者也不再上报 retried。仍然把 retried 当成失败来源会让
+        // failed 指标依赖一个永远为 0 的字段，看起来"实现了"但没有接线。
         int deadLettered = intOf(stats, "deadLettered");
         int failed = stats.containsKey("failed")
                 ? intOf(stats, "failed")
-                : retried + deadLettered;
+                : deadLettered;
         metrics.record(
                 intOf(stats, "acked"),
                 failed,
-                retried,
                 deadLettered,
                 intOf(stats, "duplicates"),
-                intOf(stats, "republished"),
-                intOf(stats, "rejectFailed"));
+                intOf(stats, "rejectFailed"),
+                intOf(stats, "deferred"),
+                intOf(stats, "held"));
         return Responses.ok(new ConsumerStatsResult(true));
     }
 
