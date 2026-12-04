@@ -475,9 +475,17 @@ components:
           additionalProperties: { type: integer, minimum: 0 }
           description: |
             **增量**计数，不是累计值。已知键：
-            `acked`、`failed`、`retried`、`deadLettered`、`duplicates`、
-            `republished`、`rejectFailed`。未知键忽略；负数按 0 处理
+            `acked`、`failed`、`deadLettered`、`duplicates`、`rejectFailed`、
+            `deferred`、`held`。未知键忽略；负数按 0 处理
             （一个明显不合理的负增量不如当作没上报）。
+
+            V2 起不再有 `retried` 与 `republished`：broker 侧退避拓扑已退役，
+            消息没有"进入重试队列"这个结局。仍按这两个键上报的旧 Worker
+            不会报错（未知键忽略），但计数不会增长——这正是我们想要的：
+            一个恒为 0 的指标比没有指标更容易让人误判。
+
+            `deferred` 是 `acked` 的子集；`held` 不是——它是背压时故意不确认的条数，
+            参与 `delivered == acked + dead_lettered + rejectFailed + held` 这条等式。
 
     ConsumerStatsResult:
       type: object

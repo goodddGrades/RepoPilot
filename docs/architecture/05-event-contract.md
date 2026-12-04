@@ -85,17 +85,17 @@ DLQ 摘要仍会读取 `x-retry-tier`，因为队列里可能还躺着 V1 时期
 
 **队列参数是声明期契约**：`x-message-ttl`、`x-dead-letter-*`、`x-queue-type` 都不能事后修改。与既有队列参数不一致会 `PRECONDITION_FAILED` 并**关掉整个 channel**。另外，用带不同参数的 `queue_declare` 作用在已存在队列上会让 broker **按新参数重建该队列**（原参数全部丢失）——这意味着"探测性 declare"是破坏性操作，只能用 `passive=True`。详见事实记录第 14 条。
 
-**死信查询与受控重放**：`GET /internal/v1/messaging/dead-letters?limit=N` 查询（不消费、不改变队列），`POST /internal/v1/messaging/dead-letters/replay` 受控重放。**刻意不提供全量重放**：`eventIds` 为空直接返回 400。重放保留原 eventId，继续走 Inbox 去重与业务幂等。
+**死信查询与受控重放**：`GET /internal/v1/messaging/dead-letters?limit=N` 查询（不消费、不改变队列），`POST /internal/v1/messaging/dead-letters/replay` 受控重放。**刻意不提供全量重放**：`eventIds` 为空直接返回 400。重放保留原 eventId，继续走 `claim-one` 的条件更新与业务幂等——重放同一条消息，第二次抢占影响 0 行返回 409，副作用不会发生第二次。
 
 **重试拓扑退役**：V1 的交换机与等待队列在代码删除后仍留在 broker 上。清理走 `tools/retire_retry_topology.py`，强制 drain → verify → purge 三阶段，**先保全再清理**：drain 阶段从信封的 `eventType` 恢复 routing key 投回业务交换机，无法判定目标队列的消息**不猜**、原样放回并中止；purge 前重新检查深度，对仍有消息的队列拒绝删除。运维侧的回滚/清理步骤见 `deploy/RUNBOOK-retire-retry-topology.md`。
 
-**消费统计上报（TASK-013-E）**：`POST /internal/v1/messaging/consumer-stats` 接收消费者上报的消费结果增量（acked / failed / deadLettered / duplicates / deferred / rejectFailed），后端累加为 Micrometer 计数。
+**消费统计上报（TASK-013-E）**：`POST /internal/v1/messaging/consumer-stats` 接收消费者上报的消费结果增量（acked / failed / deadLettered / duplicates / deferred / rejectFailed / held），后端累加为 Micrometer 计数。
 
 为什么需要这个端点：一条被 reject 进死信的消息，在 `outbox_events` 里仍然是 `PUBLISHED`（发布确实成功了），在 `inbox_events` 里也可能没有记录（它根本没走到登记那一步）。**消费结局的真值只在消费者进程里**，后端数据库无法回答"这一小时消费了多少、失败了多少、进了多少死信"。
 
 上报的是**增量**不是累计值：累计值在消费者进程重启后会归零，后端累加就会让计数倒退。一个会倒退的计数器比没有计数器更危险，因为它看起来是对的。上报失败会被消费者吞掉（观测手段坏了不该让业务跟着坏），未上报的增量在下一轮重报。
 
-消费者侧的不变量是 `delivered == acked + dead_lettered + reject_failed`；`deferred` 是 `acked` 的子集（失败但已 ACK 的条数），不参与等式，单列出来是为了让"ACK 了但没干活"在观测上可见。
+消费者侧的不变量是 `delivered == acked + dead_lettered + reject_failed + held`。`deferred` 是 `acked` 的子集（可重试失败但已 ACK 的条数），**不参与**等式——单列出来是为了让"ACK 了但没干活"在观测上可见；`held` 则相反，它参与等式：背压时消息被**故意留在 unacked**，那是另一种结局，不是 ACK 的变体，漏计它会让"已处理"对不上"投递了几条"，看起来像还有消息卡在队列里。
 
 **可观测性分工**：发布侧指标由后端自发（`repopilot.outbox.*`），消费侧计数由消费者上报（`repopilot.consumer.*`），链路级状态（积压、延迟、租约超时、DLQ 深度）由后端从数据库与 broker 探测（`repopilot.consumer.backlog.*`、`*.delivery.latency.*`、`*.lease.expired`、`*.dlq.depth`）。完整清单见 `docs/modules/messaging-reliability.md` §3。
 
