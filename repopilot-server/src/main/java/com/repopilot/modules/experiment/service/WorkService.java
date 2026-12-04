@@ -273,6 +273,14 @@ public class WorkService {
             throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
                     "Run 已被其他执行者占用: " + runId);
         }
+        // 重试预算耗尽也在这里挡掉：预算已用完的 Run 即使消息还到，也不该再插一条 Attempt
+        // 去陪跑一次注定影响 0 行的更新。权威判据同样在 UPDATE 的 WHERE 里。
+        int usedAttempts = preview.getAttemptCount() == null ? 0 : preview.getAttemptCount();
+        if (usedAttempts >= props.maxAttemptsPerRun()) {
+            throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
+                    "Run 重试预算已耗尽（" + usedAttempts + "/" + props.maxAttemptsPerRun()
+                            + "）: " + runId);
+        }
         return DeadlockRetry.execute(tx, () -> {
             EvaluationRun run = runStore.requireRun(runId);
             String token = LeaseTokens.newToken();
@@ -288,13 +296,14 @@ public class WorkService {
                 throw new BusinessException(ErrorCode.NOT_CLAIMABLE,
                         "Run 已被其他执行者占用（attempt_no 冲突）: " + runId);
             }
-            if (runStore.claimById(runId, attempt.getId(), attempt.getAttemptNo(), typeNames, now) != 1) {
+            if (runStore.claimById(runId, attempt.getId(), attempt.getAttemptNo(),
+                    props.maxAttemptsPerRun(), typeNames, now) != 1) {
                 // 唯一可恢复的失败原因：提交事务刚提交、后台推进器还没把它推成 QUEUED。
-                // 这时先推进再抢一次；其余原因（被领走/退避未到点/能力不匹配）抢了也是 0 行。
+                // 这时先推进再抢一次；其余原因（被领走/退避未到点/能力不匹配/预算耗尽）抢了也是 0 行。
                 if (run.getStatus() == com.repopilot.common.state.RunStatus.PENDING) {
                     runStore.promotePendingById(runId, now);
                     if (runStore.claimById(runId, attempt.getId(), attempt.getAttemptNo(),
-                            typeNames, now) == 1) {
+                            props.maxAttemptsPerRun(), typeNames, now) == 1) {
                         experimentMapper.markRunning(run.getExperimentId(), now);
                         return toWorkItem(run, attempt, token);
                     }

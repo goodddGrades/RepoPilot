@@ -262,97 +262,67 @@ def test_consumer_does_not_log_payload():
         assert secret not in message
 
 
-# ----------------------------------------------------------------- Inbox 登记
+# ------------------------------------------------- 不再有 Inbox 往返（V2 Step 1）
+#
+# 这一组的前身是 4 条"Inbox 登记"用例：登记在 claim 之前、重复仍唤醒、
+# 登记失败可重试、异载荷进死信。V2 把 Inbox 整条路径去掉了，去重改由
+# claim-one 的条件更新承担（第二次抢占影响 0 行 → 409，副作用不会发生第二次）。
+# 因此这里换成效用相同、但断言对象正确的用例：**消费回调不再访问后端**。
 
 
-def test_event_is_registered_in_inbox_before_wakeup():
-    """Inbox 登记必须在 claim **之前**，且顺序不可颠倒。
+def test_wakeup_path_makes_no_backend_call():
+    """消费回调全程不访问后端：没有 Inbox 登记这一步。
 
-    颠倒的后果：claim 已经把任务领走并开始执行，之后登记失败 →
-    消息被当作失败重投 → 再次 claim → 又一次执行。
-    去重登记若在副作用之后，就再也拦不住重复副作用了。
+    **为什么这值得一条测试**：Inbox 登记是每条消息一次 HTTP 往返，
+    而且发生在 claim 之前——后端抖一下，这条唤醒就变成"待重试"，
+    而任务其实还在数据库里好好等着。删掉它是 V2 的性能收益之一，
+    但"少了一次往返"不会让任何功能失败，只能靠断言把它钉住。
     """
-    order: list[str] = []
-
-    def register(envelope: dict[str, Any]) -> str:
-        order.append("register")
-        return "ACCEPTED"
-
-    def wakeup(*_: object) -> None:
-        order.append("wakeup")
-
-    consumer = RabbitConsumer(make_settings(), wakeup, register=register)
+    calls: list[tuple[str, str]] = []
+    consumer = RabbitConsumer(make_settings(), lambda kind, tid: calls.append((kind, tid)))
     channel = FakeChannel()
 
     summary = handle(consumer, valid_envelope(), channel)
 
-    assert order == ["register", "wakeup"], f"顺序错误：{order}"
-    assert summary.duplicates == 0
-
-
-def test_inbox_duplicate_still_triggers_wakeup():
-    """Inbox 命中重复时**仍然**触发一次唤醒，并计入 duplicates。
-
-    不触发是错的：重复可能来自"上一轮 ACK 前崩溃"，
-    那次唤醒其实从未真正生效。claim 是幂等的、最坏返回空，
-    多唤醒一次的代价是零，漏唤醒的代价是任务挂到下一个轮询周期。
-    """
-    calls: list[int] = []
-
-    consumer = RabbitConsumer(make_settings(),
-                              lambda *_: calls.append(1),
-                              register=lambda envelope: "DUPLICATE")
-    channel = FakeChannel()
-
-    summary = handle(consumer, valid_envelope(), channel)
-
-    assert len(calls) == 1, "重复投递也必须尝试唤醒"
-    assert summary.duplicates == 1
-    assert channel.acked == [7], "重复是正常现象，不该进死信"
-    assert summary.dead_lettered == 0
-
-
-def test_inbox_registration_failure_is_retryable():
-    """Inbox 登记失败（后端不可用）不能静默继续，也不能进死信。
-
-    不能静默继续是因为那等于绕过 Inbox：消息被 ACK、Inbox 里没有记录，
-    而"重放不产生重复副作用"这个保证正是靠 Inbox 建立的。
-
-    但也不能进死信：后端一次抖动就把唤醒变成"需要人工介入"，
-    会让 DLQ 迅速被无意义的消息填满。V2 的选择是 ACK + ``deferred``，
-    由数据库的 ``next_retry_at`` 与 ``WorkService.maintain()`` 兜底。
-    """
-    def register(envelope: dict[str, Any]) -> str:
-        raise RuntimeError("后端 503")
-
-    consumer = RabbitConsumer(make_settings(), lambda *_: None, register=register)
-    channel = FakeChannel()
-
-    summary = handle(consumer, valid_envelope(), channel)
-
-    # 关键：登记失败时**不能**继续 claim——那会造成未登记就产生副作用
-    assert summary.wakeups == 0
-    assert summary.deferred == 1, "登记失败属于可重试失败，必须计入 deferred"
-    assert summary.dead_lettered == 0, "后端抖动不该产生死信"
+    # 消费者身上不该再有 register 这个能力（有的话说明路径又被接回去了）
+    assert not hasattr(consumer, "register"), \
+        "消费者不该再有 Inbox 登记回调，去重已由 claim-one 承担"
+    assert calls == [("RUN", "01M5BZZZZZZZZZZZZZZZZZZZZZ")], \
+        f"应直接把 (kind, id) 交给执行线程: {calls}"
     assert channel.acked == [7]
-    assert channel.rejected == []
-    assert channel.published == [], "V2 消费者不自己重投"
+    assert summary.duplicates == 0, "V2 起消费侧没有 Inbox 去重计数"
 
 
-def test_inbox_payload_conflict_goes_to_dead_letter():
-    """同eventId 异载荷（数据损坏）不可重试，必须进死信。
+def test_duplicate_delivery_is_not_deduplicated_on_consumer_side():
+    """同一条消息投递两次：两次都唤醒、都 ACK，消费侧不负责去重。
 
-    重投当前进程不会让载荷变回原样；而静默 ACK 等于把数据损坏藏起来。
+    去重位置后移到 claim-one 是有意的：消费侧去重需要一条外部记录
+    （Inbox 表）才能跨进程生效，而 claim 的条件更新天然跨进程、
+    且和"谁真正执行"是同一件事——把去重放在副作用入口比放在消息入口更可靠。
     """
-    def register(envelope: dict[str, Any]) -> str:
-        raise ConsumerError("同 eventId 出现不同载荷", retryable=False)
+    calls: list[tuple[str, str]] = []
+    consumer = RabbitConsumer(make_settings(), lambda kind, tid: calls.append((kind, tid)))
 
-    consumer = RabbitConsumer(make_settings(), lambda *_: None, register=register)
+    first = handle(consumer, valid_envelope(), FakeChannel())
+    second = handle(consumer, valid_envelope(), FakeChannel())
+
+    assert len(calls) == 2, "两条投递都应交给执行线程，由 claim 决定谁真的执行"
+    assert first.duplicates == 0 and second.duplicates == 0
+    assert first.dead_lettered == 0 and second.dead_lettered == 0
+
+
+def test_malformed_envelope_still_poisons_without_inbox_validation():
+    """去掉 Inbox 之后，契约校验仍必须发生在本地。
+
+    Inbox 顺带承担了"后端再校验一遍信封"的职责。删掉它时最容易丢的就是这件事：
+    如果本地也放松校验，一条畸形消息会被静默 ACK，排障时连现场都没有。
+    """
+    consumer = RabbitConsumer(make_settings(), lambda *_: None)
     channel = FakeChannel()
 
-    summary = handle(consumer, valid_envelope(), channel)
+    summary = handle(consumer, b'{"eventType":"run.ready"}', channel)  # 缺 eventId 等必填字段
 
-    assert channel.rejected == [(7, False)]
+    assert channel.rejected == [(7, False)], "畸形信封必须进死信，不能静默 ACK"
     assert summary.dead_lettered == 1
     assert summary.wakeups == 0
 
@@ -489,16 +459,14 @@ def test_summary_invariant_holds_for_every_outcome():
     不是"ACK 的变体"。
     """
     cases = [
-        ("正常消息", valid_envelope(), lambda *_: None, None),
-        ("契约错误", b"not json", lambda *_: None, None),
+        ("正常消息", valid_envelope(), lambda *_: None),
+        ("契约错误", b"not json", lambda *_: None),
         ("唤醒失败", valid_envelope(),
-         lambda *_: (_ for _ in ()).throw(RuntimeError("后端不可用")), None),
-        ("Inbox 登记失败", valid_envelope(), lambda *_: None,
-         lambda envelope: (_ for _ in ()).throw(RuntimeError("后端 503"))),
-        ("背压（本地队列满）", valid_envelope(), lambda *_: False, None),
+         lambda *_: (_ for _ in ()).throw(RuntimeError("后端不可用"))),
+        ("背压（本地队列满）", valid_envelope(), lambda *_: False),
     ]
-    for label, body, on_wakeup, register in cases:
-        consumer = RabbitConsumer(make_settings(), on_wakeup, register=register)
+    for label, body, on_wakeup in cases:
+        consumer = RabbitConsumer(make_settings(), on_wakeup)
         channel = FakeChannel()
         summary = handle(consumer, body, channel)
         assert (summary.delivered

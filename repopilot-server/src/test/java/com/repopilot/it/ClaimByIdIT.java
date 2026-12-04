@@ -2,6 +2,7 @@ package com.repopilot.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.repopilot.common.id.Ulid;
 import com.repopilot.modules.experiment.service.WorkService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -39,6 +40,12 @@ class ClaimByIdIT extends AbstractExecutionIT {
 
     @Autowired
     private WorkService workService;
+
+    @Autowired
+    private com.repopilot.common.worker.WorkerProperties props;
+
+    @Autowired
+    private com.repopilot.modules.trace.service.RunStore runStore;
 
     @Test
     @DisplayName("并发抢占同一 Run：恰好一个赢家，Attempt 只有一条")
@@ -128,6 +135,69 @@ class ClaimByIdIT extends AbstractExecutionIT {
         // 该 Run 的 runner_type 是 MOCK，用 EVAL 能力来抢必然抢不到
         ResponseEntity<String> wrong = claimOne("cap-worker", "RUN", runId, "EVAL:output.non_empty");
         assertThat(wrong.getStatusCode().value()).isEqualTo(409);
+        assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isZero();
+        assertThat(runStatus(runId)).isEqualTo("QUEUED");
+    }
+
+    @Test
+    @DisplayName("重试预算耗尽：即使退避到点也 409，不再产生新 Attempt")
+    void exhaustedAttemptBudgetIsNotClaimable() {
+        Scenario scenario = seedPublished(1);
+        String experimentId = createExperiment(scenario, 1, 1);
+        start(experimentId, "start-" + scenario.suffix());
+        String runId = runIdOf(experimentId, "QUEUED");
+
+        // 第一次正常抢到并失败 → 产生 1 次 Attempt，安排在退避后重试
+        JsonNode task = data(claimOne("budget-worker", "RUN", runId, "RUN:MOCK"));
+        assertThat(fail(task.path("attemptId").asText(), task.path("leaseToken").asText(),
+                "MODEL_UNAVAILABLE", true).getStatusCode().value()).isEqualTo(200);
+
+        // 造出"除预算外全部条件都满足"的状态：RUNNING + 无活跃 Attempt + 退避已到点，
+        // 并把 attempt_count 推到预算上限。
+        //
+        // 这一步是**关键**：如果只把 next_retry_at 清成 NULL，用例会因为
+        // "退避条件不满足"而变绿，跟预算毫无关系——那样的测试什么都没证明。
+        int maxAttempts = props.maxAttemptsPerRun();
+        jdbc.update("""
+                UPDATE evaluation_runs
+                   SET attempt_count = ?, active_attempt_id = NULL, status = 'RUNNING',
+                       next_retry_at = DATE_SUB(NOW(3), INTERVAL 1 SECOND)
+                 WHERE id = ?
+                """, maxAttempts, runId);
+
+        // 断言一：HTTP 层 409（廉价预检命中，不进入写路径）
+        ResponseEntity<String> blocked = claimOne("budget-worker-2", "RUN", runId, "RUN:MOCK");
+        assertThat(blocked.getStatusCode().value()).isEqualTo(409);
+        assertThat(codeOf(blocked)).isEqualTo("NOT_CLAIMABLE");
+        assertThat(blocked.getBody()).contains("重试预算已耗尽");
+        assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isEqualTo(1);
+
+        // 断言二：**直接打那条 UPDATE**，绕开廉价预检。
+        // 预检只是省一次写路径，权威判据是 WHERE；两处都实现同一条规则时，
+        // 只测预检等于没测 WHERE——而 WHERE 才是并发下唯一真正生效的那道闸。
+        int affected = runStore.claimById(runId, Ulid.newId(), maxAttempts + 1, maxAttempts,
+                List.of("MOCK"), java.time.Instant.now());
+        assertThat(affected)
+                .as("预算耗尽时 claimById 必须影响 0 行——否则失败侧算错一次就会无限重试")
+                .isZero();
+        assertThat(runStatus(runId)).isEqualTo("RUNNING");
+    }
+
+    @Test
+    @DisplayName("实验已取消：Run 再就绪也 409（取消不能被一条迟到的消息翻盘）")
+    void cancelledExperimentIsNotClaimable() {
+        Scenario scenario = seedPublished(1);
+        String experimentId = createExperiment(scenario, 1, 1);
+        start(experimentId, "start-" + scenario.suffix());
+        String runId = runIdOf(experimentId, "QUEUED");
+
+        // 取消实验：claimById 的第一个条件就是 e.status IN ('QUEUED','RUNNING')，
+        // 所以这条路径必须在同一条 UPDATE 里被挡住，不能靠"取消逻辑顺手改了 Run"。
+        jdbc.update("UPDATE experiments SET status = 'CANCELLED' WHERE id = ?", experimentId);
+
+        ResponseEntity<String> cancelled = claimOne("cancel-worker", "RUN", runId, "RUN:MOCK");
+        assertThat(cancelled.getStatusCode().value()).isEqualTo(409);
+        assertThat(codeOf(cancelled)).isEqualTo("NOT_CLAIMABLE");
         assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isZero();
         assertThat(runStatus(runId)).isEqualTo("QUEUED");
     }

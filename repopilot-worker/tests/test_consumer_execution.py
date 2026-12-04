@@ -255,20 +255,24 @@ def broker_runtime() -> Any:
 
 @broker_required
 def test_long_run_does_not_block_consumer(broker_runtime: WorkerRuntime) -> None:
-    """一个 Run 卡住时，消费者仍能登记并 ACK 后续消息。
+    """一个 Run 卡住时，消费者仍能处理并 ACK 后续消息。
 
     这是本次修复的**主断言**。修复前第二条消息会一直卡在回调里，
     直到第一个 Run 结束——表现就是"消息进来了但没人处理"。
+
+    探针从 Inbox 登记改成唤醒回调（V2 Step 1 起消费者不再写 Inbox）：
+    唤醒是回调里真正发生的那件事，用它计数比数 HTTP 往返更贴近事实。
     """
     slow = BlockingPoller()
     broker_runtime.poller = slow
-    registered: list[str] = []
+    woken: list[tuple[str, str]] = []
+    original = broker_runtime.consumer.on_wakeup  # type: ignore[union-attr]
 
-    def register(envelope: dict[str, Any]) -> str:
-        registered.append(envelope["eventId"])
-        return "ACCEPTED"
+    def counting_wakeup(kind: str | None, task_id: str | None) -> Any:
+        woken.append((kind or "", task_id or ""))
+        return original(kind, task_id)
 
-    broker_runtime.consumer.register = register  # type: ignore[union-attr]
+    broker_runtime.consumer.on_wakeup = counting_wakeup  # type: ignore[union-attr]
     broker_runtime.start()
     try:
         assert wait_until(lambda: broker_runtime.consumer.connected, 10), "消费者未连上 broker"
@@ -278,8 +282,8 @@ def test_long_run_does_not_block_consumer(broker_runtime: WorkerRuntime) -> None
 
         publish(envelope_bytes(EVENT_ID_B))
 
-        assert wait_until(lambda: len(registered) == 2, 3), (
-            f"长任务执行期间消费者必须继续处理消息，实际只登记了 {registered}")
+        assert wait_until(lambda: len(woken) == 2, 3), (
+            f"长任务执行期间消费者必须继续处理消息，实际只唤醒 {woken}")
         assert not slow.release.is_set(), "第一轮仍在执行——后续消息是在执行期间被处理的"
 
         # 两条消息都应已 ACK（队列深度归零），而不是挂在 unacked 上。
@@ -298,7 +302,7 @@ def test_long_run_does_not_block_consumer(broker_runtime: WorkerRuntime) -> None
 @broker_required
 def test_retryable_failure_is_acked_while_run_executes(
         broker_runtime: WorkerRuntime) -> None:
-    """Run 执行期间，后来的消息若登记失败，仍要离开队列并计入 deferred。
+    """Run 执行期间，后来的消息若处理失败，仍要离开队列并计入 deferred。
 
     V2 的语义变化：不再"投到 retry.wait.t1 等 TTL"，而是直接 ACK——
     退避由数据库 next_retry_at 与 WorkService.maintain() 负责。
@@ -307,13 +311,19 @@ def test_retryable_failure_is_acked_while_run_executes(
     """
     slow = BlockingPoller()
     broker_runtime.poller = slow
+    original = broker_runtime.consumer.on_wakeup  # type: ignore[union-attr]
+    # 两条消息携带同一个 jobId，所以不能靠 id 区分：按"第几次唤醒"注入失败。
+    seen = {"n": 0}
 
-    def register(envelope: dict[str, Any]) -> str:
-        if envelope["eventId"] == EVENT_ID_B:
+    def failing_wakeup(kind: str | None, task_id: str | None) -> Any:
+        seen["n"] += 1
+        if seen["n"] == 2:
+            # 用"唤醒阶段抛可重试错误"模拟后端短暂不可用：
+            # 这是 V2 里唯一还会失败的环节（不再有 Inbox 的 HTTP 往返）。
             raise ConsumerError("后端暂时不可用", retryable=True)
-        return "ACCEPTED"
+        return original(kind, task_id)
 
-    broker_runtime.consumer.register = register  # type: ignore[union-attr]
+    broker_runtime.consumer.on_wakeup = failing_wakeup  # type: ignore[union-attr]
     broker_runtime.start()
     try:
         assert wait_until(lambda: broker_runtime.consumer.connected, 10)
@@ -337,21 +347,26 @@ def test_retryable_failure_is_acked_while_run_executes(
 
 
 @broker_required
-def test_duplicate_delivery_during_long_run_is_idempotent(
+def test_duplicate_delivery_during_long_run_is_absorbed_by_claim(
         broker_runtime: WorkerRuntime) -> None:
-    """执行期间重复投递同一条消息：都 ACK、都不进死信、唤醒被合并。"""
+    """执行期间重复投递同一条消息：都 ACK、都不进死信。
+
+    **去重的位置变了**（V2 Step 1）：不再靠 Inbox 的唯一键，而是靠 claim-one
+    的条件更新——同一条消息第二次来，任务已经有 active_attempt_id，
+    UPDATE 影响 0 行、返回 409，执行线程把它当"这一轮没活"跳过。
+    所以这里断言的是"三条都被 ACK 且没有一条进死信"，
+    而不是"只有一条被登记"。真正证明幂等的是服务端的 ClaimByIdIT。
+    """
     slow = BlockingPoller()
     broker_runtime.poller = slow
-    seen: list[str] = []
+    woken: list[tuple[str, str]] = []
+    original = broker_runtime.consumer.on_wakeup  # type: ignore[union-attr]
 
-    def register(envelope: dict[str, Any]) -> str:
-        # 第一次 ACCEPTED，之后同 eventId 一律 DUPLICATE（真实 Inbox 的唯一键语义）。
-        if envelope["eventId"] in seen:
-            return "DUPLICATE"
-        seen.append(envelope["eventId"])
-        return "ACCEPTED"
+    def counting_wakeup(kind: str | None, task_id: str | None) -> Any:
+        woken.append((kind or "", task_id or ""))
+        return original(kind, task_id)
 
-    broker_runtime.consumer.register = register  # type: ignore[union-attr]
+    broker_runtime.consumer.on_wakeup = counting_wakeup  # type: ignore[union-attr]
     broker_runtime.start()
     try:
         assert wait_until(lambda: broker_runtime.consumer.connected, 10)
@@ -362,17 +377,17 @@ def test_duplicate_delivery_during_long_run_is_idempotent(
         publish(body)
         publish(body)
 
-        assert wait_until(lambda: len(seen) == 1, 3), "重复投递必须命中 Inbox 去重"
+        assert wait_until(lambda: len(woken) == 3, 3), (
+            f"三条投递都应有唤醒（去重由 claim 承担，不在消费侧）: {woken}")
         assert wait_until(lambda: queue_depth(QUEUE) == 0, 3), "重复消息也必须被 ACK"
 
         totals = broker_runtime.consumer.status()["totals"]  # type: ignore[union-attr]
-        assert totals["duplicates"] == 2
+        assert totals["duplicates"] == 0, "V2 起消费侧不再有 Inbox 去重计数"
         assert totals["deadLettered"] == 0, "重复投递是正常现象，不该进死信"
 
-        slow.release.set()
-        # 三次投递只应触发"一次执行 + 一次合并后的补跑"，不会有第三次。
-        assert wait_until(lambda: slow.calls <= 2, 3)
-        assert slow.calls <= 2, f"唤醒应被合并，实际执行了 {slow.calls} 次"
+        # 不再断言"唤醒被合并成一次"：V2 每条消息点名一个 ID，
+        # 三次投递就是三次唤醒，多出来的两次由 claim-one 返回 409 自然收敛。
+        # 用"执行次数"断言幂等是错的——幂等由服务端保证，这里只要求不丢不炸。
     finally:
         slow.release.set()
         broker_runtime.stop()

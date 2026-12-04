@@ -148,8 +148,9 @@ public class RunStore {
 
     /** 按 ID 抢占：全部条件都在一条 UPDATE 的 WHERE 里，影响行数 1 即抢占成功。 */
     public int claimById(String runId, String attemptId, int attemptCount,
-                         List<String> runnerTypes, Instant now) {
-        return runMapper.claimById(runId, attemptId, attemptCount, runnerTypes, now, now, now);
+                         int maxAttempts, List<String> runnerTypes, Instant now) {
+        return runMapper.claimById(runId, attemptId, attemptCount, maxAttempts,
+                runnerTypes, now, now, now);
     }
 
     /** 巡逻重投的候选（可执行但长时间无人认领）。 */

@@ -115,7 +115,6 @@ class WorkerRuntime:
                     "已启用 WORKER_RABBITMQ_ENABLED 但 RABBITMQ_PASSWORD 为空；"
                     "请配置与后端一致的凭据")
             self.consumer = RabbitConsumer(settings, self.schedule_task_or_wakeup,
-                                           register=self.register_event,
                                            report_stats=self.report_consumer_stats)
             log.info("RabbitMQ 消费已启用 queue=%s（HTTP 轮询同时保留为降级通道）",
                      settings.rabbitmq_queue)
@@ -133,22 +132,6 @@ class WorkerRuntime:
             self.client.report_consumer_stats(self.settings.inbox_consumer_name, delta)
         except Exception:  # noqa: BLE001 - 上报失败不影响消费
             log.warning("消费统计上报失败（已忽略，不影响消费）", exc_info=True)
-
-    # ------------------------------------------------------------------ Inbox
-
-    def register_event(self, envelope: dict[str, Any]) -> str:
-        """把消息登记进 Inbox（去重 + 契约校验 + 异内容检测）。
-
-        **登记在 claim 之前**，而不是"处理成功之后再登记"：
-        登记的目的是让"同一条消息被投递 N 次"这件事有据可查，
-        如果放在处理之后，处理失败的消息就不在 Inbox 里，
-        重试会绕过所有去重与校验直接打后端。
-
-        **不在这里catch 异常**：HTTP 失败必须冒泡到消费者，
-        由它按"可重试基础设施故障"投递到退避重试队列。
-        在这里吞掉异常等于把后端故障伪装成"消息处理成功"。
-        """
-        return self.client.accept_notification(self.settings.inbox_consumer_name, envelope)
 
     # ------------------------------------------------------------------ 手动
 

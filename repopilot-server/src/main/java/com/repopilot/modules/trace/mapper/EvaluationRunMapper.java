@@ -281,10 +281,16 @@ public interface EvaluationRunMapper {
     /**
      * 按 ID 抢占（V2 重构 Step 1）：**一条 UPDATE 承担全部领取条件**。
      *
-     * <p>与 {@link #lockClaimCandidate} 的条件逐条对应，一个都不少：
-     * 实验未取消、无活跃 Attempt、状态就绪或退避到点、Worker 能力匹配。
-     * 区别只是<b>不再先扫候选再逐行加锁</b>——调用方拿着消息里的 runId 直接来抢，
-     * 影响行数 1 就是赢、0 就是输，输的一方由调用方回滚整个事务。
+     * <p>与 {@link #lockClaimCandidate} 的条件逐条对应，并额外加了一条
+     * {@code attempt_count < maxAttempts}：V1 把"重试预算"只放在失败侧
+     * （{@code WorkService.fail} 里判 {@code attempt_no < maxAttemptsPerRun} 才安排重试），
+     * 抢占侧不再复核。这在正常流程下等价，但它是**唯一能兜住"重试调度写错"的地方**——
+     * 一旦失败侧算错、或有人手工把 {@code next_retry_at} 改到未来再改回来，
+     * 没有这条条件就会无限重试下去。放在 WHERE 里成本为零，所以放进来。
+     *
+     * <p>与 {@link #lockClaimCandidate} 的区别只是<b>不再先扫候选再逐行加锁</b>——
+     * 调用方拿着消息里的 runId 直接来抢，影响行数 1 就是赢、0 就是输，
+     * 输的一方由调用方回滚整个事务。
      *
      * <p>为什么去掉 {@code FOR UPDATE SKIP LOCKED}：两方并发更新同一主键行时，
      * 后者会等行锁，拿到锁后 InnoDB 重新读取最新版本，发现
@@ -306,6 +312,7 @@ public interface EvaluationRunMapper {
              WHERE r.id = #{id}
                AND e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
+               AND r.attempt_count &lt; #{maxAttempts}
                AND (r.status = 'QUEUED'
                     OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
                AND av.runner_type IN
@@ -315,6 +322,7 @@ public interface EvaluationRunMapper {
     int claimById(@Param("id") String id,
                   @Param("attemptId") String attemptId,
                   @Param("attemptCount") int attemptCount,
+                  @Param("maxAttempts") int maxAttempts,
                   @Param("runnerTypes") List<String> runnerTypes,
                   @Param("now") Instant now,
                   @Param("startedAt") Instant startedAt,

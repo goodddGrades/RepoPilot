@@ -5,7 +5,8 @@
 这条决定决定了整个模块的形状，必须先说清楚：
 
 * ``run.ready`` 消息里只有一个 ``runId``。它**不携带**能力声明、租约令牌、
-  超时配置、轨迹读取契约——真正的任务输入只有 ``/internal/v1/work/claim`` 能给。
+  超时配置、轨迹读取契约——真正的任务输入只有 ``/internal/v1/work/claim-one``
+  （按 ID 点名抢占）或 ``/internal/v1/work/claim``（扫批领取）能给。
 * 所以消费消息之后**不能**按消息内容直接执行，而是用消息去触发一次
   ``claim``：谁抢到任务、给什么租约、能领几个，全由后端按能力竞争决定。
 * 这带来三个直接好处：
@@ -15,26 +16,35 @@
      claim 会按状态机过滤，Worker 无需自己判断。
   3. **降级天然可用**。消息丢了只是慢一个轮询周期，任务不会被"卡住"。
 
-**ACK 时机**：Inbox 登记成功、**且唤醒已交给执行线程**之后才 ACK。
+**ACK 时机**：唤醒已交给执行线程之后才 ACK。
 ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执行完"：
 
 * 任务本身在数据库里，由 claim + 租约决定谁执行；消息只是触发器。
 * 执行线程已停止 → 交接失败 → 不 ACK，连接关闭后由 broker 重投。
+* 本地待执行队列已满 → 交接失败 → 不 ACK，靠 ``prefetch=1`` 形成背压。
 * 极端情况：ACK 之后进程被强杀，这次唤醒没被执行——任务仍是 QUEUED，
   ``WORKER_AUTOSTART=true``（默认）时由轮询兜底领走。
 
-**长任务不占用消费者**：``on_wakeup`` 只做"唤醒计数 +1 并置位 Event"就返回，
+**长任务不占用消费者**：``on_wakeup`` 只把 ``(kind, id)`` 投进本地队列就返回，
 真正的 Agent Run 由 ``runtime`` 里**唯一的执行线程**串行跑。
 因此 ``prefetch=1`` 也不会让一个跑十分钟的任务把连接堵住——
-消息在回调里几百微秒就处理完（登记 + 记账 + ACK）。
+消息在回调里几百微秒就处理完（解析 + 入队 + ACK）。
 
-**Inbox 登记在 claim 之前**：``POST /internal/v1/notifications/accept``。
-这一步不是"多余的一次 HTTP"——它承担三件事：
-  1. **去重**：``(consumer_name, event_id)`` 唯一键让重复投递没有业务效果；
-  2. **版本与结构校验**：后端是契约的唯一权威，Worker 自查一遍会漂移；
-  3. **异内容检测**：同一个 eventId 出现不同载荷是**数据损坏**，
-     必须隔离告警，而不是当正常重复静默 ACK。
-跳过它，Inbox 表在消息通道上形同虚设，"重放不会产生重复副作用"也无从证明。
+**不再有 Inbox 登记**（V2 Step 1）：原实现每条消息都会先
+``POST /internal/v1/notifications/accept`` 写一条 ``inbox_events``，用来做
+去重、版本校验、异内容检测。现在这条路删掉了：
+
+* **去重不需要它**：去重的目的是"重放不产生重复副作用"，而副作用入口是 claim。
+  claim-one 的条件更新天然跨进程互斥——同一条消息第二次来，任务已有
+  ``active_attempt_id``，UPDATE 影响 0 行、返回 409，副作用不会发生第二次。
+  把去重放在副作用入口，比放在消息入口更可靠。
+* **版本校验不需要它**：``validate_envelope`` 在本地已经做了同一份校验
+  （Worker 与后端共用 ``docs/architecture/05-event-contract.md`` 的字段定义）。
+* **异内容检测的代价高于收益**：它需要一次 HTTP 往返，且写在 claim **之前**——
+  后端抖一下，这条唤醒就变成"待重试"，而任务其实还在数据库里好好等着。
+
+删掉之后留下的**唯一**代价是：同一条消息重复投递会多一次 409 往返。
+那次往返发生在执行线程里，不占消费回调，也不产生副作用。
 
 失败分类与结局（V2 只剩两种）
 ------------------------------
@@ -133,6 +143,10 @@ class ConsumeSummary:
     它是 ``acked`` 的<b>子集</b>（失败但已 ACK 的那部分），
     单列出来是因为"ACK 了但没干活"必须在观测上可见——
     否则后端不可用导致的唤醒丢弃会伪装成一切正常。
+
+    ``duplicates`` 自 V2 Step 1 起**恒为 0**：消费者不再写 Inbox，
+    去重改由 claim-one 的条件更新承担（第二次抢占影响 0 行 → 409）。
+    字段保留是为了上报结构稳定，以及"接上新去重源"时不必再改协议。
     """
 
     delivered: int = 0
@@ -144,6 +158,7 @@ class ConsumeSummary:
     # **不是"领到几个任务"**：领取发生在执行线程里，消息通道看不到，
     # 也不该看到——在回调里 claim 会给任务一个租约，排队等待期间就会过期。
     wakeups: int = 0
+    # V2 Step 1 起恒为 0（消费者不再写 Inbox），保留字段仅为上报结构稳定。
     duplicates: int = 0
     # 可重试失败但已 ACK 的条数（``acked`` 的子集，不参与不变式）。
     #
@@ -248,7 +263,6 @@ class RabbitConsumer:
     """
 
     def __init__(self, settings: Any, on_wakeup: Callable[..., Any],
-                 register: Callable[[dict[str, Any]], Any] | None = None,
                  report_stats: Callable[[dict[str, int]], Any] | None = None) -> None:
         self.settings = settings
         # 唤醒回调。签名是 ``on_wakeup(kind, task_id)``，**两个参数可为 None**：
@@ -261,8 +275,6 @@ class RabbitConsumer:
         # 返回值 ``False`` 表示**本地队列已满**，此时消费者不 ACK 以形成背压。
         # 返回值 ``None``/其它视为接住。
         self.on_wakeup = on_wakeup
-        # Inbox 登记回调。默认 None 时跳过登记（仅用于不连后端的纯协议测试）。
-        self.register = register
         # 消费统计上报回调。默认 None 时不上报（仅用于纯协议测试）。
         # 上报失败绝不冒泡：统计是观测手段，不该把业务处理带崩。
         self.report_stats = report_stats
@@ -462,18 +474,7 @@ class RabbitConsumer:
             summary.processed += 1
             log.info("收到事件 %s (%s)", envelope["eventType"], envelope["eventId"])
 
-            # 第一步：Inbox 登记（去重 + 契约校验 + 异内容检测）。
-            # 这一步失败说明后端不可用，属于可重试的基础设施错误。
-            if self.register is not None:
-                outcome = self.register(envelope)
-                if outcome == "DUPLICATE":
-                    # 重复投递：正常现象，消息已经处理过。
-                    # 仍然要触发一次唤醒——重复不代表上一轮的唤醒真的生效了
-                    # （可能是 ACK 前崩溃），而 claim 是幂等的、最坏返回空。
-                    summary.duplicates += 1
-                    log.info("事件 {} 命中 Inbox 去重，仍触发一次唤醒", envelope["eventId"])
-
-            # 第二步：把"这条消息想让谁干活"交给执行线程，立即返回。
+            # 第一步：把"这条消息想让谁干活"交给执行线程，立即返回。
             #
             # **这里刻意不执行任务、也不 claim**：
             #   * 执行 Agent Run 可能几十分钟，放在回调里会把 AMQP 连接堵死；
@@ -483,6 +484,13 @@ class RabbitConsumer:
             # V2 起传的是 ``(kind, id)`` 而不是空唤醒：执行线程会拿这个 ID 去
             # ``/work/claim-one`` 点名抢占，避免"唤醒一次就全表扫一遍"。
             # 解不出 ID 的事件（``experiment.finished``）退回扫库兜底。
+            #
+            # **不再写 Inbox**（V2 重构 Step 1）：去重的需求已经被 claim-one 的条件更新
+            # 彻底吸收——同一条消息投递两次，第二次的 UPDATE 影响 0 行，返回 409，
+            # 副作用不会发生第二次。而 Inbox 那条额外代价不小：每条消息一次 HTTP 往返，
+            # 且它写在 claim <b>之前</b>，后端抖一下这条唤醒就变成"待重试"，
+            # 而任务本身其实还在数据库里好好等着。契约校验（``validate_envelope``）
+            # 仍保留在本地，毒丸消息照样进死信。
             kind, task_id = resolve_target(envelope)
             accepted = self.on_wakeup(kind, task_id)
             summary.wakeups += 1
