@@ -29,7 +29,7 @@
 | JDK | 21.0.10（`/c/Users/15334/.jdks/ms-21.0.10`） |
 | MySQL | 本机隔离实例 `127.0.0.1:13306`，库 `repopilot_it`（`tools/it-mysql.sh` 起） |
 | RabbitMQ | 容器 `repopilot-rabbitmq` 3.13.7-management，`127.0.0.1:5672` |
-| Redis | 容器 `repopilot-redis` 7.2.5，`127.0.0.1:16379`（**本轮新增接入，见 §3.3**） |
+| Redis | 容器 `repopilot-redis` 7.2.5，`127.0.0.1:16379`（**本轮首次真正接入集成测试，见 §5 第 2 条**） |
 | Worker 解释器 | `~/.workbuddy/binaries/python/envs/default/Scripts/python.exe`（仓库内 `.venv` 缺 `pika`） |
 
 ### 2.1 实际执行的命令
@@ -281,7 +281,7 @@ purge 前重查深度。12 个单测覆盖。
 ## 7. 提交与推送状态
 
 - 本地 commit：`0bd7008`　`refactor(reliability): V2 抢占/发布/退避拓扑重构（Step 1+2+3）`
-  42 files changed, 3825 insertions(+), 2550 deletions(-)（含 4 个新文件、2 个删除文件）。
+  42 files changed, 3825 insertions(+), 2550 deletions(-)（含 6 个新文件、2 个删除文件）。
 - **未 Push**（按 `AGENTS.md` 205-206，push 需逐次显式授权）。
 - 本轮**不含**以下工作区的无关改动：`README.md`、`repopilot-worker/app/evaluator/judge.py`、
   `repopilot-worker/tests/test_judge_evaluator.py`、`docs/reviews/e2e-2026-11-02-trace-eval.md`、
