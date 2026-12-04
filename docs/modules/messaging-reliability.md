@@ -334,7 +334,7 @@ docker exec repopilot-rabbitmq rabbitmqctl list_queues name messages | grep dlq
 | `app.repopilot.outbox.poll-interval-ms` | 1000 | 积压严重时可调小（会增加数据库轮询压力） |
 | `app.repopilot.outbox.lease-seconds` | 30 | 日志频繁出现 fencing 拒绝时调大 |
 | `app.repopilot.outbox.max-attempts` | 8 | 队列绑定长期修不好时可调大（但每次失败都会延后到 300s 上限） |
-| `app.repopilot.outbox.batch-limit` | 50 | 单轮发布量大时调大；**注意这是每条一个短事务**，不是批量事务 |
+| `app.repopilot.outbox.batch-limit` | 100 | 单轮领取上限。V2 起**领取与回写各是 1 次短事务**（不再是每条一个事务）；发布仍在事务外逐条串行 confirm，所以这个数决定的是"一轮最多等多久"，不是越大越好 |
 | `repopilot.outbox.publisher` | `rabbit` | 测试用 `fault-injecting` 注入故障 |
 
 ## 8. 故障演练

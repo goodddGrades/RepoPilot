@@ -201,7 +201,10 @@ app:
       lease-seconds: 30
       # 有限重试上限。超过后置 FAILED 等人工重新投递，**永不自动删除**
       max-attempts: 8
-      batch-limit: 50
+      # 单轮领取上限。批量领取让"50 条 = 50 次事务往返"变成 1 次，
+      # 但发布仍是逐条串行 confirm（同一通道的 confirm 归属必须明确），
+      # 所以这个数不是越大越好：它是"一轮最多等多久"的旋钮。
+      batch-limit: 100
     retention:
       # Outbox 保留天数：只清理已PUBLISHED 且超期的行。
       # PENDING / FAILED 永不自动删除——它们是排障与人工重放的唯一线索。

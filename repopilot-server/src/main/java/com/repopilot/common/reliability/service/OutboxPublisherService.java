@@ -78,7 +78,7 @@ public class OutboxPublisherService {
                                   PlatformTransactionManager transactionManager,
                                   @Value("${app.repopilot.outbox.lease-seconds:30}") int leaseSeconds,
                                   @Value("${app.repopilot.outbox.max-attempts:8}") int maxAttempts,
-                                  @Value("${app.repopilot.outbox.batch-limit:50}") int batchLimit) {
+                                  @Value("${app.repopilot.outbox.batch-limit:100}") int batchLimit) {
         this.outbox = outbox;
         this.publisher = publisher;
         this.tx = new TransactionTemplate(transactionManager);
