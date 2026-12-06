@@ -1,25 +1,26 @@
 package com.repopilot.it;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.repopilot.common.id.Ulid;
-import com.repopilot.common.state.BatchStatus;
-import com.repopilot.common.state.BatchTriggerType;
+import com.repopilot.common.state.GeneratedBy;
+import com.repopilot.common.state.Verdict;
 import com.repopilot.modules.agent.entity.Agent;
 import com.repopilot.modules.agent.mapper.AgentMapper;
 import com.repopilot.modules.dataset.entity.DatasetCase;
 import com.repopilot.modules.dataset.mapper.DatasetCaseMapper;
-import com.repopilot.modules.evaluation.entity.EvaluationBatch;
-import com.repopilot.modules.evaluation.entity.EvaluationBatchRun;
-import com.repopilot.modules.evaluation.mapper.EvaluationBatchMapper;
-import com.repopilot.modules.evaluation.mapper.EvaluationBatchRunMapper;
+import com.repopilot.modules.evaluation.entity.EvaluationResult;
+import com.repopilot.modules.evaluation.mapper.EvaluationResultMapper;
 import com.repopilot.modules.trace.entity.EvaluationRun;
 import com.repopilot.modules.trace.mapper.EvaluationRunMapper;
-import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.TimeZone;
 
@@ -27,10 +28,27 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 持久化映射验收：JSON、UTC、ULID、枚举、复合主键、生成列。
+ * 持久化映射验收：JSON、UTC、ULID、枚举、轮次定位键。
  *
  * <p>只测"写进去能原样读回来"是不够的：时间还要验证落库值确实是 UTC，
- * 枚举要验证取到的是枚举而不是字符串，生成列要验证它不接受应用写入。
+ * 枚举要验证取到的是枚举而不是字符串，轮次要验证 {@code (run, 方案项, 轮次)}
+ * 这个复合定位键真的能把两轮分开读。
+ *
+ * <p><b>V3 起本类不再覆盖批次与 Job 的映射</b>：{@code EvaluationBatch} /
+ * {@code EvaluationBatchRun} / {@code EvaluationJob} 实体已随表删除。
+ * 它们原本守的三类事实都还在，但落点变了：
+ * <table border="1">
+ *   <caption>被删用例的替代覆盖</caption>
+ *   <tr><th>原用例</th><th>现在由谁守</th></tr>
+ *   <tr><td>compositePrimaryKeyShouldBeReadableByBothColumns（batch_runs 复合主键）</td>
+ *       <td>{@code resultsShouldBeLocatableByRunItemAndRound} —— 结论的复合定位键</td></tr>
+ *   <tr><td>generatedInitialColumnShouldBeDerivedByDatabase（批次生成列）</td>
+ *       <td>删除：生成列只存在于批次表；V3 没有"派生列"这类映射，
+ *           替代风险（数据库算出来的值读不回来）由 {@code instantShouldBeStoredAsUtc}
+ *           这类"库值 ↔ 实体"往返断言共同覆盖</td></tr>
+ *   <tr><td>statusColumnsShouldMapToEnums（批次枚举）</td>
+ *       <td>{@code resultColumnsShouldMapToEnums} —— 结论的 verdict / generatedBy 枚举</td></tr>
+ * </table>
  */
 @Transactional
 class PersistenceMappingIT extends AbstractDatabaseIT {
@@ -45,10 +63,7 @@ class PersistenceMappingIT extends AbstractDatabaseIT {
     private EvaluationRunMapper evaluationRunMapper;
 
     @Autowired
-    private EvaluationBatchMapper evaluationBatchMapper;
-
-    @Autowired
-    private EvaluationBatchRunMapper evaluationBatchRunMapper;
+    private EvaluationResultMapper evaluationResultMapper;
 
     @Autowired
     private JdbcTemplate jdbc;
@@ -112,69 +127,23 @@ class PersistenceMappingIT extends AbstractDatabaseIT {
             TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
             Fixtures fixtures = new Fixtures(jdbc);
             Fixtures.Graph graph = fixtures.seed();
-            jdbc.update("DELETE FROM evaluation_batch_runs WHERE run_id = ?", graph.runId());
-            jdbc.update("DELETE FROM evaluation_batches WHERE id = ?", graph.batchId());
 
             Instant moment = Instant.parse("2026-01-02T03:04:05.678Z");
-            EvaluationBatch batch = batch(graph.experimentId(), graph.planVersionId(), 1,
-                    BatchTriggerType.INITIAL);
-            batch.setCreatedAt(moment);
-            batch.setUpdatedAt(moment);
-            evaluationBatchMapper.insert(batch);
+            jdbc.update("UPDATE evaluation_runs SET created_at = ?, updated_at = ? WHERE id = ?",
+                    Timestamp.from(moment), Timestamp.from(moment), graph.runId());
 
+            // 落库值本身必须是 UTC：JVM 时区是 +08，若驱动按本地时区编码，
+            // 这里会读到 11:04:05
             String stored = jdbc.queryForObject(
-                    "SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') FROM evaluation_batches"
-                            + " WHERE id = ?", String.class, batch.getId());
+                    "SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') FROM evaluation_runs"
+                            + " WHERE id = ?", String.class, graph.runId());
             assertThat(stored).startsWith("2026-01-02 03:04:05.678");
 
-            EvaluationBatch loaded = evaluationBatchMapper.findById(batch.getId()).orElseThrow();
-            assertThat(loaded.getCreatedAt()).isEqualTo(moment);
+            assertThat(evaluationRunMapper.findById(graph.runId()).orElseThrow().getCreatedAt())
+                    .isEqualTo(moment);
         } finally {
             TimeZone.setDefault(original);
         }
-    }
-
-    @Test
-    void statusColumnsShouldMapToEnums() {
-        Fixtures fixtures = new Fixtures(jdbc);
-        Fixtures.Graph graph = fixtures.seed();
-
-        EvaluationBatch batch = evaluationBatchMapper.findById(graph.batchId()).orElseThrow();
-
-        assertThat(batch.getTriggerType()).isEqualTo(BatchTriggerType.INITIAL);
-        assertThat(batch.getStatus()).isEqualTo(BatchStatus.PENDING);
-        assertThat(batch.getExpectedJobCount()).isZero();
-        assertThat(batch.getSelectionJson().get("runIds").isArray()).isTrue();
-    }
-
-    @Test
-    void generatedInitialColumnShouldBeDerivedByDatabase() {
-        Fixtures fixtures = new Fixtures(jdbc);
-        Fixtures.Graph graph = fixtures.seed();
-
-        EvaluationBatch initial = evaluationBatchMapper.findById(graph.batchId()).orElseThrow();
-        assertThat(initial.getInitialExperimentId()).isEqualTo(graph.experimentId());
-
-        EvaluationBatch reevaluation = batch(graph.experimentId(), graph.planVersionId(), 2,
-                BatchTriggerType.REEVALUATION);
-        reevaluation.setParentBatchId(graph.batchId());
-        evaluationBatchMapper.insert(reevaluation);
-
-        EvaluationBatch loaded = evaluationBatchMapper.findById(reevaluation.getId()).orElseThrow();
-        assertThat(loaded.getInitialExperimentId()).isNull();
-        assertThat(loaded.getParentBatchId()).isEqualTo(graph.batchId());
-    }
-
-    @Test
-    void compositePrimaryKeyShouldBeReadableByBothColumns() {
-        Fixtures fixtures = new Fixtures(jdbc);
-        Fixtures.Graph graph = fixtures.seed();
-
-        Optional<EvaluationBatchRun> found =
-                evaluationBatchRunMapper.findById(graph.batchId(), graph.runId());
-
-        assertThat(found).isPresent();
-        assertThat(found.get().getExperimentId()).isEqualTo(graph.experimentId());
     }
 
     @Test
@@ -188,6 +157,58 @@ class PersistenceMappingIT extends AbstractDatabaseIT {
         assertThat(run.getTaskOutcome().name()).isEqualTo("UNKNOWN");
         assertThat(run.getObservationMetadataJson().isObject()).isTrue();
         assertThat(run.getDatasetCaseId()).isEqualTo(graph.caseId());
+        // V9/V10 新增的两列：Run 自带方案版本快照与轮次，是"一题一任务"的定位基础
+        assertThat(run.getEvaluationPlanVersionId()).isEqualTo(graph.planVersionId());
+        assertThat(run.getEvalRound()).isEqualTo(1);
+    }
+
+    @Test
+    void resultsShouldBeLocatableByRunItemAndRound() {
+        Fixtures fixtures = new Fixtures(jdbc);
+        Fixtures.Graph graph = fixtures.seed();
+        String resultId = fixtures.evaluationResult(graph.runId(), graph.planItemId(),
+                graph.planVersionId(), 1, "PASS", "0.75", "RULE");
+        String nextRoundId = fixtures.evaluationResult(graph.runId(), graph.planItemId(),
+                graph.planVersionId(), 2, "FAIL", "0.25", "RULE");
+
+        // 同一 (run, 方案项) 的两轮结论必须能分别取到——这是重评"历史不被覆盖"的读侧保证
+        List<EvaluationResult> round1 = evaluationResultMapper.findByRunAndRound(graph.runId(), 1);
+        List<EvaluationResult> round2 = evaluationResultMapper.findByRunAndRound(graph.runId(), 2);
+        assertThat(round1).extracting(EvaluationResult::getId).containsExactly(resultId);
+        assertThat(round2).extracting(EvaluationResult::getId).containsExactly(nextRoundId);
+        assertThat(evaluationResultMapper.findByRunAndRound(graph.runId(), 3)).isEmpty();
+
+        assertThat(evaluationResultMapper.listRoundsOfRun(graph.runId())).containsExactly(1, 2);
+        assertThat(evaluationResultMapper.findByRunIdsAndRound(List.of(graph.runId()), 2))
+                .extracting(EvaluationResult::getId).containsExactly(nextRoundId);
+        assertThat(evaluationResultMapper.findByRun(graph.runId())).hasSize(2);
+    }
+
+    @Test
+    void resultColumnsShouldMapToEnums() {
+        Fixtures fixtures = new Fixtures(jdbc);
+        Fixtures.Graph graph = fixtures.seed();
+        String resultId = fixtures.evaluationResult(graph.runId(), graph.planItemId(),
+                graph.planVersionId(), 1, "NOT_APPLICABLE", null, "TEST");
+
+        EvaluationResult loaded = evaluationResultMapper.findById(resultId).orElseThrow();
+        assertThat(loaded.getVerdict()).isEqualTo(Verdict.NOT_APPLICABLE);
+        assertThat(loaded.getGeneratedBy()).isEqualTo(GeneratedBy.TEST);
+        // NULL 分数必须读回 null，而不是被 JSON 映射悄悄变成 0：
+        // 0 会被汇总成"答错了"，null 才是"不适用"
+        assertThat(loaded.getScore()).isNull();
+        assertThat(loaded.getResultJson().isObject()).isTrue();
+    }
+
+    @Test
+    void scoreShouldKeepFiveDecimals() {
+        Fixtures fixtures = new Fixtures(jdbc);
+        Fixtures.Graph graph = fixtures.seed();
+        String resultId = fixtures.evaluationResult(graph.runId(), graph.planItemId(),
+                graph.planVersionId(), 1, "PASS", "0.12345", "RULE");
+
+        assertThat(evaluationResultMapper.findById(resultId).orElseThrow().getScore())
+                .isEqualByComparingTo(new BigDecimal("0.12345"));
     }
 
     private Agent agent(String id, String code) {
@@ -201,24 +222,6 @@ class PersistenceMappingIT extends AbstractDatabaseIT {
         agent.setCreatedAt(now);
         agent.setUpdatedAt(now);
         return agent;
-    }
-
-    private EvaluationBatch batch(String experimentId, String planVersionId, int batchNo,
-                                  BatchTriggerType triggerType) {
-        Instant now = Instant.now();
-        EvaluationBatch batch = new EvaluationBatch();
-        batch.setId(Ulid.newId());
-        batch.setExperimentId(experimentId);
-        batch.setEvaluationPlanVersionId(planVersionId);
-        batch.setBatchNo(batchNo);
-        batch.setTriggerType(triggerType);
-        batch.setSelectionJson(json("{\"runIds\":[]}"));
-        batch.setStatus(BatchStatus.PENDING);
-        batch.setExpectedJobCount(0L);
-        batch.setCreatedBy("it");
-        batch.setCreatedAt(now);
-        batch.setUpdatedAt(now);
-        return batch;
     }
 
     private JsonNode json(String raw) {

@@ -57,13 +57,6 @@ public class OutboxWriter {
                 correlationId, payload("runId", runId));
     }
 
-    /** 写一条 {@code evaluation.ready}：评测 Job 已就绪。 */
-    @Transactional(propagation = Propagation.MANDATORY)
-    public String writeEvaluationReady(String jobId, String correlationId) {
-        return write(EventEnvelope.EVALUATION_READY, EventEnvelope.AGGREGATE_EVALUATION_JOB,
-                jobId, correlationId, payload("jobId", jobId));
-    }
-
     /** 写一条 {@code run.finished}：Run 到达终态（成功、失败、超时、取消都算）。 */
     @Transactional(propagation = Propagation.MANDATORY)
     public String writeRunFinished(String runId, String correlationId) {

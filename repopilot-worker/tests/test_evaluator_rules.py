@@ -31,8 +31,8 @@ SEALED = TraceRef(sealed=True, events_url="/api/v1/runs/r1/events?limit=200",
 
 def make_input(**overrides: Any) -> EvaluationInput:
     base: dict[str, Any] = {
-        "job_id": "job-1",
-        "batch_id": "batch-1",
+        "plan_item_id": "01ITEM",
+        "eval_round": 1,
         "execution_order": 1,
         "required": True,
         "run_id": "run-1",

@@ -20,7 +20,7 @@ package com.repopilot.common.reliability.messaging;
  * <p><b>两层拓扑（V2）</b>：
  * <pre>
  *   发布者 ──► repopilot.events（业务交换机，topic）
- *                 │  binding: run.ready / run.finished / evaluation.ready / experiment.finished
+ *                 │  binding: run.ready / run.finished / experiment.finished
  *                 ▼
  *             业务队列（quorum, durable, DLX→dlx）
  *                 │  消费成功          → basic_ack
@@ -34,7 +34,7 @@ package com.repopilot.common.reliability.messaging;
  * 重试交换机 + 再发布交换机 + 再发布队列）</b>：
  * <ol>
  *   <li><b>两套退避时钟会打架</b>：任务的重试权威在数据库
- *       （{@code evaluation_runs.next_retry_at} / {@code evaluation_jobs.next_retry_at}），
+ *       （{@code evaluation_runs.next_retry_at}），
  *       broker 里再有一套 TTL 队列，运维想回答"这条任务下次什么时候重试"
  *       得同时看 DLQ 深度和数据库字段，而两边的时间互相独立。</li>
  *   <li><b>退避时长无法按失败原因区分</b>：队列 TTL 是队列级参数，
@@ -111,9 +111,6 @@ public final class RabbitTopology {
     /** 执行类事件队列（{@code run.ready} / {@code run.finished}）。 */
     public static final String RUN_QUEUE = "repopilot.run.ready";
 
-    /** 评测类事件队列（{@code evaluation.ready}）。 */
-    public static final String EVALUATION_QUEUE = "repopilot.evaluation.ready";
-
     /** 实验收口事件队列（{@code experiment.finished}）：无消费者也要留存，供排障与重放。 */
     public static final String EXPERIMENT_QUEUE = "repopilot.experiment.finished";
 
@@ -122,7 +119,6 @@ public final class RabbitTopology {
 
     /** routing key 就是 eventType——契约里{@code EventEnvelope} 的 eventType 枚举值。 */
     public static final String RK_RUN_READY = "run.ready";
-    public static final String RK_EVALUATION_READY = "evaluation.ready";
     public static final String RK_RUN_FINISHED = "run.finished";
     public static final String RK_EXPERIMENT_FINISHED = "experiment.finished";
 
@@ -145,7 +141,7 @@ public final class RabbitTopology {
 
     /** DLQ 需要绑定的全部 routing key（死信沿用原 key）。 */
     public static final java.util.List<String> DEAD_LETTER_KEYS = java.util.List.of(
-            RK_RUN_READY, RK_EVALUATION_READY, RK_RUN_FINISHED, RK_EXPERIMENT_FINISHED);
+            RK_RUN_READY, RK_RUN_FINISHED, RK_EXPERIMENT_FINISHED);
 
     /**
      * 解析消息头 {@code x-retry-tier}：该消息曾被标记为第几档重试。
@@ -186,7 +182,6 @@ public final class RabbitTopology {
     public static String queueFor(String eventType) {
         return switch (eventType) {
             case EventEnvelopeTypes.RUN_READY, EventEnvelopeTypes.RUN_FINISHED -> RUN_QUEUE;
-            case EventEnvelopeTypes.EVALUATION_READY -> EVALUATION_QUEUE;
             case EventEnvelopeTypes.EXPERIMENT_FINISHED -> EXPERIMENT_QUEUE;
             default -> null;
         };
@@ -204,7 +199,6 @@ public final class RabbitTopology {
         }
 
         public static final String RUN_READY = "run.ready";
-        public static final String EVALUATION_READY = "evaluation.ready";
         public static final String RUN_FINISHED = "run.finished";
         public static final String EXPERIMENT_FINISHED = "experiment.finished";
     }

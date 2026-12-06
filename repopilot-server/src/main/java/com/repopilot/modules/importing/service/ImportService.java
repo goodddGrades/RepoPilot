@@ -430,7 +430,7 @@ public class ImportService {
                                 + " 次重复已被另一条来源记录占用", false);
             }
 
-            EvaluationRun run = newRun(locked, target, datasetCase, valid, now);
+            EvaluationRun run = newRun(experiment, locked, target, datasetCase, valid, now);
             try {
                 runStore.insertRun(run);
                 runStore.insertEvents(buildEvents(run, valid, now));
@@ -456,13 +456,18 @@ public class ImportService {
         });
     }
 
-    private EvaluationRun newRun(ImportBatch batch, ExperimentTarget target, DatasetCase datasetCase,
-                                 OfflineRunValidator.Valid valid, Instant now) {
+    private EvaluationRun newRun(Experiment experiment, ImportBatch batch, ExperimentTarget target,
+                                 DatasetCase datasetCase, OfflineRunValidator.Valid valid, Instant now) {
         EvaluationRun run = new EvaluationRun();
         run.setId(Ulid.newId());
         run.setExperimentId(batch.getExperimentId());
         run.setExperimentTargetId(target.getId());
         run.setDatasetCaseId(datasetCase.getId());
+        // 方案版本与轮次在导入时就冻结到 Run 上，与在线路径（ExperimentService.newRun）同一口径：
+        // 实验之后换方案，已经导进来的 Run 仍按原口径评，不会因为"导入晚了两天"被新方案解释。
+        // 这两列在 V10 之后都是 NOT NULL——漏写的表现是整行插入失败，而不是"评不了"。
+        run.setEvaluationPlanVersionId(experiment.getEvaluationPlanVersionId());
+        run.setEvalRound(1);
         run.setRepeatIndex(valid.repeatIndex());
         run.setImportBatchId(batch.getId());
         run.setMode(RunMode.OFFLINE);

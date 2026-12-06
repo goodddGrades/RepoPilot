@@ -1,15 +1,39 @@
-"""领取—执行—回传循环。
+"""领取—执行—评测—回传循环（V3：一题一任务）。
 
-职责边界：
-* 只使用 ``/internal/v1`` 协议，不直连数据库；
-* 每次尝试独立：一个任务失败不阻塞同批其它任务；
-* 心跳在独立线程里跑，主线程执行 Runner/算子。心跳返回 409（租约失效）时置取消位，
-  主线程**不再提交完成**——即使本地已经算出结果，也不能写进已被别人接管的 Attempt。
+**V3 之前**这里有两个任务分支：``kind=RUN`` 走 Agent 执行、``kind=EVALUATION`` 走算子。
+它们各有自己的领取、心跳、完成与失败接口（``/run-attempts`` 与 ``/job-attempts``），
+于是同一道题被撕成两拨 Worker 抢单：执行完的 Run 要等某个声明了 ``EVAL:<key>`` 的
+Worker 领到评测任务才出分数，两拨人之间还夹着一个"批次"来界定范围。
 
-一次领取可能同时包含两类任务：``RUN``（Agent 执行）与 ``EVALUATION``（算子）。
-两者共用租约协议但终态语义不同：
-* RUN 的业务失败通过 ``complete(task_outcome=FAILURE)`` 交回，仍然进入评测；
-* 评测的 ``verdict=FAIL`` 是一次正常完成；只有配置错误/依赖不可用才走 ``job_fail``。
+**V3 之后**只有一种任务：一个 Run。Worker 领到它之后
+
+1. （仅首次）调 Agent 采集 Trace 并上传事件；
+2. 当场按任务下发的方案项跑规则/单测/Judge；
+3. 用**一次** ``/complete`` 把输出、轨迹清单与每个方案项的结论一起交回。
+
+评测因此不再需要独立的能力声明与独立的重试预算：它跟着执行走，同一次尝试、同一份租约。
+
+阶段由后端下发
+--------------
+
+* ``EXECUTE_AND_EVALUATE``：首次。跑 Agent，然后拿**刚刚产出的输出**评测。
+  此时 Run 还没封口，所以评测读的是本地刚上传的那批事件——不是服务端，
+  因为服务端此刻还没有「已封口轨迹」可读。
+* ``EVALUATE_ONLY``：离线导入的首次评测与所有重评。不跑 Agent，
+  直接拿后端给的 ``runSnapshot``（已封口输出 + 轨迹清单）评测。
+  轨迹从服务端逐页读并校验条数与摘要，**不拿残缺轨迹去判分**。
+
+失败语义
+--------
+
+* ``verdict=FAIL`` 是**质量失败**，仍然是一次正常完成——任务跑完了，只是结果不好；
+  把它当技术失败重试会让"答错了"变成"没答"。
+* 算子配置错误（``EvaluatorConfigError``）→ ``/fail`` 且不可重试。
+  方案是执行前冻结的，配错了重跑一百次也一样错。
+* 依赖不可用（``EvaluationDependencyError.retryable``）→ ``/fail`` 且可重试，
+  例如轨迹接口 5xx、Judge 上游限流。
+* 心跳返回 409（租约失效）→ 置取消位，主线程**不再提交完成**：
+  即使本地已经算出结果，也不能写进已被别人接管的 Attempt。
 
 不在这里做"完成之后的重试"：完成失败如果是 409，说明这次执行已经作废；
 如果是 5xx/超时，用同一正文重放一次（幂等），仍失败就留给后端回收。
@@ -24,6 +48,7 @@ from typing import Any
 
 from app.client import WorkerApiError, WorkerClient, event_payload, manifest_sha256
 from app.common.logging import get_logger
+from app.common.usage import merge_many
 from app.config import Settings
 from app.evaluator import registry
 from app.evaluator.base import (
@@ -31,6 +56,7 @@ from app.evaluator.base import (
     EvaluationInput,
     Evaluator,
     EvaluatorConfigError,
+    TraceEvents,
     TraceRef,
 )
 from app.evaluator.trace import TraceReader
@@ -38,6 +64,10 @@ from app.runner.base import Runner, RunnerFailure, RunnerRequest
 from app.runner.mock import build_event_collector
 
 log = get_logger("app.poller")
+
+#: 任务阶段：与后端 ``WorkerDtos.PHASE_*`` 保持一致。
+PHASE_EXECUTE_AND_EVALUATE = "EXECUTE_AND_EVALUATE"
+PHASE_EVALUATE_ONLY = "EVALUATE_ONLY"
 
 
 @dataclass
@@ -99,10 +129,17 @@ class WorkerPoller:
 
     def _execute_task(self, task: dict[str, Any], summary: PollSummary) -> None:
         try:
-            if task.get("kind") == "EVALUATION":
-                self.execute_evaluation(task, summary)
-            else:
-                self.execute(task, summary)
+            # V3 只有一种任务。后端对 ``kind != RUN`` 的 claim 直接 400，
+            # 所以走到这里还不等于 RUN，说明协议对不上——按不支持处理，
+            # 而不是猜一个分支去跑。
+            if task.get("kind") not in (None, "RUN"):
+                log.error("不支持的任务类型: kind=%s runId=%s", task.get("kind"),
+                          task.get("runId"))
+                self._try_fail(task, "UNSUPPORTED_TASK_KIND",
+                               f"V3 只支持 kind=RUN，收到 {task.get('kind')}", retryable=False)
+                summary.failed += 1
+                return
+            self.execute(task, summary)
         except WorkerApiError as exc:
             if exc.is_stale:
                 summary.abandoned += 1
@@ -113,131 +150,28 @@ class WorkerPoller:
         except Exception as exc:  # noqa: BLE001 - 单个任务失败不能拖垮循环
             summary.errors.append(str(exc))
             log.exception("执行任务异常")
-            if task.get("kind") == "EVALUATION":
-                self._try_job_fail(task, "EVALUATOR_CRASHED", str(exc), retryable=False)
-            else:
-                self._try_fail(task, "WORKER_INTERNAL_ERROR", str(exc), retryable=False)
+            self._try_fail(task, "WORKER_INTERNAL_ERROR", str(exc), retryable=False)
 
-    # ------------------------------------------------------------------ 评测任务
-
-    def execute_evaluation(self, task: dict[str, Any], summary: PollSummary) -> None:
-        attempt_id = task["attemptId"]
-        lease_token = task["leaseToken"]
-        payload = task.get("input") or {}
-        evaluator_info = payload.get("evaluator") or {}
-        key = str(evaluator_info.get("key") or "")
-        evaluator = self.evaluators.get(key) or registry.get(key)
-        if evaluator is None:
-            self._try_job_fail(task, "UNSUPPORTED_EVALUATOR",
-                               f"Worker 未声明或未实现算子 {key}", retryable=False)
-            summary.failed += 1
-            return
-
-        data = _to_evaluation_input(task, payload)
-        cancelled = threading.Event()
-        stop_heartbeat = threading.Event()
-        heartbeat = threading.Thread(target=self._job_heartbeat_loop,
-                                     args=(attempt_id, lease_token, stop_heartbeat, cancelled),
-                                     name=f"job-heartbeat-{attempt_id[:8]}", daemon=True)
-        heartbeat.start()
-        try:
-            trace = self.trace_reader.load(data.trace)
-            outcome = evaluator.evaluate(data, trace)
-        except EvaluatorConfigError as exc:
-            stop_heartbeat.set()
-            if cancelled.is_set():
-                summary.abandoned += 1
-                return
-            self._try_job_fail(task, exc.error_code, exc.message, retryable=False)
-            summary.failed += 1
-            return
-        except EvaluationDependencyError as exc:
-            stop_heartbeat.set()
-            if cancelled.is_set():
-                summary.abandoned += 1
-                return
-            self._try_job_fail(task, exc.error_code, exc.message, retryable=exc.retryable)
-            summary.failed += 1
-            return
-        except Exception as exc:  # noqa: BLE001
-            stop_heartbeat.set()
-            if cancelled.is_set():
-                summary.abandoned += 1
-                return
-            self._try_job_fail(task, "EVALUATOR_CRASHED", str(exc), retryable=False)
-            summary.failed += 1
-            return
-        finally:
-            stop_heartbeat.set()
-
-        if cancelled.is_set():
-            summary.abandoned += 1
-            log.warning("租约失效，放弃提交评测结果: attempt=%s", attempt_id)
-            return
-
-        try:
-            self._complete_job(attempt_id, lease_token, outcome.verdict, outcome.score,
-                               outcome.reason, outcome.evidence, outcome.result,
-                               outcome.generated_by, outcome.usage)
-        except WorkerApiError as exc:
-            if exc.is_stale:
-                summary.abandoned += 1
-                return
-            raise
-        summary.completed += 1
-        summary.evaluations += 1
-
-    def _complete_job(self, attempt_id: str, lease_token: str, verdict: str,
-                      score: float | None, reason: str, evidence: list[dict[str, Any]],
-                      result: dict[str, Any], generated_by: str,
-                      usage: dict[str, Any] | None = None) -> None:
-        try:
-            self.client.job_complete(attempt_id, lease_token, verdict=verdict, score=score,
-                                     reason=reason, evidence=evidence, result=result,
-                                     generated_by=generated_by, usage=usage)
-        except WorkerApiError as exc:
-            if exc.is_stale or not exc.retryable:
-                raise
-            log.warning("评测完成回执丢失，使用同一正文重放: %s", exc)
-            self.client.job_complete(attempt_id, lease_token, verdict=verdict, score=score,
-                                     reason=reason, evidence=evidence, result=result,
-                                     generated_by=generated_by, usage=usage)
-
-    def _job_heartbeat_loop(self, attempt_id: str, lease_token: str,
-                            stop: threading.Event, cancelled: threading.Event) -> None:
-        interval = max(0.05, self.settings.heartbeat_interval)
-        while not stop.wait(interval):
-            try:
-                self.client.job_heartbeat(attempt_id, lease_token)
-            except WorkerApiError as exc:
-                if exc.status == 409 or exc.is_stale:
-                    cancelled.set()
-                    return
-                log.warning("评测心跳失败（可重试）: %s", exc)
-            except Exception as exc:  # noqa: BLE001 - 网络抖动不终止执行
-                log.warning("评测心跳异常: %s", exc)
-
-    def _try_job_fail(self, task: dict[str, Any], code: str, message: str, *,
-                      retryable: bool) -> None:
-        try:
-            self.client.job_fail(task["attemptId"], task["leaseToken"], error_code=code,
-                                 error_message=message[:1024], retryable_hint=retryable)
-        except WorkerApiError as exc:
-            if exc.is_stale:
-                log.warning("评测失败回执已过期（Attempt 被回收）: %s", task["attemptId"])
-                return
-            raise
-
-    # ------------------------------------------------------------------ 执行任务
+    # ------------------------------------------------------------------ 一个 Run
 
     def execute(self, task: dict[str, Any], summary: PollSummary) -> None:
+        payload = task.get("input") or {}
+        phase = str(payload.get("phase") or PHASE_EXECUTE_AND_EVALUATE)
+        if phase == PHASE_EVALUATE_ONLY:
+            self._run_evaluate_only(task, payload, summary)
+        else:
+            self._run_execute_and_evaluate(task, payload, summary)
+
+    # ------------------------------------------------------------------ 首次：执行 + 评测
+
+    def _run_execute_and_evaluate(self, task: dict[str, Any], payload: dict[str, Any],
+                                  summary: PollSummary) -> None:
         if self.runner is None:
             self._try_fail(task, "NO_RUNNER", "Worker 没有可用的 Runner 实现", retryable=False)
             summary.failed += 1
             return
         attempt_id = task["attemptId"]
         lease_token = task["leaseToken"]
-        payload = task.get("input") or {}
         case = payload.get("datasetCase") or {}
 
         runner_request = RunnerRequest(
@@ -261,14 +195,53 @@ class WorkerPoller:
         emit, events = build_event_collector()
         try:
             result = self.runner.run(runner_request, emit)
+            # 先把轨迹送上去再评测：评测要读这份轨迹，成败都要有。
+            accepted_ids = self._upload_events(attempt_id, lease_token,
+                                               [event for event in events])
+            evaluations, judge_usage = self._evaluate_plan(
+                task, payload,
+                output=result.output,
+                output_artifact_id=None,
+                usage=result.usage or {},
+                case=case,
+                attempt_id=attempt_id,
+                trace=self._local_trace(events),
+                trace_ref=self._local_trace_ref(accepted_ids))
         except RunnerFailure as failure:
             stop_heartbeat.set()
             if cancelled.is_set():
                 summary.abandoned += 1
                 return
-            # 先把已产生的事件送上去，再报告失败：失败 Attempt 的轨迹同样是证据
+            # 失败 Attempt 的轨迹同样是证据：错误发生在哪一步要能回溯
             self._upload_events(attempt_id, lease_token, events)
             self._try_fail(task, failure.error_code, failure.message, retryable=failure.retryable)
+            summary.failed += 1
+            return
+        except EvaluatorConfigError as exc:
+            stop_heartbeat.set()
+            if cancelled.is_set():
+                summary.abandoned += 1
+                return
+            self._try_fail(task, exc.error_code, exc.message, retryable=False)
+            summary.failed += 1
+            return
+        except EvaluationDependencyError as exc:
+            stop_heartbeat.set()
+            if cancelled.is_set():
+                summary.abandoned += 1
+                return
+            self._try_fail(task, exc.error_code, exc.message, retryable=exc.retryable)
+            summary.failed += 1
+            return
+        except WorkerApiError as exc:
+            # 事件上传或制品上传撞上后端抖动：这是**传输**失败，不是执行失败。
+            # 当成不可重试的 RUNNER_CRASHED 会让一次 5xx 白白吃掉重试预算；
+            # 按 exc.retryable 交给后端的重试预算，它比本地更清楚该等多久。
+            stop_heartbeat.set()
+            if cancelled.is_set() or exc.is_stale:
+                summary.abandoned += 1
+                return
+            self._try_fail(task, "WORKER_API_ERROR", str(exc), retryable=exc.retryable)
             summary.failed += 1
             return
         except Exception as exc:  # noqa: BLE001
@@ -276,7 +249,6 @@ class WorkerPoller:
             if cancelled.is_set():
                 summary.abandoned += 1
                 return
-            self._upload_events(attempt_id, lease_token, events)
             self._try_fail(task, "RUNNER_CRASHED", str(exc), retryable=False)
             summary.failed += 1
             return
@@ -287,8 +259,6 @@ class WorkerPoller:
             summary.abandoned += 1
             log.warning("租约失效，放弃提交结果: attempt=%s", attempt_id)
             return
-
-        accepted_ids = self._upload_events(attempt_id, lease_token, events)
 
         output_artifact_id = None
         inline_output = result.output
@@ -307,9 +277,10 @@ class WorkerPoller:
             "lease_token": lease_token,
             "task_outcome": result.task_outcome,
             "output": inline_output,
-            "usage": result.usage,
+            "usage": merge_many(result.usage, judge_usage),
             "expected_event_count": len(accepted_ids),
             "manifest_sha256": manifest_sha256(accepted_ids),
+            "evaluations": evaluations,
         }
         if output_artifact_id:
             completion["output_artifact_id"] = output_artifact_id
@@ -317,6 +288,177 @@ class WorkerPoller:
         self._complete(completion)
         summary.completed += 1
         summary.runs += 1
+        summary.evaluations += len(evaluations)
+
+    # ------------------------------------------------------------------ 纯评测
+
+    def _run_evaluate_only(self, task: dict[str, Any], payload: dict[str, Any],
+                           summary: PollSummary) -> None:
+        """离线首次评测与重评：不跑 Agent，拿已封口的输出重新算分。
+
+        这个阶段**不需要 Runner**——它要的输入全在 ``runSnapshot`` 里。
+        所以纯评测 Worker 依然能干活；只是它已经不能通过声明 ``EVAL:*`` 来区分自己，
+        能不能领到任务只看 ``RUN:<runnerType>``。
+        """
+        attempt_id = task["attemptId"]
+        lease_token = task["leaseToken"]
+        snapshot = payload.get("runSnapshot") or {}
+        trace_info = snapshot.get("trace") or {}
+        trace_ref = TraceRef(
+            sealed=bool(trace_info.get("sealed")),
+            events_url=trace_info.get("eventsUrl"),
+            event_count=int(trace_info.get("eventCount") or 0),
+            manifest_sha256=trace_info.get("manifestSha256"),
+        )
+
+        cancelled = threading.Event()
+        stop_heartbeat = threading.Event()
+        heartbeat = threading.Thread(target=self._heartbeat_loop,
+                                     args=(attempt_id, lease_token, stop_heartbeat, cancelled),
+                                     name=f"eval-heartbeat-{attempt_id[:8]}", daemon=True)
+        heartbeat.start()
+        try:
+            trace = self.trace_reader.load(trace_ref)
+            evaluations, judge_usage = self._evaluate_plan(
+                task, payload,
+                output=snapshot.get("output"),
+                output_artifact_id=snapshot.get("outputArtifactId"),
+                usage=snapshot.get("usage") or {},
+                case=snapshot.get("datasetCase") or {},
+                attempt_id=attempt_id,
+                trace=trace,
+                trace_ref=trace_ref)
+        except EvaluatorConfigError as exc:
+            stop_heartbeat.set()
+            if cancelled.is_set():
+                summary.abandoned += 1
+                return
+            self._try_fail(task, exc.error_code, exc.message, retryable=False)
+            summary.failed += 1
+            return
+        except EvaluationDependencyError as exc:
+            stop_heartbeat.set()
+            if cancelled.is_set():
+                summary.abandoned += 1
+                return
+            self._try_fail(task, exc.error_code, exc.message, retryable=exc.retryable)
+            summary.failed += 1
+            return
+        except WorkerApiError as exc:
+            stop_heartbeat.set()
+            if cancelled.is_set() or exc.is_stale:
+                summary.abandoned += 1
+                return
+            self._try_fail(task, "WORKER_API_ERROR", str(exc), retryable=exc.retryable)
+            summary.failed += 1
+            return
+        except Exception as exc:  # noqa: BLE001
+            stop_heartbeat.set()
+            if cancelled.is_set():
+                summary.abandoned += 1
+                return
+            self._try_fail(task, "EVALUATOR_CRASHED", str(exc), retryable=False)
+            summary.failed += 1
+            return
+        finally:
+            stop_heartbeat.set()
+
+        if cancelled.is_set():
+            summary.abandoned += 1
+            log.warning("租约失效，放弃提交评测结果: attempt=%s", attempt_id)
+            return
+
+        completion = {
+            "attempt_id": attempt_id,
+            "lease_token": lease_token,
+            "task_outcome": str(snapshot.get("taskOutcome") or "SUCCESS"),
+            # 已封口的输出是权威值，不由这次纯评测改写：这里不重复提交 output。
+            # attempt 只是结论的审计指针（evaluation_results.run_attempt_id）。
+            "output": None,
+            # Judge 的开销记在**这次**尝试上，否则报告的"全部尝试成本"会漏掉重评花的钱
+            "usage": judge_usage,
+            # 纯评测任务不写业务事件：轨迹是上一次执行的，不属于这次尝试
+            "expected_event_count": 0,
+            "manifest_sha256": manifest_sha256([]),
+            "evaluations": evaluations,
+        }
+        self._complete(completion)
+        summary.completed += 1
+        summary.evaluations += len(evaluations)
+
+    # ------------------------------------------------------------------ 评测
+
+    def _evaluate_plan(self, task: dict[str, Any], payload: dict[str, Any], *,
+                       output: Any, output_artifact_id: str | None,
+                       usage: dict[str, Any], case: dict[str, Any],
+                       attempt_id: str, trace: TraceEvents, trace_ref: TraceRef,
+                       ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """按任务下发的方案项逐个产出结论。
+
+        返回 ``(evaluations, judge_usage)``：结论列表直接进完成请求体，
+        usage 由调用方与执行侧的 usage 合并——V3 只剩一条成本通道，
+        分开报道会让两笔账对不上。
+
+        **顺序遍历方案项而不是并行**：方案项之间可以有依赖（例如先判输出是否为空、
+        再判答案是否匹配），``executionOrder`` 表达的正是这个顺序。
+        算子本身很快，并行省下的时间不值得引入"顺序不确定"这个风险。
+        """
+        plan_items = payload.get("planItems") or []
+        if not plan_items:
+            # 方案是执行前冻结的；一个方案项都没有说明这个 Run 无从评测。
+            # 直接报错比提交空 evaluations 后收一个 400 更容易定位
+            raise EvaluationDependencyError(
+                "NO_PLAN_ITEMS", "任务没有下发任何方案项，无法产出结论", retryable=False)
+
+        evaluations: list[dict[str, Any]] = []
+        judge_usage = merge_many()
+        for item in plan_items:
+            evaluator_info = item.get("evaluator") or {}
+            key = str(evaluator_info.get("key") or "")
+            evaluator = self.evaluators.get(key) or registry.get(key)
+            if evaluator is None:
+                # 方案里写了、Worker 没实现：这是**部署缺能力**，不是算式写错了。
+                # 用独立的错误码区分开，运维才知道该"启用/升级 Worker"还是"改方案配置"。
+                # 两者都不可重试——同一个 Worker 重试一百次仍然没有这个算子。
+                raise EvaluationDependencyError(
+                    "UNSUPPORTED_EVALUATOR",
+                    f"Worker 未声明或未实现算子 {key}（方案项 {item.get('planItemId')}）",
+                    retryable=False)
+
+            data = _to_evaluation_input(task, payload, item, output=output,
+                                        output_artifact_id=output_artifact_id,
+                                        usage=usage, case=case, trace_ref=trace_ref,
+                                        attempt_id=attempt_id)
+            outcome = evaluator.evaluate(data, trace)
+            judge_usage = merge_many(judge_usage, outcome.usage)
+            evaluations.append({
+                "planItemId": data.plan_item_id,
+                "verdict": outcome.verdict,
+                "score": outcome.score,
+                "reason": outcome.reason,
+                "evidence": outcome.evidence,
+                "result": outcome.result,
+                "generatedBy": outcome.generated_by,
+            })
+        return evaluations, judge_usage
+
+    def _local_trace(self, events: list[Any]) -> TraceEvents:
+        """首次执行时的轨迹：**本地刚上传的那一份**。
+
+        为什么不回读服务端：此刻 Run 还没有封口（封口发生在 ``/complete`` 里），
+        服务端没有「已封口轨迹」可以给。回读只会拿到 409 或者半份数据。
+        """
+        payloads = [event_payload(event) for event in events]
+        return TraceEvents(payloads, len(payloads))
+
+    def _local_trace_ref(self, accepted_ids: list[str]) -> TraceRef:
+        """首次执行时的轨迹凭据：如实标成"尚未封口"。
+
+        它只是给算子看的来源说明（``sealed=False`` 表示"这份轨迹还在本次尝试里，
+        封口由 ``/complete`` 的清单摘要完成"），不是可回读的地址。
+        """
+        return TraceRef(sealed=False, events_url=None, event_count=len(accepted_ids),
+                        manifest_sha256=manifest_sha256(accepted_ids))
 
     # ------------------------------------------------------------------ 协议细节
 
@@ -356,7 +498,8 @@ class WorkerPoller:
                                  usage=body.get("usage"),
                                  expected_event_count=body["expected_event_count"],
                                  manifest_sha256=body["manifest_sha256"],
-                                 output_artifact_id=body.get("output_artifact_id"))
+                                 output_artifact_id=body.get("output_artifact_id"),
+                                 evaluations=body.get("evaluations"))
         except WorkerApiError as exc:
             if exc.is_stale or not exc.retryable:
                 raise
@@ -367,7 +510,8 @@ class WorkerPoller:
                                  usage=body.get("usage"),
                                  expected_event_count=body["expected_event_count"],
                                  manifest_sha256=body["manifest_sha256"],
-                                 output_artifact_id=body.get("output_artifact_id"))
+                                 output_artifact_id=body.get("output_artifact_id"),
+                                 evaluations=body.get("evaluations"))
 
     def _try_fail(self, task: dict[str, Any], code: str, message: str, *, retryable: bool) -> None:
         try:
@@ -380,28 +524,37 @@ class WorkerPoller:
             raise
 
 
-def _to_evaluation_input(task: dict[str, Any], payload: dict[str, Any]) -> EvaluationInput:
-    snapshot = payload.get("acceptedRunSnapshot") or {}
-    trace = snapshot.get("trace") or {}
+def _to_evaluation_input(task: dict[str, Any], payload: dict[str, Any],
+                         item: dict[str, Any], *, output: Any,
+                         output_artifact_id: str | None, usage: dict[str, Any],
+                         case: dict[str, Any], trace_ref: TraceRef,
+                         attempt_id: str) -> EvaluationInput:
+    """把「任务 + 方案项」拼成算子输入。
+
+    ``accepted_attempt_id`` 在首次执行路径上就是当前这次尝试——它即将被封口；
+    在纯评测路径上是当初成功的那次尝试（离线 Run 没有尝试，为 ``None``）。
+
+    ``trace_ref`` 如实描述"轨迹从哪来"：首次执行时还没有封口（``sealed=False``，
+    没有可读的 eventsUrl），纯评测时指向已封口轨迹。把这两种情况写成同一个形状
+    会让算子误以为轨迹随时可以回读。
+    """
+    snapshot = payload.get("runSnapshot") or {}
     return EvaluationInput(
-        job_id=str(payload.get("jobId") or task.get("jobId") or ""),
-        batch_id=str(payload.get("batchId") or ""),
-        execution_order=int(payload.get("executionOrder") or 0),
-        required=bool(payload.get("required")),
-        run_id=str(snapshot.get("runId") or task.get("runId") or ""),
-        mode=str(snapshot.get("mode") or ""),
-        task_outcome=str(snapshot.get("taskOutcome") or "UNKNOWN"),
-        accepted_attempt_id=snapshot.get("acceptedAttemptId"),
-        output=snapshot.get("output"),
-        output_artifact_id=snapshot.get("outputArtifactId"),
-        usage=snapshot.get("usage") or {},
-        case=snapshot.get("datasetCase") or {},
-        trace=TraceRef(sealed=bool(trace.get("sealed")),
-                       events_url=trace.get("eventsUrl"),
-                       event_count=int(trace.get("eventCount") or 0),
-                       manifest_sha256=trace.get("manifestSha256")),
-        evaluator=payload.get("evaluator") or {},
-        config=payload.get("config") or {},
+        plan_item_id=str(item.get("planItemId") or ""),
+        eval_round=int(payload.get("evalRound") or 1),
+        execution_order=int(item.get("executionOrder") or 0),
+        required=bool(item.get("required")),
+        run_id=str(task.get("runId") or snapshot.get("runId") or ""),
+        mode=str(snapshot.get("mode") or "ONLINE"),
+        task_outcome=str(snapshot.get("taskOutcome") or "SUCCESS"),
+        accepted_attempt_id=snapshot.get("acceptedAttemptId") or attempt_id,
+        output=output,
+        output_artifact_id=output_artifact_id,
+        usage=usage,
+        case=case,
+        trace=trace_ref,
+        evaluator=item.get("evaluator") or {},
+        config=item.get("config") or {},
     )
 
 

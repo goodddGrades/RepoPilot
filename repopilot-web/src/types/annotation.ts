@@ -66,8 +66,10 @@ export interface AnnotationRecordView {
 export interface AnnotationTaskView {
   id: string
   runId: string
-  /** 可选：针对某个具体算子 Job 的复核 */
-  evaluationJobId?: string
+  /** 可选：只针对某个方案项的复核；缺省表示复核该 Run 整轮的主导结论 */
+  evaluationPlanItemId?: string
+  /** 复核针对的评测轮次；创建时固定，之后发生重评也不跟着变 */
+  evalRound?: number
   status: AnnotationTaskStatus
   assigneeId?: string
   /** 乐观锁版本：每个动作都要带上前端看到的这个值 */
@@ -82,7 +84,8 @@ export interface AnnotationTaskView {
 
 export interface DispatchHint {
   runId: string
-  evaluationJobId?: string
+  /** 建议复核的轮次：机器结论取自这一轮，不是 Run 的"当前轮" */
+  evalRound?: number
   /** 为什么需要人看：技术状态或"自动评测判定未通过" */
   reason: string
   /** 机器给出的结论；技术失败时没有结论（缺失即"没有"，不补 0 或 PASS） */

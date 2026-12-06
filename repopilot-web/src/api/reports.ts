@@ -5,9 +5,9 @@ import type { ExperimentReport, ReportQuery } from '@/types/report'
 /**
  * 报告接口（TASK-010）。
  *
- * 纯只读：不带幂等键，也不做任何写操作。所有参数都有契约默认值
- * （`batchScope=INITIAL`、`annotationView=AUTOMATIC`），这里**显式传下去**
- * 而不是依赖后端兜底——默认值写在两处就会漂移，显式传参让请求可自解释。
+ * 纯只读：不带幂等键，也不做任何写操作。参数都有契约默认值
+ * （`evalRound=最新轮`、`annotationView=AUTOMATIC`），这里**只把用户显式选过的
+ * evalRound 传下去**——默认值由后端决定，前端再抄一份就会漂移。
  */
 export function getExperimentReport(
   experimentId: string,
@@ -15,8 +15,7 @@ export function getExperimentReport(
 ): Promise<ExperimentReport> {
   return getJson<ExperimentReport>(
     `/v1/experiments/${experimentId}/report${buildQuery({
-      batchId: query.batchId,
-      batchScope: query.batchScope ?? 'INITIAL',
+      evalRound: query.evalRound,
       baselineTargetKey: query.baselineTargetKey,
       candidateTargetKey: query.candidateTargetKey,
       annotationView: query.annotationView ?? 'AUTOMATIC',

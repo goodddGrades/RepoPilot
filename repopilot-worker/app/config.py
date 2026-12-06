@@ -185,9 +185,11 @@ class Settings(BaseSettings):
     # 默认**关闭**：Worker 靠 HTTP 轮询也能完整工作，消息只是加速器。
     # 默认打开会让"没配 RabbitMQ"的部署直接起不来，而那本来是个合法配置。
     rabbitmq_enabled: bool = Field(default=False, validation_alias="WORKER_RABBITMQ_ENABLED")
-    # 队列名必须与 Java 侧 RabbitTopology 声明的一致。不同的 Worker 实例
-    # 应订阅不同队列（run.ready / evaluation.ready），靠 binding 分流而不是
-    # 抢同一条消息——抢同一条会让"一个实例只能干一种活"变成隐式约束。
+    # 队列名必须与 Java 侧 RabbitTopology 声明的一致。
+    #
+    # V3 起只剩执行队列（run.ready / run.finished 共用它）：评测不再有独立唤醒链，
+    # 一题一任务，领到 Run 的 Worker 一路干到出结论。所以"订阅哪个队列"不再是
+    # "我是执行 Worker 还是评测 Worker"的身份标记。
     rabbitmq_queue: str = Field(
         default="repopilot.run.ready", validation_alias="WORKER_RABBITMQ_QUEUE")
     rabbitmq_vhost: str = Field(default="/", validation_alias="WORKER_RABBITMQ_VHOST")

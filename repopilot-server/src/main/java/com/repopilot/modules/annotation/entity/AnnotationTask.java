@@ -15,12 +15,10 @@ public class AnnotationTask {
     private String id;
     /** 复核对象 */
     private String runId;
-    /** 可针对单个方案项；contract 阶段替代 evaluation_job_id */
+    /** 针对单个方案项；替代已删除的 evaluation_job_id */
     private String evaluationPlanItemId;
     /** 评测轮次 */
     private Integer evalRound;
-    /** 可针对单算子 */
-    private String evaluationJobId;
     /** 标注状态 */
     private AnnotationTaskStatus status;
     /** 测试身份或未来用户ID，不建虚假users外键 */
@@ -69,14 +67,6 @@ public class AnnotationTask {
 
     public void setEvalRound(Integer evalRound) {
         this.evalRound = evalRound;
-    }
-
-    public String getEvaluationJobId() {
-        return evaluationJobId;
-    }
-
-    public void setEvaluationJobId(String evaluationJobId) {
-        this.evaluationJobId = evaluationJobId;
     }
 
     public AnnotationTaskStatus getStatus() {

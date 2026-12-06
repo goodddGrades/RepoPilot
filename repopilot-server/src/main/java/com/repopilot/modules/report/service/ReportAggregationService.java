@@ -7,9 +7,6 @@ import com.repopilot.common.state.TaskOutcome;
 import com.repopilot.common.state.Verdict;
 import com.repopilot.modules.agent.service.AgentVersionQueryService;
 import com.repopilot.modules.annotation.service.ReviewedVerdictQueryService;
-import com.repopilot.modules.evaluation.dto.JobListRow;
-import com.repopilot.modules.evaluation.entity.EvaluationBatch;
-import com.repopilot.modules.evaluation.entity.EvaluationJobAttempt;
 import com.repopilot.modules.evaluation.entity.EvaluationResult;
 import com.repopilot.modules.evaluation.service.EvaluationReportQueryService;
 import com.repopilot.modules.evaluationconfig.entity.EvaluationPlanVersion;
@@ -46,8 +43,7 @@ import java.util.stream.Collectors;
  * 实验报告聚合（TASK-010）。
  *
  * <p>报告不是新的数据聚合，每次请求都从结构化表现算：
- * {@code experiments} / {@code evaluation_runs} / {@code evaluation_jobs} /
- * {@code evaluation_results} / 标注结果。V1 不建结果总表——那种表一旦与源数据漂移，
+ * {@code experiments} / {@code evaluation_runs} / {@code evaluation_results} / 标注结果。V1 不建结果总表——那种表一旦与源数据漂移，
  * 报告就会开始说谎，而"说谎的报告"比"慢一点的报告"危险得多。压测证明有必要时再上物化视图，
  * 且缓存键必须含实验与标注视图版本。
  *
@@ -70,6 +66,7 @@ public class ReportAggregationService {
     private final GateRuleReader gateRuleReader;
     private final AgentVersionQueryService agentVersions;
     private final ReviewedVerdictQueryService reviewedVerdicts;
+    private final com.repopilot.modules.evaluation.service.EvaluationInputService evaluationInputService;
 
     public ReportAggregationService(ExperimentMapper experimentMapper,
                                     ExperimentTargetMapper targetMapper,
@@ -79,7 +76,8 @@ public class ReportAggregationService {
                                     PlanVersionConfigQueryService planConfig,
                                     GateRuleReader gateRuleReader,
                                     AgentVersionQueryService agentVersions,
-                                    ReviewedVerdictQueryService reviewedVerdicts) {
+                                    ReviewedVerdictQueryService reviewedVerdicts,
+                                    com.repopilot.modules.evaluation.service.EvaluationInputService evaluationInputService) {
         this.experimentMapper = experimentMapper;
         this.targetMapper = targetMapper;
         this.runMapper = runMapper;
@@ -89,6 +87,7 @@ public class ReportAggregationService {
         this.gateRuleReader = gateRuleReader;
         this.agentVersions = agentVersions;
         this.reviewedVerdicts = reviewedVerdicts;
+        this.evaluationInputService = evaluationInputService;
     }
 
     /** 标注视图：原始自动结论 / 已审核人工结论。 */
@@ -174,59 +173,84 @@ public class ReportAggregationService {
     /**
      * 生成实验报告。
      *
-     * @param batchId             显式批次；为空则按 {@code batchScope} 解析
-     * @param batchScope          {@code INITIAL}（默认）或 {@code LATEST}
+     * @param evalRound           评测轮次；为空时取该实验的最新轮
      * @param baselineTargetKey   基线 Target key；为空时取第一个 Target
      * @param candidateTargetKey  候选 Target key；为空则不产出比较与门禁
      * @param annotationView      {@code AUTOMATIC}（默认）或 {@code REVIEWED}
      */
     @Transactional(readOnly = true)
-    public ReportDtos.ExperimentReport report(String experimentId, String batchId,
-                                             String batchScope, String baselineTargetKey,
+    public ReportDtos.ExperimentReport report(String experimentId, Integer evalRound,
+                                             String baselineTargetKey,
                                              String candidateTargetKey, String annotationView) {
         Experiment experiment = requireExperiment(experimentId);
-        EvaluationReportQueryService.BatchScope scope =
-                EvaluationReportQueryService.BatchScope.parse(batchScope);
-        EvaluationBatch batch = evaluationReports.resolveBatch(experimentId, batchId, scope);
         AnnotationView view = AnnotationView.parse(annotationView);
 
         List<ReportRunRow> allRuns = runMapper.listReportRows(experimentId);
-        List<JobListRow> jobs = evaluationReports.jobsOfBatch(batch.getId());
-        Map<String, EvaluationResult> results =
-                evaluationReports.resultsByJobId(jobs.stream().map(job -> job.id).toList());
-        Map<String, Verdict> humanBySlot = view == AnnotationView.REVIEWED
-                ? humanVerdictsOf(experimentId) : Map.of();
+        int round = evalRound == null ? latestRoundOf(experimentId) : evalRound;
+        if (round < 1) {
+            throw new BusinessException(ErrorCode.VALIDATION_ERROR,
+                    "evalRound 必须 >= 1，收到: " + evalRound);
+        }
+        List<String> runIds = allRuns.stream().map(run -> run.id).toList();
+        Map<String, List<EvaluationResult>> resultsByRun = evaluationReports
+                .resultsOfRuns(runIds, round).stream()
+                .collect(Collectors.groupingBy(EvaluationResult::getRunId));
 
-        // 只有真正进了这个批次的 Run 才有结论。槽位覆盖率的分母却是 expectedRunCount，
-        // 差额就是"应有但没评测"的槽位——这个差必须能被看见
-        java.util.Set<String> batchRunIds = jobs.stream().map(job -> job.runId)
-                .collect(Collectors.toSet());
-        List<ReportRunRow> batchRuns = allRuns.stream()
-                .filter(run -> batchRunIds.contains(run.id)).toList();
-        // Judge 成本归属必须经由这张索引：JobAttempt 只认 jobId
-        Map<String, String> runIdByJobId = jobs.stream().collect(Collectors.toMap(
-                job -> job.id, job -> job.runId, (a, b) -> a));
+        Map<String, Verdict> humanBySlot = view == AnnotationView.REVIEWED
+                ? humanVerdictsOf(experimentId, round) : Map.of();
+
+        // 方案项 -> 算子 key 的映射：结论行只存 plan_item_id，报告要按算子 key 聚。
+        // 用该轮结论自己记录的方案版本，而不是实验当前版本——重评换过方案后，
+        // 旧轮必须仍按它当时的算子集合来解释。
+        String planVersionId = planVersionIdOf(experiment, resultsByRun);
+        Map<String, String> evaluatorKeyByPlanItem = new LinkedHashMap<>();
+        for (var item : evaluationInputService.planItems(planVersionId)) {
+            evaluatorKeyByPlanItem.put(item.planItemId(), item.evaluator().key());
+        }
 
         Map<String, List<RunVerdicts>> byTarget =
-                buildRunVerdicts(batchRuns, jobs, results, humanBySlot);
+                buildRunVerdicts(allRuns, resultsByRun, evaluatorKeyByPlanItem, humanBySlot);
         List<ExperimentTarget> targets = targetMapper.listByExperiment(experimentId);
 
         ReportDtos.PairComparison comparison =
                 comparison(experiment, targets, baselineTargetKey, candidateTargetKey, byTarget);
 
         List<ReportDtos.TargetMetrics> metrics = metricsOf(experiment, targets, byTarget, allRuns,
-                runAttemptsOf(experimentId), jobAttemptsOf(batch.getId()), runIdByJobId);
+                runAttemptsOf(experimentId));
 
-        EvaluationPlanVersion planVersion = planConfig.find(batch.getEvaluationPlanVersionId())
-                .orElse(null);
+        EvaluationPlanVersion planVersion = planConfig.find(planVersionId).orElse(null);
         GateRules rules = gateRuleReader.read(
                 planVersion == null ? null : planVersion.getConfigJson());
         ReportDtos.GateResult gate = GateEvaluator.evaluate(rules, comparison,
                 candidateCostInCurrency(metrics, comparison, rules));
 
         return new ReportDtos.ExperimentReport(
-                header(experiment, batch, planVersion, scope, view, rules),
+                header(experiment, round, planVersionId, planVersion, view, rules),
                 metrics, comparison, gate);
+    }
+
+    /** 该实验的最新评测轮次；一条结论都没有时返回 1（首次评测的约定轮次）。 */
+    private int latestRoundOf(String experimentId) {
+        List<Integer> rounds = evaluationReports.roundsOfExperiment(experimentId);
+        return rounds.isEmpty() ? 1 : rounds.get(rounds.size() - 1);
+    }
+
+    /**
+     * 该轮使用的方案版本。
+     *
+     * <p>优先取该轮结论自己记录的快照；该轮还没有任何结论（例如刚触发重评）时，
+     * 退回实验当前方案版本——报告要能显示"第 N 轮进行中，按哪版方案在算"。
+     */
+    private static String planVersionIdOf(Experiment experiment,
+                                          Map<String, List<EvaluationResult>> resultsByRun) {
+        for (List<EvaluationResult> rows : resultsByRun.values()) {
+            for (EvaluationResult row : rows) {
+                if (row.getEvaluationPlanVersionId() != null) {
+                    return row.getEvaluationPlanVersionId();
+                }
+            }
+        }
+        return experiment.getEvaluationPlanVersionId();
     }
 
     /**
@@ -270,21 +294,16 @@ public class ReportAggregationService {
     // 头部上下文
     // ==================================================================
 
-    private ReportDtos.ReportHeader header(Experiment experiment, EvaluationBatch batch,
-                                           EvaluationPlanVersion planVersion,
-                                           EvaluationReportQueryService.BatchScope scope,
+    private ReportDtos.ReportHeader header(Experiment experiment, int evalRound,
+                                           String planVersionId, EvaluationPlanVersion planVersion,
                                            AnnotationView view, GateRules rules) {
         return new ReportDtos.ReportHeader(
                 experiment.getId(),
                 experiment.getName(),
                 experiment.getStatus().name(),
                 experiment.getExpectedRunCount(),
-                batch.getId(),
-                batch.getBatchNo() == null ? 0 : batch.getBatchNo(),
-                scope.name(),
-                batch.getStatus().name(),
-                batch.getTriggerType().name(),
-                batch.getEvaluationPlanVersionId(),
+                evalRound,
+                planVersionId,
                 planVersion == null ? null : planVersion.getVersion(),
                 rules == null ? null : rules.getRuleVersion(),
                 rules != null,
@@ -295,27 +314,38 @@ public class ReportAggregationService {
     // 结论装配
     // ==================================================================
 
+    /**
+     * 把每个 Run 的结论摊平成"算子 key → 槽位结论"。
+     *
+     * <p><b>列出全部方案项，而不是只列出有结论的项</b>：缺项本身是需要被看见的事实，
+     * 报告的"缺失"计数靠它统计。只列有结论的项会让"一个都没算出来"显示成"没有算子"，
+     * 两种情况的含义完全不同。
+     *
+     * <p>技术失败用 Run 终态判定：Run 走到 FAILED/TIMED_OUT 时该方案项没有任何结论，
+     * 是平台没交付；Run 正常 COMPLETED 却没有结论，只可能是可选方案项被跳过。
+     */
     private Map<String, List<RunVerdicts>> buildRunVerdicts(List<ReportRunRow> runs,
-                                                            List<JobListRow> jobs,
-                                                            Map<String, EvaluationResult> results,
+                                                            Map<String, List<EvaluationResult>> resultsByRun,
+                                                            Map<String, String> evaluatorKeyByPlanItem,
                                                             Map<String, Verdict> humanBySlot) {
-        Map<String, List<JobListRow>> jobsByRun = jobs.stream()
-                .collect(Collectors.groupingBy(job -> job.runId));
-
         Map<String, List<RunVerdicts>> byTarget = new LinkedHashMap<>();
         for (ReportRunRow run : runs) {
+            Map<String, EvaluationResult> resultByItem = new LinkedHashMap<>();
+            for (EvaluationResult result : resultsByRun.getOrDefault(run.id, List.of())) {
+                resultByItem.put(result.getEvaluationPlanItemId(), result);
+            }
             Map<String, SlotVerdict> byEvaluator = new LinkedHashMap<>();
             boolean technicalFailure = false;
-            // Run 级复核任务的结论覆盖该 Run 名下全部算子；Job 级只覆盖那一个 Job
+            // Run 级复核任务的结论覆盖该 Run 名下全部算子；算子级只覆盖那一个
             Verdict runLevelHuman = humanBySlot.get(run.id);
-            for (JobListRow job : jobsByRun.getOrDefault(run.id, List.of())) {
-                EvaluationResult result = results.get(job.id);
+            for (Map.Entry<String, String> entry : evaluatorKeyByPlanItem.entrySet()) {
+                EvaluationResult result = resultByItem.get(entry.getKey());
                 Verdict verdict = result == null ? null : result.getVerdict();
-                boolean jobFailed = evaluationReports.isTechnicalFailure(job, verdict);
-                technicalFailure |= jobFailed;
-                Verdict human = humanBySlot.getOrDefault(job.id, runLevelHuman);
-                byEvaluator.put(job.evaluatorKey, new SlotVerdict(job.evaluatorKey,
-                        verdict, result == null ? null : result.getScore(), jobFailed)
+                boolean itemFailed = evaluationReports.isTechnicalFailure(run.status, verdict);
+                technicalFailure |= itemFailed;
+                Verdict human = humanBySlot.getOrDefault(entry.getKey(), runLevelHuman);
+                byEvaluator.put(entry.getValue(), new SlotVerdict(entry.getValue(),
+                        verdict, result == null ? null : result.getScore(), itemFailed)
                         .withHuman(human));
             }
             RunVerdicts row = new RunVerdicts(run.id, run.targetKey, run.datasetCaseId,
@@ -326,11 +356,21 @@ public class ReportAggregationService {
         return byTarget;
     }
 
-    /** 已审核的人工结论：只取 REVIEW 且带 verdict 的记录，同槽位取最新一条。 */
-    private Map<String, Verdict> humanVerdictsOf(String experimentId) {
+    /**
+     * 已审核的人工结论：只取 REVIEW 且带 verdict 的记录，同槽位取最新一条。
+     *
+     * <p><b>必须按轮次过滤</b>：人工复核针对的是"当时看到的那一批分数"。
+     * 不按轮次过滤的话，有人复核过第 1 轮的 FAIL 之后，第 2 轮重评算出来的结论
+     * 会被这份旧的人工意见盖掉——读报告的人会以为"最新的分也是人判的"。
+     *
+     * <p>轮次为空的历史记录（V10 之前创建的任务）不参与任何一轮的覆盖：
+     * 说不清复核的是哪一轮，就不能假定它是当前轮。
+     */
+    private Map<String, Verdict> humanVerdictsOf(String experimentId, int round) {
         Map<String, Verdict> bySlot = new LinkedHashMap<>();
         //门面已按 (runId, 审核时间) 升序，同槽位后写覆盖先写即"取最新"
-        reviewedVerdicts.reviewedVerdictsOfExperiment(experimentId)
+        reviewedVerdicts.reviewedVerdictsOfExperiment(experimentId).stream()
+                .filter(row -> row.evalRound() != null && row.evalRound() == round)
                 .forEach(row -> bySlot.put(row.slotKey(), parseVerdict(row.verdict())));
         return bySlot;
     }
@@ -356,11 +396,6 @@ public class ReportAggregationService {
         return byRun;
     }
 
-    private Map<String, List<EvaluationJobAttempt>> jobAttemptsOf(String batchId) {
-        return evaluationReports.attemptsOfBatch(batchId).stream()
-                .collect(Collectors.groupingBy(EvaluationJobAttempt::getJobId));
-    }
-
     // ==================================================================
     // 指标聚合
     // ==================================================================
@@ -368,9 +403,7 @@ public class ReportAggregationService {
     private List<ReportDtos.TargetMetrics> metricsOf(
             Experiment experiment, List<ExperimentTarget> targets,
             Map<String, List<RunVerdicts>> byTarget, List<ReportRunRow> allRuns,
-            Map<String, List<RunAttempt>> runAttempts,
-            Map<String, List<EvaluationJobAttempt>> jobAttempts,
-            Map<String, String> runIdByJobId) {
+            Map<String, List<RunAttempt>> runAttempts) {
 
         Map<String, List<ReportRunRow>> rowsByTarget = allRuns.stream()
                 .collect(Collectors.groupingBy(run -> run.targetKey));
@@ -482,7 +515,7 @@ public class ReportAggregationService {
                     ReportDtos.Average.of(scores, scoreMissing),
                     ReportDtos.Percentiles.of(durations, durationMissing),
                     finalObservationCost(rows),
-                    allAttemptsCost(rows, runAttempts, jobAttempts, runIdByJobId)));
+                    allAttemptsCost(rows, runAttempts)));
         }
         return metrics;
     }
@@ -551,19 +584,16 @@ public class ReportAggregationService {
     }
 
     /**
-     * 全部尝试成本：Agent 侧含所有 RunAttempt（含被重试掉的），Judge 侧含所有 JobAttempt。
+     * 全部尝试成本：含所有 RunAttempt（含被重试掉的）。
      *
-     * <p>Judge 侧加 {@code JUDGE:} 前缀而不是直接并进 Agent 的币种桶：两者计价口径可以不同，
-     * 混在一个"总额"里会让人以为平台执行成本就是 Agent 的花费。
-     *
-     * <p>{@code runIdByJobId} 是必需的：JobAttempt 只知道 jobId，不知道自己属于哪个 Run，
-     * 不建立这张索引就只能把全批次 Judge 成本算到每个 Target 头上。
+     * <p><b>V3 之后没有 Judge 侧的独立成本行了</b>：评测与执行是同一次任务、同一次尝试，
+     * 判分消耗的 token 已经计入该尝试的 {@code usage_json}。硬要把它们拆成两行，
+     * 只能靠约定"Worker 上报时分开记"，而协议并不保证这一点——那样拆出来的数字
+     * 会比合并统计更不可信。因此这里只统计尝试级总额，口径变化在报告头部与文档里说明。
      */
     private static ReportDtos.CostBreakdown allAttemptsCost(
             List<ReportRunRow> rows,
-            Map<String, List<RunAttempt>> runAttempts,
-            Map<String, List<EvaluationJobAttempt>> jobAttempts,
-            Map<String, String> runIdByJobId) {
+            Map<String, List<RunAttempt>> runAttempts) {
         Map<String, BigDecimal> byCurrency = new LinkedHashMap<>();
         long unknown = 0;
         long samples = 0;
@@ -577,30 +607,8 @@ public class ReportAggregationService {
                     unknown++;
                 }
             }
-            for (EvaluationJobAttempt judge : judgeAttemptsOfRun(row.id, jobAttempts, runIdByJobId)) {
-                samples++;
-                UsageReader.Cost cost = UsageReader.costOf(judge.getUsageJson());
-                if (cost.known()) {
-                    byCurrency.merge("JUDGE:" + cost.currency(), cost.amount(), BigDecimal::add);
-                } else {
-                    unknown++;
-                }
-            }
         }
         return breakdown(byCurrency, unknown, samples);
-    }
-
-    /** 某个 Run 名下所有 Job 的全部 Attempt（含重试）。 */
-    private static List<EvaluationJobAttempt> judgeAttemptsOfRun(
-            String runId, Map<String, List<EvaluationJobAttempt>> attemptsByJobId,
-            Map<String, String> runIdByJobId) {
-        List<EvaluationJobAttempt> result = new ArrayList<>();
-        attemptsByJobId.forEach((jobId, attempts) -> {
-            if (runId.equals(runIdByJobId.get(jobId))) {
-                result.addAll(attempts);
-            }
-        });
-        return result;
     }
 
     private static ReportDtos.CostBreakdown breakdown(Map<String, BigDecimal> byCurrency,

@@ -33,8 +33,8 @@ class ExecutionFlowIT extends AbstractExecutionIT {
     private WorkService workService;
 
     @Test
-    @DisplayName("2 Target × 3 Case × 2 重复 = 12 Run，只创建一个 INITIAL 批次")
-    void startShouldGenerateTwelveRunsAndOneInitialBatch() {
+    @DisplayName("2 Target × 3 Case × 2 重复 = 12 Run，槽位互不重复")
+    void startShouldGenerateTwelveRuns() {
         Scenario scenario = seedPublished(3);
         String experimentId = createExperiment(scenario, 2, 2);
 
@@ -49,13 +49,7 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         // 提交事务后立即推进，避免演示等扫描
         assertThat(count("SELECT COUNT(*) FROM evaluation_runs WHERE experiment_id = ? AND status = 'QUEUED'",
                 experimentId)).isEqualTo(12);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_batches WHERE experiment_id = ?", experimentId))
-                .isEqualTo(1);
-        assertThat(count("SELECT expected_job_count FROM evaluation_batches WHERE experiment_id = ?",
-                experimentId)).isEqualTo(12);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_batch_runs WHERE experiment_id = ?", experimentId))
-                .isEqualTo(12);
-        // 槽位身份：每个 Target × Case × 重复恰好一行
+        // V3 没有批次：用料池的唯一槽位替代"批次登记表"来证明"12 个槽位各不重复"
         assertThat(count("SELECT COUNT(*) FROM (SELECT experiment_target_id, dataset_case_id, repeat_index"
                 + " FROM evaluation_runs WHERE experiment_id = ? GROUP BY 1,2,3 HAVING COUNT(*) = 1) t",
                 experimentId)).isEqualTo(12);
@@ -82,8 +76,8 @@ class ExecutionFlowIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("领取→事件→完成：Run 转 EVALUATING，幂等生成 PENDING Job，重复完成不重复建 Job")
-    void completeShouldSealRunAndCreateOnePendingJob() {
+    @DisplayName("领取→事件→一次交回：输出与结论同事务落库，Run 与实验一起收口")
+    void completeShouldSealRunAndWriteResults() {
         Scenario scenario = seedPublished(1);
         String experimentId = createExperiment(scenario, 1, 1);
         start(experimentId, "start-" + scenario.suffix());
@@ -96,6 +90,7 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         String token = task.path("leaseToken").asText();
         assertThat(task.path("input").path("datasetCase").path("caseKey").asText()).isNotBlank();
         assertThat(task.path("input").path("agentConfig").path("model").asText()).isEqualTo("mock-model");
+        assertThat(task.path("input").path("planItems").size()).isEqualTo(1);
 
         // 已领取的 Run 不会再发给别的 Worker
         assertThat(claim("it-worker-2", 1)).isEmpty();
@@ -105,35 +100,32 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         assertThat(count("SELECT COUNT(*) FROM trace_events WHERE run_attempt_id = ?", attemptId))
                 .isEqualTo(5);
 
-        ObjectNode output = objectMapper.createObjectNode()
-                .put("mock", true).put("answer", "42").put("caseKey", "case-1");
-        ResponseEntity<String> completed = complete(attemptId, token, "SUCCESS", output, eventIds);
+        ResponseEntity<String> completed = completeRunWith(attemptId, token, "SUCCESS",
+                "{\"mock\":true,\"answer\":\"42\",\"caseKey\":\"case-1\"}", eventIds, passAll(task));
         assertThat(completed.getStatusCode().value())
                 .as("完成应成功: %s", completed.getBody()).isEqualTo(200);
 
         JsonNode run = data(get("/api/v1/runs/" + runId));
-        assertThat(run.path("run").path("status").asText()).isEqualTo("EVALUATING");
+        assertThat(run.path("run").path("status").asText()).isEqualTo("COMPLETED");
         assertThat(run.path("run").path("taskOutcome").asText()).isEqualTo("SUCCESS");
         assertThat(run.path("run").path("acceptedAttemptId").asText()).isEqualTo(attemptId);
+        assertThat(run.path("run").path("sealedAt").isNull()).isFalse();
         assertThat(run.path("traceEventCount").asInt()).isEqualTo(5);
         assertThat(run.path("output").path("mock").asBoolean()).isTrue();
+        assertThat(run.path("evaluationRounds").get(0).path("round").asInt()).isEqualTo(1);
+        assertThat(run.path("evaluationRounds").get(0).path("items").get(0).path("verdict").asText())
+                .isEqualTo("PASS");
 
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs WHERE run_id = ?", runId)).isEqualTo(1);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs WHERE run_id = ? AND status = 'PENDING'", runId))
-                .isEqualTo(1);
-        assertThat(jdbc.queryForObject("SELECT status FROM evaluation_batches WHERE id = ?", String.class,
-                jdbc.queryForObject("SELECT batch_id FROM evaluation_jobs WHERE run_id = ?",
-                        String.class, runId))).isEqualTo("RUNNING");
-
-        // 同正文重放：原回执，不新增 Job
-        ResponseEntity<String> replayed = complete(attemptId, token, "SUCCESS", output, eventIds);
+        // 同正文重放：原回执，不新增结论、不新增 Attempt
+        ResponseEntity<String> replayed = completeRunWith(attemptId, token, "SUCCESS",
+                "{\"mock\":true,\"answer\":\"42\",\"caseKey\":\"case-1\"}", eventIds, passAll(task));
         assertThat(replayed.getStatusCode().value()).isEqualTo(200);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs WHERE run_id = ?", runId)).isEqualTo(1);
+        assertThat(resultCount(runId, 1)).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isEqualTo(1);
 
-        // 实验仍有 Run 在 EVALUATING（等算子），不能被提前判为完成
+        // 只有一个 Run，且它已评测完成：实验必须收口，而不是停在 RUNNING
         assertThat(jdbc.queryForObject("SELECT status FROM experiments WHERE id = ?", String.class,
-                experimentId)).isEqualTo("RUNNING");
+                experimentId)).isEqualTo("COMPLETED");
     }
 
     @Test
@@ -171,9 +163,9 @@ class ExecutionFlowIT extends AbstractExecutionIT {
 
         List<String> eventIds = appendEvents(again.get(0).path("attemptId").asText(),
                 again.get(0).path("leaseToken").asText(), sampleEvents());
-        ResponseEntity<String> completed = complete(again.get(0).path("attemptId").asText(),
-                again.get(0).path("leaseToken").asText(), "SUCCESS",
-                objectMapper.createObjectNode().put("answer", "ok"), eventIds);
+        ResponseEntity<String> completed = completeRunWith(again.get(0).path("attemptId").asText(),
+                again.get(0).path("leaseToken").asText(), "SUCCESS", "{\"answer\":\"ok\"}",
+                eventIds, passAll(again.get(0)));
         assertThat(completed.getStatusCode().value()).isEqualTo(200);
 
         assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isEqualTo(2);
@@ -237,8 +229,8 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         assertThat(count("SELECT COUNT(*) FROM trace_events WHERE run_attempt_id = ?", attemptId))
                 .as("失效 Attempt 不能留下任何事件").isZero();
 
-        ResponseEntity<String> late = complete(attemptId, token, "SUCCESS",
-                objectMapper.createObjectNode().put("answer", "late"), eventIds);
+        ResponseEntity<String> late = completeRunWith(attemptId, token, "SUCCESS",
+                "{\"answer\":\"late\"}", eventIds, List.of());
         assertThat(late.getStatusCode().value()).isEqualTo(409);
         assertThat(codeOf(late)).isEqualTo("STALE_ATTEMPT");
         assertThat(jdbc.queryForObject("SELECT status FROM evaluation_runs WHERE id = ?", String.class, runId))
@@ -253,8 +245,8 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         assertThat(retryAttempt).isNotEqualTo(attemptId);
         List<String> secondEvents = appendEvents(retryAttempt, again.get(0).path("leaseToken").asText(),
                 sampleEvents());
-        assertThat(complete(retryAttempt, again.get(0).path("leaseToken").asText(), "SUCCESS",
-                objectMapper.createObjectNode().put("answer", "ok"), secondEvents)
+        assertThat(completeRunWith(retryAttempt, again.get(0).path("leaseToken").asText(), "SUCCESS",
+                "{\"answer\":\"ok\"}", secondEvents, passAll(again.get(0)))
                 .getStatusCode().value()).isEqualTo(200);
     }
 
@@ -278,23 +270,21 @@ class ExecutionFlowIT extends AbstractExecutionIT {
                 String.class, experimentId)).isEqualTo("CANCELLED");
         assertThat(jdbc.queryForObject("SELECT status FROM run_attempts WHERE id = ?", String.class,
                 attemptId)).isEqualTo("CANCELLED");
-        assertThat(jdbc.queryForObject("SELECT status FROM evaluation_batches WHERE experiment_id = ?",
-                String.class, experimentId)).isEqualTo("CANCELLED");
 
         // 实验取消后 Run 已封口：迟到的续租、事件、完成一律 409，Run 不会被复活
         assertThat(heartbeat(attemptId, token).getStatusCode().value()).isEqualTo(409);
         List<Map<String, Object>> lateEvents = sampleEvents();
         assertThat(appendEventsRaw(attemptId, token, lateEvents).getStatusCode().value())
                 .isEqualTo(409);
-        ResponseEntity<String> late = complete(attemptId, token, "SUCCESS",
-                objectMapper.createObjectNode().put("answer", "late"), eventIdsOf(lateEvents));
+        ResponseEntity<String> late = completeRunWith(attemptId, token, "SUCCESS",
+                "{\"answer\":\"late\"}", eventIdsOf(lateEvents), List.of());
         assertThat(late.getStatusCode().value()).isEqualTo(409);
         assertThat(codeOf(late)).isEqualTo("STALE_ATTEMPT");
         assertThat(jdbc.queryForObject("SELECT status FROM evaluation_runs WHERE experiment_id = ?",
                 String.class, experimentId)).isEqualTo("CANCELLED");
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs WHERE run_id IN"
-                + " (SELECT id FROM evaluation_runs WHERE experiment_id = ?)", experimentId))
-                .as("取消后不应留下待评测 Job").isZero();
+        assertThat(count("SELECT COUNT(*) FROM evaluation_results r JOIN evaluation_runs u"
+                + " ON u.id = r.run_id WHERE u.experiment_id = ?", experimentId))
+                .as("取消后不应留下任何结论").isZero();
     }
 
     @Test
@@ -362,6 +352,7 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         body.put("outputArtifactId", artifactId);
         body.put("expectedEventCount", eventIds.size());
         body.put("eventManifestSha256", manifest(eventIds));
+        body.set("evaluations", evaluationsNode(passAll(task)));
         ResponseEntity<String> completed = workerPost(
                 "/internal/v1/run-attempts/" + attemptId + "/complete", body);
         assertThat(completed.getStatusCode().value())
@@ -398,8 +389,8 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         assertThat(codeOf(rejected)).isEqualTo("RESOURCE_CONFLICT");
 
         // 修正清单后仍能完成：失败的回调没有把 Attempt 写成终态
-        ResponseEntity<String> completed = complete(attemptId, token, "SUCCESS",
-                objectMapper.createObjectNode().put("answer", "ok"), eventIds);
+        ResponseEntity<String> completed = completeRunWith(attemptId, token, "SUCCESS",
+                "{\"answer\":\"ok\"}", eventIds, passAll(task));
         assertThat(completed.getStatusCode().value()).isEqualTo(200);
     }
 
@@ -512,7 +503,7 @@ class ExecutionFlowIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("Run 列表与详情暴露执行证据：状态、尝试、事件数、Job 摘要")
+    @DisplayName("Run 列表与详情暴露执行证据：状态、尝试、事件数、逐轮结论")
     void runReadsShouldExposeExecutionEvidence() {
         Scenario scenario = seedPublished(1);
         String experimentId = createExperiment(scenario, 1, 1);
@@ -523,9 +514,9 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         String attemptId = task.path("attemptId").asText();
         String token = task.path("leaseToken").asText();
         List<String> eventIds = appendEvents(attemptId, token, sampleEvents());
-        complete(attemptId, token, "SUCCESS", objectMapper.createObjectNode().put("answer", "42"), eventIds);
+        completeRunWith(attemptId, token, "SUCCESS", "{\"answer\":\"42\"}", eventIds, passAll(task));
 
-        JsonNode page = data(get("/api/v1/experiments/" + experimentId + "/runs?status=EVALUATING"));
+        JsonNode page = data(get("/api/v1/experiments/" + experimentId + "/runs?status=COMPLETED"));
         assertThat(page.path("total").asInt()).isEqualTo(1);
         assertThat(page.path("items").get(0).path("caseKey").asText()).isEqualTo("case-1");
         assertThat(page.path("items").get(0).path("attemptCount").asInt()).isEqualTo(1);
@@ -533,12 +524,17 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         JsonNode detail = data(get("/api/v1/runs/" + runId));
         assertThat(detail.path("attempts").size()).isEqualTo(1);
         assertThat(detail.path("attempts").get(0).path("leaseTokenHash").isMissingNode()).isTrue();
-        assertThat(detail.path("jobBatches").get(0).path("pending").asInt()).isEqualTo(1);
+        // V3 之后 Run 详情直接给"逐轮结论"，不再有 jobBatches 这层中间结构
+        assertThat(detail.path("jobBatches").isMissingNode()).isTrue();
+        JsonNode round = detail.path("evaluationRounds").get(0);
+        assertThat(round.path("round").asInt()).isEqualTo(1);
+        assertThat(round.path("items").size()).isEqualTo(1);
+        assertThat(round.path("items").get(0).path("evaluatorKey").asText()).isNotBlank();
+        assertThat(round.path("items").get(0).path("verdict").asText()).isEqualTo("PASS");
 
-        JsonNode jobs = data(get("/api/v1/runs/" + runId + "/evaluation-jobs"));
-        assertThat(jobs.path("batches").get(0).path("total").asInt()).isEqualTo(1);
-        assertThat(jobs.path("jobs").get(0).path("status").asText()).isEqualTo("PENDING");
-        assertThat(jobs.path("jobs").get(0).path("evaluatorKey").asText()).isNotBlank();
+        JsonNode rounds = data(get("/api/v1/runs/" + runId + "/evaluation-rounds"));
+        assertThat(rounds.size()).isEqualTo(1);
+        assertThat(rounds.get(0).asInt()).isEqualTo(1);
 
         JsonNode attempts = data(get("/api/v1/runs/" + runId + "/attempts"));
         assertThat(attempts.path("total").asInt()).isEqualTo(1);

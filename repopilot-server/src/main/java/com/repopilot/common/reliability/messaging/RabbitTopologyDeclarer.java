@@ -289,8 +289,6 @@ public class RabbitTopologyDeclarer {
         Map<String, List<String>> bindings = new LinkedHashMap<>();
         bindings.put(RabbitTopology.RUN_QUEUE,
                 List.of(RabbitTopology.RK_RUN_READY, RabbitTopology.RK_RUN_FINISHED));
-        bindings.put(RabbitTopology.EVALUATION_QUEUE,
-                List.of(RabbitTopology.RK_EVALUATION_READY));
         bindings.put(RabbitTopology.EXPERIMENT_QUEUE,
                 List.of(RabbitTopology.RK_EXPERIMENT_FINISHED));
         return bindings;

@@ -115,7 +115,7 @@ repopilot.rate-limit:
       paths:
         - /api/v1/experiments
         - /api/v1/experiments/*/start
-        - /api/v1/experiments/*/evaluation-batches
+        - /api/v1/experiments/*/reevaluations
       methods: [POST]
     api-bulk:
       capacity: 100000

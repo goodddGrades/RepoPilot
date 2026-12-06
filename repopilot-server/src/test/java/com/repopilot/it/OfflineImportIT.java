@@ -65,7 +65,7 @@ class OfflineImportIT extends AbstractOfflineIT {
     }
 
     @Test
-    void startShouldFreezeRunsAndCreatePendingJobsWithoutScores() {
+    void startShouldFreezeRunsAndLeaveThemAwaitingEvaluationWithoutScores() {
         Scenario scenario = seedPublished(2);
         String experimentId = createOfflineExperiment(scenario, "historical_a", 2);
         String artifactId = uploadLines(List.of(
@@ -80,21 +80,17 @@ class OfflineImportIT extends AbstractOfflineIT {
                 .as("启动应返回 202: %s", started.getBody()).isEqualTo(202);
         assertThat(data(started).path("status").asText()).isEqualTo("QUEUED");
 
+        // V3 不再派生"评测 Job"：两个已封口的 Run 直接处于"待评测"，
+        // 由同一条 run.ready 消息唤醒 Worker。批次与 Job 的存在性断言换成
+        // "Run 就位 + 没有任何结论被提前写出来"——后者才是这段要守的东西。
         assertThat(count("SELECT COUNT(*) FROM evaluation_runs WHERE experiment_id = ?"
-                + " AND status = 'EVALUATING'", experimentId)).isEqualTo(2);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_batches WHERE experiment_id = ?"
-                + " AND trigger_type = 'INITIAL' AND expected_job_count = 2", experimentId)).isEqualTo(1);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_batch_runs WHERE experiment_id = ?",
-                experimentId)).isEqualTo(2);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs j JOIN evaluation_batches b"
-                + " ON b.id = j.batch_id WHERE b.experiment_id = ? AND j.status = 'PENDING'",
-                experimentId)).isEqualTo(2);
+                + " AND status = 'EVALUATING' AND sealed_at IS NOT NULL", experimentId)).isEqualTo(2);
+        assertThat(count("SELECT COUNT(*) FROM evaluation_runs WHERE experiment_id = ?"
+                + " AND evaluation_plan_version_id IS NOT NULL AND eval_round = 1", experimentId))
+                .isEqualTo(2);
         // 关键：没有任何评分被写出来，也没有伪造执行尝试
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs j JOIN evaluation_batches b"
-                + " ON b.id = j.batch_id WHERE b.experiment_id = ?", experimentId)).isEqualTo(2);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_results r JOIN evaluation_jobs j"
-                + " ON j.id = r.job_id JOIN evaluation_batches b ON b.id = j.batch_id"
-                + " WHERE b.experiment_id = ?", experimentId)).isZero();
+        assertThat(count("SELECT COUNT(*) FROM evaluation_results r JOIN evaluation_runs u"
+                + " ON u.id = r.run_id WHERE u.experiment_id = ?", experimentId)).isZero();
         assertThat(count("SELECT COUNT(*) FROM run_attempts a JOIN evaluation_runs r"
                 + " ON r.id = a.run_id WHERE r.experiment_id = ?", experimentId)).isZero();
     }

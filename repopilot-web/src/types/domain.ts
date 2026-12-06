@@ -163,8 +163,6 @@ export type TaskOutcome = 'UNKNOWN' | 'SUCCESS' | 'FAILURE' | 'NOT_APPLICABLE'
 
 export type AttemptStatus = 'RUNNING' | 'COMPLETED' | 'FAILED' | 'TIMED_OUT' | 'CANCELLED'
 
-export type JobStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'SKIPPED'
-
 export interface ExperimentTargetView {
   id: string
   targetKey: string
@@ -227,62 +225,46 @@ export interface AttemptView {
   createdAt: string
 }
 
-export interface JobBatchSummary {
-  batchId: string
-  batchNo: number
-  planVersionId: string
-  total: number
-  pending: number
-  running: number
-  completed: number
-  failed: number
-  skipped: number
-}
-
 export type Verdict = 'PASS' | 'FAIL' | 'INDETERMINATE' | 'NOT_APPLICABLE'
 export type GeneratedBy = 'RULE' | 'TEST' | 'LLM' | 'MOCK'
 
-export interface JobResultView {
-  id: string
-  jobAttemptId: string
-  verdict: Verdict
-  /** 0~1 的归一分；缺失表示该算子不打分（如 INDETERMINATE/NOT_APPLICABLE） */
-  score?: number
-  reason?: string
-  evidence?: unknown
-  result?: unknown
-  generatedBy: GeneratedBy
-  createdAt: string
-}
-
-export interface JobAttemptView {
-  id: string
-  attemptNo: number
-  workerId: string
-  status: AttemptStatus
-  startedAt?: string
-  finishedAt?: string
-  errorCode?: string
-  errorMessage?: string
-}
-
-export interface JobView {
-  id: string
-  batchId: string
-  batchNo: number
+/**
+ * 一个方案项在某一轮里的结论。
+ *
+ * `verdict` 缺省表示**该轮没有这一项的结论**（例如重评失败、可选方案项被跳过），
+ * 不是"未通过"，`score` 缺省也不是 0 分。页面必须把两者区分开。
+ *
+ * 服务端会列出该轮方案里的**全部**方案项，缺结论的项也在其中——缺项本身是要看见的事实。
+ * 因此 `generatedBy` / `createdAt` 在缺结论时为 null。
+ */
+export interface EvaluationItemView {
+  planItemId: string
   evaluatorKey: string
   evaluatorVersion: number
   evaluatorType: string
   executionOrder: number
   required: boolean
-  status: JobStatus
-  attemptCount: number
-  errorCode?: string
-  errorMessage?: string
-  startedAt?: string
-  finishedAt?: string
-  result?: JobResultView
-  attempts: JobAttemptView[]
+  verdict?: Verdict
+  /** 0~1 的归一分；缺失表示该算子不参与打分（如 INDETERMINATE / NOT_APPLICABLE） */
+  score?: number
+  reason?: string
+  evidence?: unknown
+  result?: unknown
+  generatedBy?: GeneratedBy
+  createdAt?: string
+}
+
+/**
+ * 一个评测轮次。
+ *
+ * 轮次是 V3 保留「重评」的方式：同一 Run 被重打分两次就有两个轮次，历史轮次不被覆盖。
+ * `planVersionId` 取该轮结论自己记录的快照——重评换过方案时，只有这样才能说清
+ * "旧轮是按老方案算的"。
+ */
+export interface EvaluationRoundView {
+  round: number
+  planVersionId?: string
+  items: EvaluationItemView[]
 }
 
 export interface RunDetail {
@@ -296,13 +278,8 @@ export interface RunDetail {
   observationMetadata?: unknown
   traceEventCount: number
   attempts: AttemptView[]
-  jobBatches: JobBatchSummary[]
-  jobs: JobView[]
-}
-
-export interface RunJobSummary {
-  batches: JobBatchSummary[]
-  jobs: JobView[]
+  /** 按轮次升序；没有任何结论时为空数组，不代表"评测通过" */
+  evaluationRounds: EvaluationRoundView[]
 }
 
 /** 导入批次状态；OFFLINE_RUNS 允许 PARTIAL_FAILED，DATASET_CASES 只有 COMPLETED/FAILED。 */
@@ -383,45 +360,19 @@ export interface TraceEventPage {
   scope: TraceEventScope
 }
 
-/** 评测批次状态；INITIAL 批次随实验启动创建，REEVALUATION/MANUAL 走批次接口。 */
-export type EvaluationBatchStatus =
-  | 'PENDING'
-  | 'RUNNING'
-  | 'COMPLETED'
-  | 'PARTIAL_FAILED'
-  | 'FAILED'
-  | 'CANCELLED'
-
-export interface EvaluationJobCounts {
-  total: number
-  pending: number
-  running: number
-  completed: number
-  failed: number
-  skipped: number
-}
-
-export interface EvaluationBatchView {
-  id: string
+/**
+ * 一次重评的回执。
+ *
+ * 重评不再"新建批次"，而是把选中的 Run 推进到下一轮：
+ * `evalRound` 是本次开出的轮次，`runCount` 是真正被推进的 Run 数——
+ * 解析之后被别的请求抢先重评的 Run 不会计入，因此 `runCount` 可能小于
+ * 请求里的 `runIds` 数量。
+ */
+export interface ReevaluationView {
   experimentId: string
-  evaluationPlanVersionId: string
-  batchNo: number
-  /** INITIAL 只能由实验启动事务创建，接口只接受 REEVALUATION / MANUAL */
-  triggerType: string
-  parentBatchId?: string
-  status: EvaluationBatchStatus
-  expectedJobCount: number
+  evalRound: number
   runCount: number
-  jobs: EvaluationJobCounts
-  selection?: unknown
+  planVersionId: string
+  sampleRunIds: string[]
   createdAt: string
-  startedAt?: string
-  finishedAt?: string
-}
-
-export interface EvaluationBatchPage {
-  items: EvaluationBatchView[]
-  total: number
-  limit: number
-  offset: number
 }

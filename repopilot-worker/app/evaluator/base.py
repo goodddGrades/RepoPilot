@@ -30,8 +30,19 @@ class TraceRef:
 
 @dataclass(frozen=True)
 class EvaluationInput:
-    job_id: str
-    batch_id: str
+    """一次算子执行的输入。
+
+    **V3 的字段变化**：``job_id`` / ``batch_id`` 随 ``evaluation_jobs`` 一起删除。
+    一题一任务之后，一份结论的定位键是 ``(run, 方案项, 轮次)``，因此这里换成
+    ``plan_item_id`` 与 ``eval_round``——它们才是"我在算哪一项、算的是第几轮"。
+
+    ``required`` 与 ``execution_order`` 仍然有意义：它们描述的是**方案**，不是任务。
+    方案在执行前就冻结了，算子需要知道自己是不是必需项（可选算子可以在样本不适用时
+    返回 NOT_APPLICABLE 而不是被判成技术失败）。
+    """
+
+    plan_item_id: str
+    eval_round: int
     execution_order: int
     required: bool
     run_id: str

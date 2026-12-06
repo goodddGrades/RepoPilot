@@ -69,8 +69,8 @@ class ExecutionConcurrencyIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("并发重复完成：两方都拿到成功回执，Job 只有一套")
-    void concurrentDuplicateCompleteShouldCreateOnlyOneJobSet() throws Exception {
+    @DisplayName("并发重复完成：两方都拿到成功回执，结论只有一套")
+    void concurrentDuplicateCompleteShouldCreateOnlyOneResultSet() throws Exception {
         Scenario scenario = seedPublished(1);
         String experimentId = createExperiment(scenario, 1, 1);
         start(experimentId, "start-" + scenario.suffix());
@@ -80,20 +80,20 @@ class ExecutionConcurrencyIT extends AbstractExecutionIT {
         String runId = task.path("runId").asText();
         String token = task.path("leaseToken").asText();
         List<String> eventIds = appendEvents(attemptId, token, sampleEvents());
+        List<Eval> evals = passAll(task);
 
         List<ResponseEntity<String>> responses = fire(2, () ->
-                complete(attemptId, token, "SUCCESS",
-                        objectMapper.createObjectNode().put("answer", "42"), eventIds));
+                completeRunWith(attemptId, token, "SUCCESS", "{\"answer\":\"42\"}", eventIds, evals));
 
         assertThat(responses).allSatisfy(r -> assertThat(r.getStatusCode().value()).isEqualTo(200));
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs WHERE run_id = ?", runId)).isEqualTo(1);
+        // 一方封口、一方走幂等重放：结论集合必须与"只提交一次"完全相同
+        assertThat(resultCount(runId, 1)).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isEqualTo(1);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_batches WHERE experiment_id = ?", experimentId))
-                .isEqualTo(1);
+        assertThat(runStatus(runId)).isEqualTo("COMPLETED");
     }
 
     @Test
-    @DisplayName("取消与完成竞争：不复活为成功，Job 不会留在 PENDING")
+    @DisplayName("取消与完成竞争：不复活为成功，不留下半套结论")
     void cancelRacingWithCompleteShouldNotResurrectRun() throws Exception {
         Scenario scenario = seedPublished(1);
         String experimentId = createExperiment(scenario, 1, 1);
@@ -104,14 +104,15 @@ class ExecutionConcurrencyIT extends AbstractExecutionIT {
         String runId = task.path("runId").asText();
         String token = task.path("leaseToken").asText();
         List<String> eventIds = appendEvents(attemptId, token, sampleEvents());
+        List<Eval> evals = passAll(task);
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         CountDownLatch go = new CountDownLatch(1);
         try {
             Future<ResponseEntity<String>> completeFuture = pool.submit(() -> {
                 go.await();
-                return complete(attemptId, token, "SUCCESS",
-                        objectMapper.createObjectNode().put("answer", "42"), eventIds);
+                return completeRunWith(attemptId, token, "SUCCESS", "{\"answer\":\"42\"}",
+                        eventIds, evals);
             });
             Future<ResponseEntity<String>> cancelFuture = pool.submit(() -> {
                 go.await();
@@ -121,19 +122,32 @@ class ExecutionConcurrencyIT extends AbstractExecutionIT {
             go.countDown();
             ResponseEntity<String> completed = completeFuture.get(30, TimeUnit.SECONDS);
             ResponseEntity<String> cancelled = cancelFuture.get(30, TimeUnit.SECONDS);
-
-            assertThat(cancelled.getStatusCode().value()).isEqualTo(202);
+            // 两种交错都合法，但不能出现"两个都成功却互相矛盾"的结果
+            assertThat(cancelled.getStatusCode().value()).isIn(202, 409);
             assertThat(completed.getStatusCode().value()).isIn(200, 409);
         } finally {
             pool.shutdownNow();
         }
 
-        assertThat(jdbc.queryForObject("SELECT status FROM experiments WHERE id = ?", String.class,
-                experimentId)).isEqualTo("CANCELLED");
-        assertThat(jdbc.queryForObject("SELECT status FROM evaluation_runs WHERE id = ?", String.class, runId))
-                .isEqualTo("CANCELLED");
-        assertThat(count("SELECT COUNT(*) FROM evaluation_jobs WHERE run_id = ? AND status = 'PENDING'", runId))
-                .isZero();
+        // 不变量：要么取消先赢（Run 取消、没有结论），要么完成先赢
+        // （Run 完成评测、恰好一套结论）。**不允许**出现"Run 已取消却有结论"的半套状态——
+        // 结论写入与 Run 收口在同一个事务里，取消影响 0 行时整事务回滚。
+        String runStatus = jdbc.queryForObject("SELECT status FROM evaluation_runs WHERE id = ?",
+                String.class, runId);
+        String experimentStatus = jdbc.queryForObject("SELECT status FROM experiments WHERE id = ?",
+                String.class, experimentId);
+        assertThat(runStatus).isIn("CANCELLED", "COMPLETED");
+        if ("CANCELLED".equals(runStatus)) {
+            assertThat(resultCount(runId)).isZero();
+            assertThat(experimentStatus).isEqualTo("CANCELLED");
+        } else {
+            assertThat(resultCount(runId, 1)).isEqualTo(1);
+            // 完成先赢 → COMPLETED。取消先赢、但最后一条 Run 在取消生效前就已提交封口时，
+            // 实验留在 CANCELLED：取消表达的是"不要再派发新工作"，它不擦除已经提交的执行事实
+            // （擦除会把一次真实发生过的执行从历史里抹掉）。两种结局都自洽，
+            // 唯一不允许的是停在 RUNNING —— 那才是真的漏了收口。
+            assertThat(experimentStatus).isIn("COMPLETED", "CANCELLED");
+        }
     }
 
     private List<ResponseEntity<String>> fire(int threads, Callable<ResponseEntity<String>> task)

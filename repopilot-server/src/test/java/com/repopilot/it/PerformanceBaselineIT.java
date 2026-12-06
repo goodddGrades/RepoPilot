@@ -12,7 +12,6 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 
-import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -92,19 +91,20 @@ class PerformanceBaselineIT extends AbstractExecutionIT {
                         + " 样本 × repeat " + repeatCount + "）+ 初始批次 + Run 登记 + Outbox 事件"));
         assertThat(expectedRuns).as("槽位数必须与样本数×重复数一致").isEqualTo(caseCount * repeatCount);
 
-        // ---- 阶段 2：并发执行（Mock 零延迟 → 全部是平台开销）
+        // ---- 阶段 2：并发执行 + 评测（Mock 零延迟 → 全部是平台开销）
+        //
+        // V3 之前这里有两段：先并发跑完 Run，再让第二个 Worker 并发领评测 Job。
+        // 任务合并之后"谁来评测"这个调度维度没有了，因此不再有一段独立的
+        // concurrentEvaluation 墙钟时间——**不是把这段省略了**，而是它已经不存在：
+        // 结论与执行结果在同一次 /complete 里落库。为了让"写结论要多少钱"这个数字
+        // 不跟着消失，样本拆成 run.execute（事件上传）与 run.complete（封口 + 结论落库）。
         long t1 = nano();
-        int executed = drainConcurrently(experimentId, CONCURRENCY);
+        Drain drain = drainConcurrently(experimentId, CONCURRENCY);
         long execMillis = (nano() - t1) / 1_000_000;
         phases.add(new Phase("concurrentExecution", execMillis,
-                executed + " 个 Run，Worker 并发 " + CONCURRENCY
-                        + "；含领取/心跳/事件上传/封口/Job 创建"));
-
-        // ---- 阶段 3：并发评测
-        long t2 = nano();
-        int evaluated = evaluateConcurrently(experimentId, CONCURRENCY);
-        phases.add(new Phase("concurrentEvaluation", (nano() - t2) / 1_000_000,
-                evaluated + " 个 Job 走完算子并落结果"));
+                drain.completedRuns() + " 个 Run，Worker 并发 " + CONCURRENCY
+                        + "；含领取/事件上传/封口/结论落库（" + drain.writtenEvaluations()
+                        + " 条结论，一题一任务）"));
 
         // ---- 阶段 4：事件写入吞吐
         long t3 = nano();
@@ -118,29 +118,29 @@ class PerformanceBaselineIT extends AbstractExecutionIT {
                 String.class, experimentId);
         tracePageBench(probeRun, EVENTS_PER_RUN);
 
-        // ---- 阶段 6：报告聚合（跨模块只读门面取数）
+        // ---- 阶段 3：报告聚合（跨模块只读门面取数）
         long t4 = nano();
         ReportDtos.ExperimentReport report =
-                reports.report(experimentId, null, "INITIAL", null, null, "REVIEWED");
+                reports.report(experimentId, null, null, null, "REVIEWED");
         phases.add(new Phase("reportAggregation", (nano() - t4) / 1_000_000,
                 "Target " + report.targets().size() + " 个，门禁 "
                         + report.gate().verdict()));
 
-        // ---- 阶段 7：报告聚合预热后复测（区分冷/热缓存）
+        // ---- 阶段 4：报告聚合预热后复测（区分冷/热缓存）
         long t5 = nano();
-        reports.report(experimentId, null, "INITIAL", null, null, "REVIEWED");
+        reports.report(experimentId, null, null, null, "REVIEWED");
         long warm = (nano() - t5) / 1_000_000;
         phases.add(new Phase("reportAggregationWarm", warm, "同一实验第二次聚合"));
 
-        // ---- 阶段 8：Run 列表分页
+        // ---- 阶段 5：Run 列表分页
         runListBench(experimentId);
 
         writeResult("baseline", experimentId, phases, Map.of(
                 "runs", (long) RUN_COUNT,
                 "eventsPerRun", (long) EVENTS_PER_RUN,
                 "concurrency", (long) CONCURRENCY,
-                "executedRuns", (long) executed,
-                "evaluatedJobs", (long) evaluated));
+                "executedRuns", (long) drain.completedRuns(),
+                "evaluationsWritten", (long) drain.writtenEvaluations()));
 
         // 正确性与性能无关：压测跑完系统必须仍然自洽
         assertThat(report.targets()).as("压测后报告必须能聚合出 Target 指标").isNotEmpty();
@@ -152,10 +152,20 @@ class PerformanceBaselineIT extends AbstractExecutionIT {
 
     // ================================================================== 并发执行
 
-    /** 多 Worker 并发领取直到实验全部 Run 终态，返回完成数。 */
-    private int drainConcurrently(String experimentId, int concurrency) throws Exception {
+    /** 并发执行的产出：跑完的 Run 数与随之落库的结论条数。 */
+    private record Drain(int completedRuns, int writtenEvaluations) {
+    }
+
+    /**
+     * 多 Worker 并发领取直到实验全部 Run 终态。
+     *
+     * <p>V3 里"执行"与"评测"是同一次交回，所以这里顺带统计了结论条数——
+     * 它让"评测成本去哪儿了"这个数字仍然可见，而不是跟着独立阶段一起消失。
+     */
+    private Drain drainConcurrently(String experimentId, int concurrency) throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(concurrency);
         AtomicLong completed = new AtomicLong();
+        AtomicLong evaluations = new AtomicLong();
         try {
             List<Future<?>> futures = new ArrayList<>();
             for (int w = 0; w < concurrency; w++) {
@@ -179,8 +189,11 @@ class PerformanceBaselineIT extends AbstractExecutionIT {
                                 continue;
                             }
                             long started = nano();
-                            executeOneRun(task);
+                            int written = executeOneRun(task);
+                            // 封口与结论落库在同一个事务里，因此这段墙钟时间
+                            // 就是"V3 之后一次交回"的真实成本
                             sample("run.execute", nano() - started);
+                            evaluations.addAndGet(written);
                             completed.incrementAndGet();
                             progressed = true;
                         }
@@ -197,73 +210,29 @@ class PerformanceBaselineIT extends AbstractExecutionIT {
         } finally {
             pool.shutdownNow();
         }
-        return completed.intValue();
+        return new Drain(completed.intValue(), evaluations.intValue());
     }
 
-    /** 一个 Run 的完整执行：事件上传 + 封口。 */
-    private void executeOneRun(JsonNode task) {
+    /**
+     * 一个 Run 的完整执行：事件上传 → 一次交回执行结果 + 结论。
+     *
+     * <p>结论按任务下发的方案项逐个生成（{@code passAll}），
+     * 与真实 Worker 走完全相同的路径：服务端会校验"必需方案项不能缺"、
+     * "结论来源与算子类型一致"。少交一条会被 400 拒掉，压测也就不会在
+     * "协议没写完整"的前提下量出一个偏低的数字。
+     *
+     * @return 本次写入的结论条数
+     */
+    private int executeOneRun(JsonNode task) {
         String attemptId = task.path("attemptId").asText();
         String token = task.path("leaseToken").asText();
         List<Map<String, Object>> events = bulkEvents(EVENTS_PER_RUN);
         List<String> acceptedIds = appendEvents(attemptId, token, events);
-        ResponseEntity<String> done = completeRun(attemptId, token, "SUCCESS",
-                "{\"mock\":true,\"benchmark\":true}", acceptedIds);
+        ResponseEntity<String> done = completeRunWith(attemptId, token, "SUCCESS",
+                "{\"mock\":true,\"benchmark\":true}", acceptedIds, passAll(task));
         assertThat(done.getStatusCode().value())
                 .as("Run 封口应成功: %s", done.getBody()).isEqualTo(200);
-    }
-
-    // ================================================================== 并发评测
-
-    private int evaluateConcurrently(String experimentId, int concurrency) throws Exception {
-        // 评测 Job 需要 EVAL 能力声明；不带这个能力 claim 只会返回 Run。
-        // 从本实验的 INITIAL 批次反查方案版本 → 方案项 → 算子定义，
-        // 不硬编码算子 key：换方案时压测不用改代码。
-        // 注意列名：方案项表是 plan_version_id（不是 evaluation_plan_version_id）。
-        String evaluatorDefId = jdbc.queryForObject(
-                "SELECT i.evaluator_definition_id FROM evaluation_plan_items i"
-                        + " JOIN evaluation_plan_versions pv ON pv.id = i.plan_version_id"
-                        + " JOIN evaluation_batches b ON b.evaluation_plan_version_id = pv.id"
-                        + " WHERE b.experiment_id = ? AND b.trigger_type = 'INITIAL'"
-                        + " LIMIT 1",
-                String.class, experimentId);
-        // 注意列名：算子定义表是 evaluator_key（不是 key）。
-        String key = jdbc.queryForObject(
-                "SELECT evaluator_key FROM evaluator_definitions WHERE id = ?",
-                String.class, evaluatorDefId);
-        ExecutorService pool = Executors.newFixedThreadPool(concurrency);
-        AtomicLong done = new AtomicLong();
-        try {
-            List<Future<?>> futures = new ArrayList<>();
-            for (int w = 0; w < concurrency; w++) {
-                final String wid = workerId("perf-eval-" + w);
-                futures.add(pool.submit((Callable<Void>) () -> {
-                    for (int round = 0; round < 500; round++) {
-                        List<JsonNode> tasks = claimAs(wid, "EVAL:" + key);
-                        if (tasks.isEmpty()) {
-                            return null;
-                        }
-                        for (JsonNode task : tasks) {
-                            long started = nano();
-                            String attemptId = task.path("attemptId").asText();
-                            String token = task.path("leaseToken").asText();
-                            // 证据只引用本次 Attempt，不跨 Run：跨 Attempt 证据会被服务端拒绝
-                            jobComplete(attemptId, token, "PASS", new BigDecimal("1.00"),
-                                    "压测基线：固定通过",
-                                    "[]", "{\"mock\":true,\"benchmark\":true}", "RULE");
-                            sample("job.evaluate", nano() - started);
-                            done.incrementAndGet();
-                        }
-                    }
-                    return null;
-                }));
-            }
-            for (Future<?> f : futures) {
-                f.get(10, java.util.concurrent.TimeUnit.MINUTES);
-            }
-        } finally {
-            pool.shutdownNow();
-        }
-        return done.intValue();
+        return data(done).path("evaluationCount").asInt();
     }
 
     // ================================================================== 事件与查询基准

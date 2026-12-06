@@ -15,8 +15,9 @@ import java.util.Set;
  * 未经验证的命令。启动时直接拒绝，比"先跑起来再说"诚实。
  *
  * <p>能力字符串格式遵循 API 契约：{@code RUN:MOCK}、{@code EVAL:<evaluatorKey>}。
- * TASK-004 只消费 {@code RUN:*}；TASK-007 起 {@code EVAL:*} 由
- * {@link com.repopilot.modules.evaluation.service.EvaluationClaimService} 消费。
+ * V3 之后 {@code RUN:*} 是唯一影响任务领取的能力——评测与执行合成一个任务，
+ * 评测能力不再筛选队列。{@code EVAL:*} 仍被解析并记录（旧 Worker 仍会声明），
+ * 但不再决定"领不领得到任务"。
  */
 @Component
 public class RunnerRegistry {

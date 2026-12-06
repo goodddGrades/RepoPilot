@@ -11,6 +11,11 @@ import java.time.Instant;
  *
  * <p>刻意不使用 Mapper：如果夹具本身依赖被测的持久化代码，Mapper 写错时夹具也会一起错，
  * 测试就失去意义。原生 SQL 只依赖真实表结构，能独立地证明约束行为。
+ *
+ * <p><b>V3 之后夹具里没有"批次"与"评测 Job"</b>：那两张表连同它们的派生逻辑一起消失，
+ * 一题一任务意味着一个 Run 就是 One and Only 的调度单元。需要"同一 Run 第二个结论"时，
+ * 造的是 {@code evaluation_results} 里 {@code eval_round = 2} 的行，
+ * 而不是一个指向新批次的 Job。
  */
 public final class Fixtures {
 
@@ -18,7 +23,7 @@ public final class Fixtures {
     public record Graph(String agentId, String agentVersionId, String datasetId, String datasetVersionId,
                         String caseId, String evaluatorId, String planId, String planVersionId,
                         String planItemId, String experimentId, String targetId, String runId,
-                        String attemptId, String batchId) {
+                        String attemptId) {
     }
 
     private final JdbcTemplate jdbc;
@@ -119,12 +124,23 @@ public final class Fixtures {
         return id;
     }
 
-    public String run(String experimentId, String targetId, String caseId, String mode, int repeatIndex) {
+    /**
+     * 一个 Run。
+     *
+     * <p>{@code evaluation_plan_version_id} 与 {@code eval_round} 在 V10 之后都是 NOT NULL：
+     * 前者是"这个 Run 按哪版方案评"的快照，后者是"第几轮"。
+     * 方案版本从这里读而不是从实验读，是为了让检查约束的用例能造出
+     * "Run 的方案版本与实验当前版本不同"这种重评后的真实形态。
+     */
+    public String run(String experimentId, String targetId, String caseId, String planVersionId,
+                      String mode, int repeatIndex) {
         String id = Ulid.newId();
         insert("INSERT INTO evaluation_runs (id, experiment_id, experiment_target_id, dataset_case_id,"
-                        + " repeat_index, mode, status, task_outcome, observation_metadata_json,"
-                        + " attempt_count, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                id, experimentId, targetId, caseId, repeatIndex, mode, "PENDING", "UNKNOWN", "{}", 0, now, now);
+                        + " evaluation_plan_version_id, eval_round, repeat_index, mode, status, task_outcome,"
+                        + " observation_metadata_json, attempt_count, created_at, updated_at)"
+                        + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                id, experimentId, targetId, caseId, planVersionId, 1, repeatIndex, mode, "PENDING",
+                "UNKNOWN", "{}", 0, now, now);
         return id;
     }
 
@@ -138,36 +154,25 @@ public final class Fixtures {
         return attemptId;
     }
 
-    public String batch(String experimentId, String planVersionId, int batchNo, String triggerType,
-                        String parentBatchId) {
+    /**
+     * 一条评测结论。
+     *
+     * <p>定位键是 {@code (run_id, evaluation_plan_item_id, eval_round)}——V3 用它取代了
+     * 旧的 {@code job_id} 唯一键。{@code eval_round} 传不同值就能造出"同一 Run 第 2 轮"，
+     * 这正是重评在数据层的样子。
+     */
+    public String evaluationResult(String runId, String planItemId, String planVersionId, int evalRound,
+                                   String verdict, String score, String generatedBy) {
         String id = Ulid.newId();
-        insert("INSERT INTO evaluation_batches (id, experiment_id, evaluation_plan_version_id, batch_no,"
-                        + " trigger_type, parent_batch_id, selection_json, status, expected_job_count,"
-                        + " created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                id, experimentId, planVersionId, batchNo, triggerType, parentBatchId, "{\"runIds\":[]}",
-                "PENDING", 0L, "it", now, now);
-        return id;
-    }
-
-    public void batchRun(String batchId, String runId, String experimentId) {
-        insert("INSERT INTO evaluation_batch_runs (batch_id, run_id, experiment_id, created_at)"
-                + " VALUES (?,?,?,?)", batchId, runId, experimentId, now);
-    }
-
-    public String job(String runId, String batchId, String planVersionId, String planItemId) {
-        String id = Ulid.newId();
-        insert("INSERT INTO evaluation_jobs (id, run_id, batch_id, evaluation_plan_version_id,"
-                        + " evaluation_plan_item_id, status, attempt_count, input_hash,"
-                        + " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                id, runId, batchId, planVersionId, planItemId, "PENDING", 0, "0".repeat(64), now, now);
+        insert("INSERT INTO evaluation_results (id, run_id, evaluation_plan_item_id, eval_round,"
+                        + " evaluation_plan_version_id, verdict, score, result_json, generated_by, created_at)"
+                        + " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                id, runId, planItemId, evalRound, planVersionId, verdict, score, "{}", generatedBy, now);
         return id;
     }
 
     /**
-     * 最小在线实验图：一个 Agent/数据集/方案两版，一个 Run 及其 Attempt，一个 INITIAL 批次。
-     *
-     * <p>两版方案是刻意的：重评测试需要"同一 Run 用另一个方案版本再评一次"，
-     * 而批次与 Job 的方案版本必须一致，因此第二版由调用方通过 {@link #secondPlanVersion} 创建。
+     * 最小在线实验图：一个 Agent/数据集/方案，一个 Run 及其 Attempt。
      */
     public Graph seed() {
         String agentId = agent("agent-" + Ulid.newId().substring(20));
@@ -182,15 +187,13 @@ public final class Fixtures {
         String experimentId = experiment("exp-" + Ulid.newId().substring(20), "ONLINE",
                 datasetVersionId, planVersionId);
         String targetId = target(experimentId, "target-a", agentVersionId, 1);
-        String runId = run(experimentId, targetId, caseId, "ONLINE", 1);
+        String runId = run(experimentId, targetId, caseId, planVersionId, "ONLINE", 1);
         String attemptId = runAttempt(runId, Ulid.newId(), 1);
-        String batchId = batch(experimentId, planVersionId, 1, "INITIAL", null);
-        batchRun(batchId, runId, experimentId);
         return new Graph(agentId, agentVersionId, datasetId, datasetVersionId, caseId, evaluatorId,
-                planId, planVersionId, planItemId, experimentId, targetId, runId, attemptId, batchId);
+                planId, planVersionId, planItemId, experimentId, targetId, runId, attemptId);
     }
 
-    /** 同方案的第二个已发布版本，用于"换算子版本重评必须新建批次"。 */
+    /** 同方案的第二个已发布版本，用于"同一 Run 用另一版方案重评必须另起一轮"。 */
     public String secondPlanVersion(String planId, int version) {
         return planVersion(planId, version);
     }

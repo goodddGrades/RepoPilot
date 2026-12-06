@@ -22,9 +22,8 @@ import com.repopilot.modules.agent.entity.AgentVersion;
 import com.repopilot.modules.agent.service.AgentVersionService;
 import com.repopilot.modules.dataset.entity.DatasetCase;
 import com.repopilot.modules.dataset.service.DatasetVersionService;
-import com.repopilot.modules.evaluation.entity.EvaluationBatch;
-import com.repopilot.modules.evaluation.service.EvaluationBatchService;
-import com.repopilot.modules.evaluation.service.EvaluationJobService;
+import com.repopilot.modules.evaluation.service.EvaluationInputService;
+import com.repopilot.modules.evaluation.service.EvaluationResultWriter;
 import com.repopilot.modules.experiment.dto.WorkerDtos;
 import com.repopilot.modules.experiment.entity.Experiment;
 import com.repopilot.modules.experiment.entity.ExperimentTarget;
@@ -83,6 +82,15 @@ public class WorkService {
     /** 候选窗口 = maxTasks × 该系数：并发领取时给"被别人抢先"留出替换空间。 */
     private static final int CLAIM_CANDIDATE_FACTOR = 5;
     private static final int CLAIM_CANDIDATE_LIMIT = 200;
+    /**
+     * 纯评测任务额外的重试预算（叠加在 {@code max-attempts-per-run} 之上）。
+     *
+     * <p>为什么不共用一份预算：一个 Run 可能执行阶段就用掉了全部重试才成功，
+     * 若评测与执行共用，最需要重评的那些 Run 反而一次都重评不了。
+     * 也不设成无限：评测任务反复失败（例如 Judge 服务长期不可用）时，
+     * 没有上限会让它永远在"领走—失败—再领"之间循环，把队列占满。
+     */
+    private static final int MAX_EVALUATION_ATTEMPTS = 3;
 
     private final RunStore runStore;
     private final ExperimentMapper experimentMapper;
@@ -91,10 +99,8 @@ public class WorkService {
     private final ExperimentAggregationService aggregation;
     private final AgentVersionService agentVersionService;
     private final DatasetVersionService datasetVersionService;
-    private final EvaluationBatchService batchService;
-    private final EvaluationJobService jobService;
-    private final com.repopilot.modules.evaluation.service.EvaluationClaimService evaluationClaimService;
-    private final com.repopilot.modules.evaluation.service.JobAttemptService jobAttemptService;
+    private final EvaluationInputService evaluationInputService;
+    private final EvaluationResultWriter evaluationResultWriter;
     private final RunnerRegistry runnerRegistry;
     private final ArtifactStorage storage;
     private final WorkerProperties props;
@@ -108,10 +114,8 @@ public class WorkService {
                        ExperimentAggregationService aggregation,
                        AgentVersionService agentVersionService,
                        DatasetVersionService datasetVersionService,
-                       EvaluationBatchService batchService,
-                       EvaluationJobService jobService,
-                       com.repopilot.modules.evaluation.service.EvaluationClaimService evaluationClaimService,
-                       com.repopilot.modules.evaluation.service.JobAttemptService jobAttemptService,
+                       EvaluationInputService evaluationInputService,
+                       EvaluationResultWriter evaluationResultWriter,
                        RunnerRegistry runnerRegistry,
                        ArtifactStorage storage,
                        WorkerProperties props,
@@ -125,10 +129,8 @@ public class WorkService {
         this.aggregation = aggregation;
         this.agentVersionService = agentVersionService;
         this.datasetVersionService = datasetVersionService;
-        this.batchService = batchService;
-        this.jobService = jobService;
-        this.evaluationClaimService = evaluationClaimService;
-        this.jobAttemptService = jobAttemptService;
+        this.evaluationInputService = evaluationInputService;
+        this.evaluationResultWriter = evaluationResultWriter;
         this.runnerRegistry = runnerRegistry;
         this.storage = storage;
         this.props = props;
@@ -144,12 +146,11 @@ public class WorkService {
         if (!props.allowedWorkerIds().isEmpty() && !props.allowedWorkerIds().contains(workerId)) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "workerId 不在允许列表内: " + workerId);
         }
-        // 能力分两类：RUN:* 领执行任务，EVAL:* 领评测 Job。拼错的 EVAL key 在这里就 400，
-        // 不等到"Worker 一直空闲"才发现。
+        // 能力只描述"能跑哪些 Runner"。V3 不再有评测 Job，EVAL:* 能力键随队列一起消失；
+        // 拼错的键仍在这里 400，不等到"Worker 一直空闲"才发现。
         com.repopilot.common.registry.WorkerCapabilities capabilities =
                 com.repopilot.common.registry.WorkerCapabilities.parse(request.capabilities());
         List<com.repopilot.common.state.RunnerType> runnerTypes = capabilities.runners();
-        List<String> evaluatorKeys = evaluationClaimService.requireSupportedKeys(capabilities.evaluatorKeys());
         int maxTasks = request.maxTasks() == null ? 1 : request.maxTasks();
         if (maxTasks < 1 || maxTasks > props.maxTasksLimit()) {
             throw BusinessException.field("maxTasks", "maxTasks 必须在 1~" + props.maxTasksLimit() + " 之间");
@@ -191,11 +192,6 @@ public class WorkService {
             for (String experimentId : startedExperiments) {
                 experimentMapper.markRunning(experimentId, now);
             }
-            // 剩余名额给评测任务：两类任务共用一次领取，避免"只跑 Agent 的 Worker"占满队列
-            if (!evaluatorKeys.isEmpty() && items.size() < maxTasks) {
-                items.addAll(evaluationClaimService.claim(workerId, evaluatorKeys,
-                        maxTasks - items.size(), now));
-            }
             return items;
         }));
         if (tasks != null && !tasks.isEmpty()) {
@@ -214,6 +210,9 @@ public class WorkService {
      * Attempt 语义，区别只在于候选怎么来——这也是重构想要的效果：
      * <b>消息只是触发器，谁能执行仍由数据库的条件更新裁决。</b>
      *
+     * <p>V3 之后只有一种任务：一个 Run。离线导入与重评的 Run 同样走这里，
+     * 区别体现在下发的 {@code input.phase}，而不是另一条队列或另一个 {@code kind}。
+     *
      * <p>失败统一抛 {@link ErrorCode#NOT_CLAIMABLE}（409）：已被别人领走、
      * 状态或退避未就绪、能力不匹配、重试预算耗尽，对消费者是同一种处置——ACK 丢弃，
      * 任务留在库里等下一轮巡逻重投。
@@ -226,23 +225,20 @@ public class WorkService {
         if (request.id() == null || request.id().isBlank()) {
             throw BusinessException.field("id", "id 不能为空");
         }
+        // kind 只为向后兼容保留：旧 Worker 仍在请求体里带 kind=RUN。
+        // 传 EVALUATION 会被明确拒绝而不是静默忽略——静默忽略会让一个还在跑旧协议的
+        // Worker 看起来"领到了任务"，然后拿着错误的 id 去调评测接口。
         String kind = request.kind() == null ? "" : request.kind().trim().toUpperCase();
+        if (!kind.isEmpty() && !"RUN".equals(kind)) {
+            throw BusinessException.field("kind",
+                    "V3 只有 RUN 一种任务，kind 必须是 RUN 或省略: " + request.kind());
+        }
         com.repopilot.common.registry.WorkerCapabilities capabilities =
                 com.repopilot.common.registry.WorkerCapabilities.parse(request.capabilities());
         Instant now = Instant.now();
 
         try {
-            return switch (kind) {
-                case "RUN" -> claimRunById(workerId, request.id(), capabilities.runners(), now);
-                // 死锁重试与批量领取同源：多个 Worker 抢同一 Job 时会同时插 Attempt（对父行加
-                // 共享锁）再更新 Job，交叉的行锁顺序会偶发循环等待。这不是故障，是并发数据库的
-                // 正常噪声——整事务重试才安全，因为 InnoDB 已经把半个事务回滚掉了。
-                case "EVALUATION" -> DeadlockRetry.execute(tx, () -> evaluationClaimService.claimById(
-                        workerId, request.id(),
-                        evaluationClaimService.requireSupportedKeys(capabilities.evaluatorKeys()), now));
-                default -> throw BusinessException.field("kind",
-                        "kind 必须是 RUN 或 EVALUATION: " + request.kind());
-            };
+            return claimRunById(workerId, request.id(), capabilities.runners(), now);
         } catch (RuntimeException ex) {
             // 重试耗尽仍是锁冲突：这是"这次没抢到"，不是服务故障。
             // 任务仍在库里，下一轮巡逻会重新投递；把它暴露成 500 会让 Worker
@@ -318,6 +314,14 @@ public class WorkService {
         });
     }
 
+    /**
+     * 组装一个 Run 的完整输入。
+     *
+     * <p><b>phase 由 {@code sealed_at} 决定，而不是由调用方指定</b>：
+     * 已封口说明这次执行的结果已经落库（离线导入、或重评），Worker 只需要评测；
+     * 未封口说明这是首次执行，Agent 与评测都要在本次任务里完成。
+     * 让"数据是什么样"决定行为，比让调用方传一个可能传错的标志更可靠。
+     */
     private WorkerDtos.WorkItem toWorkItem(EvaluationRun run, RunAttempt attempt, String token) {
         Experiment experiment = experimentMapper.findById(run.getExperimentId())
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND,
@@ -325,22 +329,49 @@ public class WorkService {
         ExperimentTarget target = targetMapper.findById(run.getExperimentTargetId())
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND,
                         "实验 Target 不存在: " + run.getExperimentTargetId()));
-        AgentVersion agentVersion = agentVersionService.requireVersion(target.getAgentVersionId());
-        DatasetCase datasetCase = datasetVersionService.requireCase(run.getDatasetCaseId());
+        // 离线 Target 没有 Agent 版本（历史记录可能来自任意系统，本来就没有可执行对象）。
+        // 这类 Run 只会下发 EVALUATE_ONLY，不需要 Runner：三个 Agent 字段整体缺省，
+        // 而不是硬填一个假的 runnerType —— 假字段会让"到底跑没跑 Agent"这件事变得不可判定。
+        AgentVersion agentVersion = target.getAgentVersionId() == null
+                ? null : agentVersionService.requireVersion(target.getAgentVersionId());
         JsonNode budget = experiment.getConfigJson() != null && experiment.getConfigJson().has("budget")
                 ? experiment.getConfigJson().get("budget")
                 : objectMapper.createObjectNode();
 
-        WorkerDtos.CasePayload casePayload = new WorkerDtos.CasePayload(datasetCase.getId(),
-                datasetCase.getCaseKey(), datasetCase.getTaskType(), datasetCase.getInputJson(),
-                datasetCase.getExpectedJson(), datasetCase.getMetadataJson());
+        // 方案版本以 Run 上的快照为准：Run 创建之后实验换方案，不应改变这个 Run 的评测口径。
+        // 为空只可能发生在 V9 回填之前就存在的旧行上，此时退回实验当前版本，不让任务卡住。
+        String planVersionId = run.getEvaluationPlanVersionId() != null
+                ? run.getEvaluationPlanVersionId()
+                : experiment.getEvaluationPlanVersionId();
+        List<WorkerDtos.PlanItemPayload> planItems = evaluationInputService.planItems(planVersionId);
+
+        boolean evaluateOnly = run.getSealedAt() != null;
+        String phase = evaluateOnly
+                ? WorkerDtos.PHASE_EVALUATE_ONLY : WorkerDtos.PHASE_EXECUTE_AND_EVALUATE;
+        WorkerDtos.CasePayload casePayload = null;
+        WorkerDtos.RunSnapshot snapshot = null;
+        if (evaluateOnly) {
+            // 快照里已经带了一份 CasePayload，不再单独查一次
+            snapshot = evaluationInputService.snapshot(run);
+        } else {
+            DatasetCase datasetCase = datasetVersionService.requireCase(run.getDatasetCaseId());
+            casePayload = new WorkerDtos.CasePayload(datasetCase.getId(),
+                    datasetCase.getCaseKey(), datasetCase.getTaskType(), datasetCase.getInputJson(),
+                    datasetCase.getExpectedJson(), datasetCase.getMetadataJson());
+        }
+
         WorkerDtos.RunInput input = new WorkerDtos.RunInput(experiment.getId(),
-                target.getTargetKey(), agentVersion.getId(), agentVersion.getRunnerType().name(),
-                agentVersion.getConfigJson(), budget, casePayload);
-        // 转成 JsonNode：与 EVALUATION 任务共用 WorkItem.input 字段，序列化后的 JSON 形状不变
+                target.getTargetKey(),
+                agentVersion == null ? null : agentVersion.getId(),
+                agentVersion == null ? null : agentVersion.getRunnerType().name(),
+                agentVersion == null ? null : agentVersion.getConfigJson(),
+                budget, casePayload,
+                phase, run.getEvalRound() == null ? 1 : run.getEvalRound(),
+                planVersionId, planItems, snapshot);
+        // 转成 JsonNode：WorkItem.input 是自由结构，序列化后的 JSON 形状就是协议
         return new WorkerDtos.WorkItem("RUN", run.getId(), attempt.getId(), attempt.getAttemptNo(),
                 token, attempt.getLeaseUntil(), attempt.getDeadlineAt(),
-                objectMapper.valueToTree(input), null);
+                objectMapper.valueToTree(input));
     }
 
     // ------------------------------------------------------------------ 心跳
@@ -515,6 +546,25 @@ public class WorkService {
 
     // ------------------------------------------------------------------ 完成
 
+    /**
+     * 完成回调：执行结果与评测结论一次交回。
+     *
+     * <p><b>V3 的核心收敛点。</b>旧模型在这里封口 Run 之后要派生"评测 Job"、写 Outbox、
+     * 等另一拨 Worker 抢单；一条任务被拆成两次调度、两套状态机、两张重试表。
+     * 现在评测结论随同一次请求到达，本方法在同一事务里按 {@code (run, 方案项, 轮次)}
+     * 落库并直接收口 Run，之后只需要通知实验聚合。
+     *
+     * <p>两条路径由 {@code sealed_at} 区分：
+     * <ul>
+     *   <li><b>未封口</b>：首次执行。封口写入输出与 Trace 清单，再写结论，最后
+     *       {@code EVALUATING → COMPLETED}；</li>
+     *   <li><b>已封口</b>：离线导入首次评测或重评。<b>不</b>重写执行结果——
+     *       {@code sealSuccess} 会把 {@code output_json} 覆盖成请求里的 null，
+     *       那等于用一次重评把原始输出擦掉；这里只写结论并把 Run 收回 COMPLETED。</li>
+     * </ul>
+     *
+     * <p>两者都在同一事务：结论写入失败则状态回滚，不会出现"Run 已完成但没有任何结论"。
+     */
     public WorkerDtos.CompleteResult complete(String attemptId, WorkerDtos.CompleteRequest request) {
         if (request.taskOutcome() == null || request.taskOutcome().isBlank()) {
             throw BusinessException.field("taskOutcome", "taskOutcome 不能为空");
@@ -535,9 +585,8 @@ public class WorkService {
         String completionHash = completionHash(request);
         Instant now = Instant.now();
 
-        // 死锁重试：封口事务同时锁 Attempt、Run 与 INITIAL 批次行，
-        // 并发封口不同 Run 时与聚合写入可能交叉加锁。整事务重试安全：
-        // completionHash 让重放走幂等分支，不会重复封口或重复建 Job。
+        // 死锁重试：封口事务同时锁 Attempt 与 Run，并发封口不同 Run 时与聚合写入可能交叉加锁。
+        // 整事务重试安全：completionHash 让重放走幂等分支，不会重复封口或重复写结论。
         WorkerDtos.CompleteResult result = DeadlockRetry.execute(tx, () -> tx.execute(status -> {
             RunAttempt attempt = runStore.lockAttempt(attemptId)
                     .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND,
@@ -546,7 +595,11 @@ public class WorkService {
             if (attempt.getStatus() != AttemptStatus.RUNNING) {
                 if (attempt.getStatus() == AttemptStatus.COMPLETED
                         && completionHash.equals(attempt.getCompletionHash())) {
-                    return new WorkerDtos.CompleteResult(attemptId, "COMPLETED");
+                    // 重放：不再写任何结论，回执条数以库里已有的为准
+                    EvaluationRun replay = runStore.requireRun(attempt.getRunId());
+                    int existing = evaluationResultWriter.existingItemIds(replay.getId(),
+                            replay.getEvalRound() == null ? 1 : replay.getEvalRound()).size();
+                    return new WorkerDtos.CompleteResult(attemptId, "COMPLETED", existing);
                 }
                 throw stale("Attempt 已结束（" + attempt.getStatus() + "），不能再提交完成: " + attemptId);
             }
@@ -559,23 +612,31 @@ public class WorkService {
                     blankToNull(request.outputArtifactId()), request.usage(), now) != 1) {
                 throw stale("Attempt 状态已变化: " + attemptId);
             }
-            if (runStore.sealSuccess(live.run().getId(), attemptId, taskOutcome, request.output(),
-                    blankToNull(request.outputArtifactId()), request.usage(),
-                    observationMetadata(request), now) != 1) {
-                // 抛异常回滚 Attempt 的 COMPLETED：两者必须同时成立
-                throw stale("Run 已被其他尝试接管，封口失败: " + live.run().getId());
+
+            boolean evaluateOnly = live.run().getSealedAt() != null;
+            if (!evaluateOnly) {
+                if (runStore.sealSuccess(live.run().getId(), attemptId, taskOutcome, request.output(),
+                        blankToNull(request.outputArtifactId()), request.usage(),
+                        observationMetadata(request), now) != 1) {
+                    // 抛异常回滚 Attempt 的 COMPLETED：两者必须同时成立
+                    throw stale("Run 已被其他尝试接管，封口失败: " + live.run().getId());
+                }
             }
 
-            EvaluationBatch batch = batchService.findInitial(live.run().getExperimentId());
-            if (batch == null) {
-                throw new BusinessException(ErrorCode.INTERNAL_ERROR,
-                        "实验缺少 INITIAL 批次: " + live.run().getExperimentId());
+            int written = evaluationResultWriter.write(live.run(), attemptId, request.evaluations());
+
+            // 收口：首次路径从 EVALUATING 出发；纯评测路径的 Run 被领取时已置成 RUNNING，
+            // 用带 attempt 条件的更新把 fencing 一起做掉（迟到回写影响 0 行 → 整事务回滚）。
+            boolean settled = evaluateOnly
+                    ? runStore.markEvaluatedFromRunning(live.run().getId(), attemptId, now) == 1
+                    : runStore.markEvaluated(live.run().getId(), now) == 1;
+            if (!settled) {
+                throw stale("Run 状态已变化，评测收口失败: " + live.run().getId());
             }
-            jobService.createPendingJobs(live.run().getId(), batch.getId(),
-                    batch.getEvaluationPlanVersionId(), attemptId);
-            return new WorkerDtos.CompleteResult(attemptId, "COMPLETED");
+            return new WorkerDtos.CompleteResult(attemptId, "COMPLETED", written);
         }));
 
+        // 聚合放在事务外：它自己开事务，且失败不应把已经落库的执行结果与结论一起回滚。
         aggregation.aggregateIfSettled(runStore.requireRun(runIdOf(attemptId)).getExperimentId());
         return result;
     }
@@ -623,13 +684,31 @@ public class WorkService {
                 throw stale("Attempt 状态已变化: " + attemptId);
             }
 
-            boolean retry = hint && attempt.getAttemptNo() < props.maxAttemptsPerRun();
+            // 已封口的 Run 说明这次是"纯评测"任务（离线首次评测或重评）。
+            // 它的重试预算与执行阶段分开算：一个 Run 可能已经用掉执行重试才成功，
+            // 若共用同一预算，最需要重评的那些 Run 反而一次都重评不了。
+            boolean evaluateOnly = live.run().getSealedAt() != null;
+            int budget = evaluateOnly
+                    ? props.maxAttemptsPerRun() + MAX_EVALUATION_ATTEMPTS
+                    : props.maxAttemptsPerRun();
+            boolean retry = hint && attempt.getAttemptNo() < budget;
             if (retry) {
                 Instant nextRetryAt = now.plus(backoff(attempt.getAttemptNo()));
                 if (runStore.releaseForRetry(live.run().getId(), attemptId, nextRetryAt, now) != 1) {
                     throw stale("Run 状态已变化，无法安排重试: " + live.run().getId());
                 }
                 return new Outcome(attemptStatus.name(), true, nextRetryAt);
+            }
+
+            if (evaluateOnly && live.run().getEvalRound() != null && live.run().getEvalRound() > 1) {
+                // 重评失败：历史轮次的结论仍然有效，不能因为"这轮没算出来"就把 Run 打成 FAILED。
+                // 收回 COMPLETED，本轮缺失由报告显示为"该轮无结论"，而不是覆盖已有结论。
+                if (runStore.restoreCompleted(live.run().getId(), now) != 1) {
+                    throw stale("Run 状态已变化，无法收回完成态: " + live.run().getId());
+                }
+                log.warn("Run {} 第 {} 轮重评失败（{}），历史轮次结论保留",
+                        live.run().getId(), live.run().getEvalRound(), errorCode);
+                return new Outcome(attemptStatus.name(), false, null);
             }
 
             RunStatus runStatus = isTimeout(errorCode) ? RunStatus.TIMED_OUT : RunStatus.FAILED;
@@ -721,14 +800,12 @@ public class WorkService {
         int promotedPending = runStore.promotePending(now);
         int promotedRetries = runStore.promoteRetries(now);
         int reaped = reapExpired(now);
-        // 评测 Attempt 与执行 Attempt 分开回收：两者的重试预算与终态语义不同
-        int reapedJobs = jobAttemptService.reapExpired();
         int redispatched = redispatchOrphans(now);
-        return new MaintenanceResult(promotedPending, promotedRetries, reaped, reapedJobs, redispatched);
+        return new MaintenanceResult(promotedPending, promotedRetries, reaped, redispatched);
     }
 
     public record MaintenanceResult(int promotedPending, int promotedRetries, int reaped,
-                                    int reapedJobs, int redispatched) {
+                                    int redispatched) {
     }
 
     /**
@@ -739,13 +816,16 @@ public class WorkService {
      * <ol>
      *   <li>消息发布成功但消费端 ACK 后进程崩溃，本地队列丢了；</li>
      *   <li>Worker 能力不匹配，抢占返回 409 后消息被丢弃；</li>
-     *   <li>串行链上"下一个 Job"的派发没写进 Outbox（链式派发失败被吞）。</li>
+     *   <li>离线导入或重评把 Run 推进到待评测态，却没有对应消息落地。</li>
      * </ol>
      * 没有这个巡检，它们会永久静默卡住：状态看着正常，就是没人跑。
      *
      * <p>节流方式：每重投一次就把 {@code updated_at} 推到当前，
      * 于是同一任务在一个窗口内最多被重投一次，不会形成"投递—抢不到—立刻再投"的空转。
      * 代价是恢复延迟上界 = 一个节流窗口，这一点写在可靠性设计文档里，不靠猜。
+     *
+     * <p>V3 之后只有 Run 一种任务，所以这里只剩一个循环：评测任务和它是同一条队列、
+     * 同一张表。
      */
     private int redispatchOrphans(Instant now) {
         Instant staleBefore = now.minus(props.redispatchStale());
@@ -768,23 +848,6 @@ public class WorkService {
                 log.warn("重投 Run {} 失败（下一轮再试）: {}", runId, ex.getMessage());
             }
         }
-
-        for (String jobId : evaluationClaimService.redispatchCandidates(now, staleBefore, limit)) {
-            try {
-                Boolean written = tx.execute(status -> {
-                    if (evaluationClaimService.touch(jobId, now) != 1) {
-                        return false;
-                    }
-                    outbox.writeEvaluationReady(jobId, jobId);
-                    return true;
-                });
-                if (Boolean.TRUE.equals(written)) {
-                    redispatched++;
-                }
-            } catch (RuntimeException ex) {
-                log.warn("重投评测 Job {} 失败（下一轮再试）: {}", jobId, ex.getMessage());
-            }
-        }
         return redispatched;
     }
 
@@ -794,27 +857,29 @@ public class WorkService {
         Set<String> affectedExperiments = new HashSet<>();
         for (RunAttempt candidate : expired) {
             try {
-                // Run 进入终态才发通知：被新 Attempt 取代的旧 Attempt 只终结自己，Run 还在跑。
-                // 通知与 Attempt 终态在同一事务——否则回收提交成功而通知丢失时，
-                // 这个 Run 会永远停在 RUNNING 且无人知道。
-                boolean terminal = Boolean.TRUE.equals(tx.execute(status -> {
-                    boolean changed = reapOne(candidate.getId(), now);
-                    if (!changed) {
+                // 计数与通知是两件事，分开算：
+                //   reaped   = 这一次到底回收了几个 Attempt（运维要的是"清掉了多少个死租约"）；
+                //   terminal = 其中有没有把 Run 也推进到终态（只有这种才需要发 run.finished）。
+                // 把两者混成一个数，会让"还有预算、Run 回到待领取"的正常回收显示成 0，
+                // 运维看到监控上的 0 会以为回收器坏了。
+                boolean changed = Boolean.TRUE.equals(tx.execute(status -> {
+                    boolean reapedOne = reapOne(candidate.getId(), now);
+                    if (!reapedOne) {
                         return false;
                     }
-                    return runStore.findAttempt(candidate.getId())
+                    // Run 进入终态才发通知：被新 Attempt 取代的旧 Attempt 只终结自己，Run 还在跑。
+                    // 通知与 Attempt 终态在同一事务——否则回收提交成功而通知丢失时，
+                    // 这个 Run 会永远停在 RUNNING 且无人知道。
+                    runStore.findAttempt(candidate.getId())
                             .flatMap(a -> runStore.findRun(a.getRunId()))
                             .filter(r -> RunStatus.COMPLETED == r.getStatus()
                                     || RunStatus.FAILED == r.getStatus()
                                     || RunStatus.TIMED_OUT == r.getStatus()
                                     || RunStatus.CANCELLED == r.getStatus())
-                            .map(r -> {
-                                outbox.writeRunFinished(r.getId(), r.getExperimentId());
-                                return true;
-                            })
-                            .orElse(false);
+                            .ifPresent(r -> outbox.writeRunFinished(r.getId(), r.getExperimentId()));
+                    return true;
                 }));
-                if (terminal) {
+                if (changed) {
                     reaped++;
                 }
                 runStore.findAttempt(candidate.getId()).ifPresent(a ->
@@ -853,10 +918,20 @@ public class WorkService {
             // 已被新 Attempt 取代：只终结旧 Attempt，不碰 Run
             return true;
         }
-        boolean retry = attempt.getAttemptNo() < props.maxAttemptsPerRun()
+        // 已封口的 Run 是纯评测任务（离线首次评测或重评）：它的重试预算单独算，
+        // 终态语义也不同——重评失败不能让历史轮次的结论失效。
+        boolean evaluateOnly = run.getSealedAt() != null;
+        int budget = evaluateOnly
+                ? props.maxAttemptsPerRun() + MAX_EVALUATION_ATTEMPTS
+                : props.maxAttemptsPerRun();
+        boolean retry = attempt.getAttemptNo() < budget
                 && run.getStatus() == RunStatus.RUNNING;
         if (retry) {
             runStore.releaseForRetry(run.getId(), attemptId, now.plus(backoff(attempt.getAttemptNo())), now);
+        } else if (evaluateOnly && run.getEvalRound() != null && run.getEvalRound() > 1) {
+            runStore.restoreCompleted(run.getId(), now);
+            log.warn("Run {} 第 {} 轮重评因租约过期被回收，历史轮次结论保留",
+                    run.getId(), run.getEvalRound());
         } else {
             RunStatus runStatus = deadlineExceeded ? RunStatus.TIMED_OUT : RunStatus.FAILED;
             runStore.markTerminal(run.getId(), attemptId, runStatus, now);
@@ -980,6 +1055,14 @@ public class WorkService {
         node.set("observationMetadata", request.observationMetadata());
         node.put("expectedEventCount", request.expectedEventCount());
         node.put("eventManifestSha256", request.eventManifestSha256());
+        // 结论也是"这次交回的事实"的一部分，必须进摘要。
+        //
+        // V3 把执行与评测合成一次调用之后，漏掉这一段会让"同一 Attempt 换一份结论重发"
+        // 被当成幂等重放而静默丢弃——Worker 以为提交成功，库里还是旧结论，
+        // 而回执里的 evaluationCount 也还是旧的。它不会报错，只会让人怀疑评测算子算错了。
+        node.set("evaluations", request.evaluations() == null
+                ? objectMapper.createArrayNode()
+                : objectMapper.valueToTree(request.evaluations()));
         return Sha256.ofUtf8(CanonicalJson.canonicalize(node));
     }
 

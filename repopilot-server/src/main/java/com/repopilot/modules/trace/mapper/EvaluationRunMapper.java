@@ -141,11 +141,22 @@ public interface EvaluationRunMapper {
             """)
     int batchInsert(@Param("runs") List<EvaluationRun> runs);
 
+    /**
+     * 加锁读取单个 Run。
+     *
+     * <p><b>列清单必须与 {@link #findById} 一致</b>：调用方拿到这行之后要写
+     * {@code evaluation_results}，而结果行的 {@code evaluation_plan_version_id}
+     * 就是从这里取的。少选一列的表现不是异常，而是"方案版本是 null"→
+     * 后续以"Run 冻结的评测方案没有任何方案项: null"的形式炸在几百行之外，
+     * 排查成本极高。
+     */
     @Select("""
             SELECT id,
                    experiment_id,
                    experiment_target_id,
                    dataset_case_id,
+                   evaluation_plan_version_id,
+                   eval_round,
                    repeat_index,
                    import_batch_id,
                    mode,
@@ -183,6 +194,16 @@ public interface EvaluationRunMapper {
      * （filesort 阶段就要加锁），于是一个 Worker 会把自己不返回的行也锁上，
      * 并发的其他 Worker 用 {@code SKIP LOCKED} 就全部跳过、领不到任何任务。
      * 候选查询只负责缩小范围，真正的抢占与条件重校验在 {@link #lockClaimCandidate} 里完成。
+     *
+     * <p><b>为什么要 {@code LEFT JOIN agent_versions}：</b>离线实验的目标是"历史上的某个对象"，
+     * {@code experiment_targets.agent_version_id} 本来就可以为空（{@code V3} 建表即允许）。
+     * V3 把评测并入执行任务后领取要按 Runner 类型过滤，若这里仍用内连接，
+     * 离线 Run 会被整行丢弃——表现是库里明明是 {@code EVALUATING}，Worker 却永远领不到。
+     *
+     * <p><b>为什么能力条件写成 {@code sealed_at IS NOT NULL OR ...}：</b>
+     * 能力只约束"得真的跑一次 Agent"这件事。已封口的 Run（离线导入、重评）
+     * 只要跑算子，跑的是哪个 Runner 无关紧要，硬套 {@code RUN:*} 只会让
+     * 一个纯粹的评测机被迫声明它并不使用的执行能力。
      */
     @Select("""
             <script>
@@ -190,13 +211,14 @@ public interface EvaluationRunMapper {
               FROM evaluation_runs r
               JOIN experiments e ON e.id = r.experiment_id
               JOIN experiment_targets t ON t.id = r.experiment_target_id
-              JOIN agent_versions av ON av.id = t.agent_version_id
+              LEFT JOIN agent_versions av ON av.id = t.agent_version_id
              WHERE e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
                AND (r.status = 'QUEUED'
+                    OR (r.status = 'EVALUATING')
                     OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
-               AND av.runner_type IN
-               <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>
+               AND (r.sealed_at IS NOT NULL OR av.runner_type IN
+               <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>)
              ORDER BY r.created_at ASC, r.id ASC
              LIMIT #{limit}
             </script>
@@ -218,14 +240,15 @@ public interface EvaluationRunMapper {
               FROM evaluation_runs r
               JOIN experiments e ON e.id = r.experiment_id
               JOIN experiment_targets t ON t.id = r.experiment_target_id
-              JOIN agent_versions av ON av.id = t.agent_version_id
+              LEFT JOIN agent_versions av ON av.id = t.agent_version_id
              WHERE r.id = #{id}
                AND e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
                AND (r.status = 'QUEUED'
+                    OR (r.status = 'EVALUATING')
                     OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
-               AND av.runner_type IN
-               <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>
+               AND (r.sealed_at IS NOT NULL OR av.runner_type IN
+               <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>)
                FOR UPDATE OF r SKIP LOCKED
             </script>
             """)
@@ -275,7 +298,7 @@ public interface EvaluationRunMapper {
                    started_at = COALESCE(started_at, #{startedAt}),
                    updated_at = #{updatedAt}
              WHERE id = #{id}
-               AND status IN ('QUEUED', 'RUNNING')
+               AND status IN ('QUEUED', 'RUNNING', 'EVALUATING')
                AND active_attempt_id IS NULL
             """)
     int markRunning(@Param("id") String id,
@@ -308,7 +331,7 @@ public interface EvaluationRunMapper {
             UPDATE evaluation_runs r
               JOIN experiments e        ON e.id = r.experiment_id
               JOIN experiment_targets t ON t.id = r.experiment_target_id
-              JOIN agent_versions av    ON av.id = t.agent_version_id
+              LEFT JOIN agent_versions av ON av.id = t.agent_version_id
                SET r.status = 'RUNNING',
                    r.active_attempt_id = #{attemptId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    r.attempt_count = #{attemptCount},
@@ -320,9 +343,10 @@ public interface EvaluationRunMapper {
                AND r.active_attempt_id IS NULL
                AND r.attempt_count &lt; #{maxAttempts}
                AND (r.status = 'QUEUED'
+                    OR (r.status = 'EVALUATING')
                     OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
-               AND av.runner_type IN
-               <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>
+               AND (r.sealed_at IS NOT NULL OR av.runner_type IN
+               <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>)
             </script>
             """)
     int claimById(@Param("id") String id,
@@ -348,6 +372,7 @@ public interface EvaluationRunMapper {
              WHERE e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
                AND (r.status = 'QUEUED'
+                    OR r.status = 'EVALUATING'
                     OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at <= #{now}))
                AND r.updated_at < #{staleBefore}
              ORDER BY r.updated_at ASC
@@ -363,7 +388,7 @@ public interface EvaluationRunMapper {
                SET updated_at = #{now}
              WHERE id = #{id}
                AND active_attempt_id IS NULL
-               AND status IN ('QUEUED', 'RUNNING')
+               AND status IN ('QUEUED', 'RUNNING', 'EVALUATING')
             """)
     int touch(@Param("id") String id, @Param("now") Instant now);
 
@@ -666,7 +691,11 @@ public interface EvaluationRunMapper {
     List<EvaluationRun> listByExperiment(@Param("experimentId") String experimentId);
 
     /**
-     * 离线 Run 进入评测：PENDING→EVALUATING。
+     * 离线 Run 进入评测：PENDING→EVALUATING，并把实验当前方案版本写成它的快照。
+     *
+     * <p>为什么在同一条 UPDATE 里绑方案版本：离线 Run 在导入时还不知道要用哪版方案
+     * （导入的是执行结果，不是评测配置）。如果分开写，中间会存在"已是待评测态但方案为空"
+     * 的行，被巡逻投出去后 Worker 拿不到方案项，只能报技术错误。
      *
      * <p>条件更新带旧状态：并发启动或已被取消时影响行数为 0，调用方据此回滚整个事务，
      * 不留下"实验已 QUEUED、Run 仍在 PENDING"的半截状态。
@@ -674,52 +703,44 @@ public interface EvaluationRunMapper {
     @Update("""
             UPDATE evaluation_runs
                SET status = 'EVALUATING',
+                   evaluation_plan_version_id = #{planVersionId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    updated_at = #{updatedAt}
              WHERE id = #{id}
                AND status = 'PENDING'
                AND mode = 'OFFLINE'
             """)
-    int markEvaluating(@Param("id") String id, @Param("updatedAt") Instant updatedAt);
-
-    // ================================================================== TASK-007
+    int markEvaluating(@Param("id") String id,
+                       @Param("planVersionId") String planVersionId,
+                       @Param("updatedAt") Instant updatedAt);
 
     /**
-     * 批次登记表中的 Run 分页（只读）。
+     * 开始一轮重评：{@code COMPLETED → EVALUATING}，轮次 +1。
      *
-     * <p>范围真相是 {@code evaluation_batch_runs}，不是每次重新套用的过滤条件：
-     * 批次创建后新产生的 Run 不会"自动进入"这个批次。
+     * <p><b>为什么状态回到 EVALUATING 而不是新状态</b>：EVALUATING 在 V3 的语义就是
+     * "已封口、待（或正在）评测"。离线首次评测用它，重评也用它，抢占侧只需一条条件
+     * 就能同时覆盖两种来源；再加一个 REEVALUATING 只会让状态机多一条永远走不到的分支。
+     *
+     * <p>{@code eval_round + 1} 与状态迁移在同一条 UPDATE 里，因此不存在"轮次加了但状态没变"
+     * 或反之的中间态。{@code status='COMPLETED'} 是幂等闸门：重复触发影响 0 行，
+     * 不会把同一轮重评排两次。
+     *
+     * <p>方案版本允许在这里被换掉：重评最常见的用途就是"方案升级后按新口径重算"。
+     * 换掉之后，新的结论会落在新轮次上，旧轮次仍指向它当时用的方案，两者互不覆盖。
      */
-    @Select("""
-            SELECT r.id,
-                   r.experiment_id,
-                   r.experiment_target_id,
-                   c.case_key,
-                   t.target_key,
-                   r.dataset_case_id,
-                   r.repeat_index,
-                   r.mode,
-                   r.status,
-                   r.task_outcome,
-                   r.attempt_count,
-                   r.accepted_attempt_id,
-                   r.sealed_at,
-                   r.started_at,
-                   r.finished_at,
-                   r.created_at
-              FROM evaluation_batch_runs br
-              JOIN evaluation_runs r ON r.id = br.run_id
-              JOIN dataset_cases c ON c.id = r.dataset_case_id
-              JOIN experiment_targets t ON t.id = r.experiment_target_id
-             WHERE br.batch_id = #{batchId}
-             ORDER BY r.created_at ASC, r.id ASC
-             LIMIT #{limit} OFFSET #{offset}
+    @Update("""
+            UPDATE evaluation_runs
+               SET status = 'EVALUATING',
+                   eval_round = eval_round + 1,
+                   evaluation_plan_version_id = #{planVersionId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   next_retry_at = NULL,
+                   updated_at = #{now}
+             WHERE id = #{id}
+               AND status = 'COMPLETED'
+               AND sealed_at IS NOT NULL
             """)
-    List<com.repopilot.modules.trace.dto.RunListRow> listByBatch(@Param("batchId") String batchId,
-                                                                 @Param("limit") int limit,
-                                                                 @Param("offset") int offset);
-
-    @Select("SELECT COUNT(*) FROM evaluation_batch_runs WHERE batch_id = #{batchId}")
-    long countByBatch(@Param("batchId") String batchId);
+    int startReevaluation(@Param("id") String id,
+                          @Param("planVersionId") String planVersionId,
+                          @Param("now") Instant now);
 
     // ---- TASK-010：报告聚合用的只读投影 ----
 
@@ -786,4 +807,46 @@ public interface EvaluationRunMapper {
                AND status = 'EVALUATING'
             """)
     int markEvaluationFailed(@Param("id") String id, @Param("now") Instant now);
+
+    /**
+     * 纯评测任务收口：RUNNING → COMPLETED。
+     *
+     * <p>用于离线首次评测与重评：它们的 Run 在领取时被 {@code claimById} 置成 RUNNING，
+     * {@code active_attempt_id} 仍指向本次尝试，所以条件里带上它做 fencing——
+     * 被回收器接管后旧 Worker 的迟到提交影响 0 行，不会把别人的结果写成自己的。
+     *
+     * <p>{@code finished_at} 用 COALESCE 保护：离线导入的 Run 在被评测之前就已经有
+     * "数据入库"的时间，那是既成事实，不该被一次重评改写。
+     */
+    @Update("""
+            UPDATE evaluation_runs
+               SET status = 'COMPLETED',
+                   active_attempt_id = NULL,
+                   next_retry_at = NULL,
+                   finished_at = COALESCE(finished_at, #{now}),
+                   updated_at = #{now}
+             WHERE id = #{id}
+               AND active_attempt_id = #{attemptId,typeHandler=com.repopilot.common.id.UlidTypeHandler}
+               AND status = 'RUNNING'
+            """)
+    int markEvaluatedFromRunning(@Param("id") String id,
+                                 @Param("attemptId") String attemptId,
+                                 @Param("now") Instant now);
+
+    /**
+     * 重评失败：把 Run 收回 COMPLETED，保留历史轮次。
+     *
+     * <p>条件允许 RUNNING 与 EVALUATING 两种来源：回收器路径看到的是 RUNNING，
+     * 失败回调路径在收口失败时可能已经推进到 EVALUATING。
+     */
+    @Update("""
+            UPDATE evaluation_runs
+               SET status = 'COMPLETED',
+                   active_attempt_id = NULL,
+                   next_retry_at = NULL,
+                   updated_at = #{now}
+             WHERE id = #{id}
+               AND status IN ('RUNNING', 'EVALUATING')
+            """)
+    int restoreCompleted(@Param("id") String id, @Param("now") Instant now);
 }

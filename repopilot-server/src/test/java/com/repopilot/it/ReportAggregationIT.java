@@ -1,7 +1,6 @@
 package com.repopilot.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -11,7 +10,6 @@ import org.springframework.test.context.ActiveProfiles;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -23,9 +21,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * 报告聚合、配对回归与门禁（TASK-010）。
  *
- * <p>素材全部由**真实链路**跑出来：建实验 → Worker 领取 → 封口 → 生成评测 Job →
- * Worker 领取 Job → 提交真实 {@code evaluation_results}。没有用 JDBC 伪造结论行——
- * 那样测的是"报告能不能读我插进去的东西"，而不是"报告能不能读平台真正产出的东西"。
+ * <p>素材全部由**真实链路**跑出来：建实验 → Worker 领取 → 一次交回「执行结果 + 结论」。
+ * V3 之后没有"执行完再排队评测"这个中间态，因此这里也不再扮演第二个评测 Worker：
+ * 结论与执行结果在同一次 {@code /complete} 里落库。仍坚持走协议而不是 JDBC 插结论行，
+ * 因为那样测的是"报告能不能读我插进去的东西"，而不是"报告能不能读平台真正产出的东西"。
  *
  * <p>分母是本类的主要断言对象：每个比率都手工核对分子与分母，
  * 缺失槽位必须进覆盖率而不是消失。
@@ -56,7 +55,7 @@ class ReportAggregationIT extends AbstractExecutionIT {
     @Test
     @DisplayName("实验应有 2 槽位但只评 1 个时，未评槽位进入覆盖率的 missing")
     void missingSlotsShowUpInCoverage() {
-        // 第2 个槽位的 Job 已领取但未提交：Run 存在、却没有结论。
+        // 第 2 个槽位被领取后从未交回：Run 存在、却没有结论。
         // 这与"根本没有 Run 行"是不同的两件事，都必须让覆盖率不足 1
         Prepared prepared = preparedPartially(1, 2, List.of("PASS"), null);
         JsonNode metrics = metricsOf(prepared.experimentId(), "target-1");
@@ -109,14 +108,11 @@ class ReportAggregationIT extends AbstractExecutionIT {
     @DisplayName("null 分数不进平均值，也不补 0")
     void nullScoreIsNeitherAveragedNorZeroFilled() {
         Prepared prepared = prepared(1, 2, List.of("PASS", "PASS"), null);
-        // 手工把第二条结论的分数清空：分数可空是契约允许的，必须如实反映
-        String secondJob = jdbc.queryForObject(
-                "SELECT j.id FROM evaluation_jobs j JOIN evaluation_runs r ON r.id = j.run_id"
-                        + " WHERE r.experiment_target_id = (SELECT id FROM experiment_targets"
-                        + " WHERE experiment_id = ? AND target_key = 'target-1')"
-                        + " ORDER BY r.repeat_index DESC LIMIT 1", String.class,
-                prepared.experimentId());
-        jdbc.update("UPDATE evaluation_results SET score = NULL WHERE job_id = ?", secondJob);
+        // 手工把第二个槽位第 1 轮的分数清空：分数可空是契约允许的，必须如实反映。
+        // V3 的定位键是 (run_id, 方案项, 轮次)，不再经 evaluation_jobs 绕一层
+        String secondRun = runsOfTarget(prepared.experimentId(), "target-1").get(1);
+        jdbc.update("UPDATE evaluation_results SET score = NULL WHERE run_id = ? AND eval_round = 1",
+                secondRun);
 
         JsonNode score = metricsOf(prepared.experimentId(), "target-1").path("score");
 
@@ -187,7 +183,7 @@ class ReportAggregationIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("最终观察成本与全部尝试成本分开，Judge 成本单列")
+    @DisplayName("最终观察成本与全部尝试成本分开；V3 起 Judge 成本并入同一次尝试")
     void finalAndAllAttemptsCostsAreSeparated() {
         Prepared prepared = prepared(1, 1, List.of("PASS"), null);
         setRunUsage(prepared, 0, "{\"costAmount\":\"2.00\",\"currency\":\"USD\"}");
@@ -200,8 +196,12 @@ class ReportAggregationIT extends AbstractExecutionIT {
                 .as("最终观察成本取 Run 上的 usage").isEqualByComparingTo("2.00");
         // 全部尝试口径来自 Attempt 上的 usage，而测试提交时没报成本
         assertThat(isNullOrMissing(currencyAmountNode(allAttempts, "USD")))
-                .as("Attempt 没报成本就是未知，不能把Run 的值搬过来当成平台实际支出").isTrue();
+                .as("Attempt 没报成本就是未知，不能把 Run 的值搬过来当成平台实际支出").isTrue();
         assertThat(allAttempts.path("unknownCostCount").asLong()).isPositive();
+        // V3 里评测与执行是同一次任务、同一次尝试，判分消耗已计入该尝试的 usage，
+        // 因此契约里不再有独立的 Judge 成本字段——把它拆出来只能靠约定，反而更不可信
+        assertThat(allAttempts.has("judgeCost"))
+                .as("不该保留一个无法从协议推导的 Judge 成本口径").isFalse();
     }
 
     // ================================================================== ③ 配对回归
@@ -412,28 +412,52 @@ class ReportAggregationIT extends AbstractExecutionIT {
                 .as("技术完成只说明平台交付了，不说明质量达标").isEqualTo("FAIL");
     }
 
-    // ================================================================== ⑤ 批次与视图
+    // ================================================================== ⑤ 轮次与视图
 
     @Test
-    @DisplayName("默认取初始批次，LATEST 取最新创建的批次，且回显批次上下文")
-    void batchScopeSelectsDifferentBatches() {
+    @DisplayName("默认取最新评测轮，可按轮次切回历史轮，且回显轮次上下文")
+    void evalRoundSelectsDifferentRounds() {
         Prepared prepared = paired("PASS", "FAIL", "PASS");
+        String planVersionId = jdbc.queryForObject(
+                "SELECT evaluation_plan_version_id FROM evaluation_runs WHERE id = ?",
+                String.class, prepared.runIds().get(0));
+        // 第 1 轮里唯一的回归槽位：就是候选 Target 的首个 Run
+        String regressedRunId = comparison(prepared.experimentId())
+                .path("slots").get(0).path("candidateRunId").asText();
 
-        JsonNode initial = report(prepared.experimentId(), null);
-        assertThat(initial.path("header").path("batchScope").asText()).isEqualTo("INITIAL");
-        assertThat(initial.path("header").path("batchStatus").asText()).isNotBlank();
-        assertThat(initial.path("header").path("batchNo").asInt()).isEqualTo(1);
-        assertThat(initial.path("header").path("triggerType").asText()).isNotBlank();
-        assertThat(initial.path("header").path("planVersionId").asText()).isNotBlank();
-        assertThat(initial.path("header").path("annotationView").asText()).isEqualTo("AUTOMATIC");
+        // 触发第 2 轮重评：只重评那个回归槽位，改判为 PASS。
+        // 旧模型里这要新建一个"批次"，那份跨 Run 的容器又要求状态机与派生逻辑；
+        // 现在只是一条 Run 的轮次 +1，历史结论天然不被覆盖
+        ObjectNode body = objectMapper.createObjectNode();
+        body.putArray("runIds").add(regressedRunId);
+        ResponseEntity<String> triggered = post(
+                "/api/v1/experiments/" + prepared.experimentId() + "/reevaluations",
+                idem("reeval"), body.toString());
+        assertThat(triggered.getStatusCode().value()).as("%s", triggered.getBody()).isEqualTo(202);
+        assertThat(data(triggered).path("evalRound").asInt()).isEqualTo(2);
 
-        String latestBatchId = jdbc.queryForObject(
-                "SELECT id FROM evaluation_batches WHERE experiment_id = ?"
-                        + " ORDER BY batch_no DESC LIMIT 1", String.class,
-                prepared.experimentId());
-        JsonNode latest = report(prepared.experimentId(), "batchScope=LATEST");
-        assertThat(latest.path("header").path("batchId").asText()).isEqualTo(latestBatchId);
-        assertThat(latest.path("header").path("batchScope").asText()).isEqualTo("LATEST");
+        JsonNode reTask = single(claimAs(workerId("runner"), "RUN:MOCK"));
+        assertThat(reTask.path("runId").asText()).isEqualTo(regressedRunId);
+        assertThat(reTask.path("input").path("phase").asText())
+                .as("已封口的 Run 重评时只评测，不重跑 Agent").isEqualTo("EVALUATE_ONLY");
+        assertThat(completeRunWith(reTask.path("attemptId").asText(),
+                reTask.path("leaseToken").asText(), "SUCCESS", null, List.of(), passAll(reTask))
+                .getStatusCode().value()).isEqualTo(200);
+
+        JsonNode latest = report(prepared.experimentId(), null);
+        assertThat(latest.path("header").path("evalRound").asInt())
+                .as("不传轮次时取最新轮").isEqualTo(2);
+        assertThat(latest.path("header").path("planVersionId").asText()).isEqualTo(planVersionId);
+        assertThat(latest.path("header").path("planVersion").asInt()).isPositive();
+        assertThat(latest.path("header").path("gateConfigured").asBoolean()).isFalse();
+        assertThat(latest.path("header").path("annotationView").asText()).isEqualTo("AUTOMATIC");
+        assertThat(latest.path("comparison").path("regressions").asLong())
+                .as("第 2 轮把那个槽位改判为 PASS，回归数归零").isZero();
+
+        JsonNode first = report(prepared.experimentId(), "evalRound=1");
+        assertThat(first.path("header").path("evalRound").asInt()).isEqualTo(1);
+        assertThat(first.path("comparison").path("regressions").asLong())
+                .as("切回第 1 轮必须还原当时的判断，不能被第 2 轮覆盖").isEqualTo(1);
     }
 
     @Test
@@ -455,13 +479,12 @@ class ReportAggregationIT extends AbstractExecutionIT {
                 .as("人工把那个回归改判为 PASS 后，回归数归零").isZero();
 
         // 关键：人工结论绝不回写自动结论。
-        // evaluation_results 只有 job_id（Run 归属要经 evaluation_jobs 绕一层），
-        // 这里直接按 job_id 断言，也顺带确认自动结论仍是当初机器给的那条。
-        String jobId = singleJobId(runId);
-        assertThat(count("SELECT COUNT(*) FROM evaluation_results WHERE job_id = ?", jobId))
-                .isEqualTo(1);
-        assertThat(jdbc.queryForObject("SELECT verdict FROM evaluation_results WHERE job_id = ?",
-                String.class, jobId))
+        // V3 起结论直接挂在 Run 上，定位键是 (run_id, 方案项, 轮次)，
+        // 这里按 Run 断言，也顺带确认自动结论仍是当初机器给的那条。
+        assertThat(count("SELECT COUNT(*) FROM evaluation_results"
+                + " WHERE run_id = ? AND eval_round = 1", runId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT verdict FROM evaluation_results"
+                + " WHERE run_id = ? AND eval_round = 1", String.class, runId))
                 .as("evaluation_results 必须保持自动结论").isEqualTo("FAIL");
         // 人工结论另存：审核记录里能看到，且带被复核的自动结论
         assertThat(count("SELECT COUNT(*) FROM annotation_records ar"
@@ -482,33 +505,38 @@ class ReportAggregationIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("非法 batchScope 与 annotationView 返回 400 而不是静默降级")
-    void invalidScopeAndViewAreRejected() {
+    @DisplayName("非法轮次与 annotationView 返回 400 而不是静默降级")
+    void invalidRoundAndViewAreRejected() {
         Prepared prepared = paired("PASS", "PASS", "PASS");
 
-        ResponseEntity<String> badScope = get("/api/v1/experiments/" + prepared.experimentId()
-                + "/report?batchScope=NEWEST");
+        // 旧用例断言的是 batchScope（已随批次一起删除）。
+        // 现在"范围"这个维度只剩轮次，同一句不变量换到 evalRound 上验证：
+        // 非法取值必须 400，而不是被当成"没传"悄悄退回默认轮
+        ResponseEntity<String> badRound = get("/api/v1/experiments/" + prepared.experimentId()
+                + "/report?evalRound=0");
         ResponseEntity<String> badView = get("/api/v1/experiments/" + prepared.experimentId()
                 + "/report?annotationView=MANUAL");
 
-        assertThat(badScope.getStatusCode().value()).isEqualTo(400);
+        assertThat(badRound.getStatusCode().value()).isEqualTo(400);
         assertThat(badView.getStatusCode().value()).isEqualTo(400);
-        assertThat(badScope.getBody()).contains("batchScope");
+        assertThat(badRound.getBody()).contains("evalRound");
         assertThat(badView.getBody()).contains("annotationView");
     }
 
     @Test
-    @DisplayName("未知实验与不属于实验的批次都返回 404")
-    void unknownExperimentOrForeignBatchIsNotFound() {
+    @DisplayName("未知实验返回 404，不属于实验的候选 Target 返回 400 而不是空比较")
+    void unknownExperimentOrForeignTargetIsNotFound() {
         Prepared prepared = paired("PASS", "PASS", "PASS");
-        String otherExperiment = prepared.experimentId();
 
         ResponseEntity<String> unknown = get("/api/v1/experiments/01JZZZZZZZZZZZZZZZZZZZZZZZ/report");
-        ResponseEntity<String> foreignBatch = get("/api/v1/experiments/" + otherExperiment
-                + "/report?batchId=01JZZZZZZZZZZZZZZZZZZZZZZZ");
+        // 旧用例断言的是"不属于实验的 batchId → 404"。批次没有了，
+        // 但同一类越界仍存在：跨实验指定候选 Target 必须被拒，不能静默产出空比较
+        ResponseEntity<String> foreignTarget = get("/api/v1/experiments/" + prepared.experimentId()
+                + "/report?candidateTargetKey=target-99");
 
         assertThat(unknown.getStatusCode().value()).isEqualTo(404);
-        assertThat(foreignBatch.getStatusCode().value()).isEqualTo(404);
+        assertThat(foreignTarget.getStatusCode().value()).isEqualTo(400);
+        assertThat(foreignTarget.getBody()).contains("target-99");
     }
 
     // ==================================================================
@@ -532,30 +560,27 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, caseCount);
         String experimentId = createExperiment(scenario, 1, repeatCount);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
+        List<String> runIds = runsOfTarget(experimentId, "target-1");
         assertThat(runIds).as("槽位数应为 用例数 × 重复数")
                 .hasSize(caseCount * repeatCount);
-        Map<String, List<String>> plan = new HashMap<>();
-        plan.put("target-1", verdicts);
-        submitPlan(experimentId, plan);
+        assertThat(verdicts).as("结论数应与 Run 数一致").hasSize(runIds.size());
+
+        Map<String, String> plan = new LinkedHashMap<>();
+        for (int i = 0; i < runIds.size(); i++) {
+            plan.put(runIds.get(i), verdicts.get(i));
+        }
+        completeRuns(plan, Set.of(), Set.of());
         return new Prepared(experimentId, runIds);
     }
 
     /**
-     * 只评一部分槽位：其余的 Job 保持 PENDING，从未被领取。
+     * 只评一部分槽位：其余的 Run 被领取后一直持有租约、从未交回。
      *
-     * <p>这是"槽位缺失"的真实形态——离线只导入部分用例、或评测还在排队时看报告。
-     * 刻意不用删Run 的方式造缺失：删掉Run 会让{@code expectedRunCount}
-     * 与实际行数一起变，覆盖率就成了 100%，测不到"缺失进覆盖率"这条规则。
-     */
-    /**
-     * 只评一部分槽位。
+     * <p>未评的槽位停在"已领取但没交回"——这是真实系统里最常见的缺失形态
+     * （Worker 正在跑、或 Worker 挂了）。它与"根本没有 Run 行"是不同的两件事：
+     * 前者 Run 存在但没有结论，后者连槽位都没建。
      *
-     * <p>未评的槽位停在"Job 已领取但未提交"——这是真实系统里最常见的缺失形态
-     * （评测还在跑、或Worker 挂了）。它与"根本没有 Run 行"是不同的两件事：
-     * 前者Run 存在但没有结论，后者连槽位都没建。
-     *
-     * <p>刻意不删Run：删掉会让 {@code expectedRunCount} 与实际行数一起变，
+     * <p>刻意不删 Run：删掉会让 {@code expectedRunCount} 与实际行数一起变，
      * 覆盖率就成了 100%，测不到"缺失进覆盖率"这条规则。
      */
     private Prepared preparedPartially(int caseCount, int repeatCount, List<String> verdicts,
@@ -565,27 +590,18 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, caseCount);
         String experimentId = createExperiment(scenario, 1, repeatCount);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
+        List<String> runIds = runsOfTarget(experimentId, "target-1");
         assertThat(runIds).hasSize(caseCount * repeatCount);
+        assertThat(verdicts.size()).as("只评其中一部分").isLessThan(runIds.size());
 
         Map<String, String> plan = new LinkedHashMap<>();
-        List<String> targets = runsOfTarget(experimentId, "target-1");
+        Set<String> leaveUnfinished = new LinkedHashSet<>(runIds);
         for (int i = 0; i < verdicts.size(); i++) {
-            plan.put(targets.get(i), verdicts.get(i));
+            plan.put(runIds.get(i), verdicts.get(i));
+            leaveUnfinished.remove(runIds.get(i));
         }
-        // 只领一轮：领到的按计划提交，不在计划里的持有租约不处理，
-        // 让它们的 Run 停在 EVALUATING（技术层面"还没结论"）
-        List<JsonNode> tasks = claimAs(workerId("eval"), "EVAL:output.non_empty");
-        assertThat(tasks).as("一轮应能领到全部待评 Job").isNotEmpty();
-        for (JsonNode task : tasks) {
-            String runId = task.path("runId").asText();
-            String verdict = plan.remove(runId);
-            if (verdict != null) {
-                completeClaimed(task, verdict, scoreOf(verdict), "报告测试注入",
-                        "[]", "{\"empty\":false}", "RULE");
-            }
-        }
-        assertThat(plan).as("计划内的 Run 都应拿到结论").isEmpty();
+        // 计划外的 Run 领取后不处理：它们的 Run 停在 RUNNING（技术层面"还没结论"）
+        completeRuns(plan, Set.of(), leaveUnfinished);
         return new Prepared(experimentId, runIds);
     }
 
@@ -596,13 +612,13 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, 3);
         String experimentId = createExperiment(scenario, 2, 1);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
         List<String> baseline = runsOfTarget(experimentId, "target-1");
         List<String> candidate = runsOfTarget(experimentId, "target-2");
-        submitPlan(experimentId, Map.of(
-                "target-1", repeatVerdict(baseline.size(), baselineVerdict, thirdVerdict),
-                "target-2", repeatVerdict(candidate.size(), candidateVerdict, thirdVerdict)));
-        return new Prepared(experimentId, runIds);
+        Map<String, String> plan = new LinkedHashMap<>();
+        putVerdicts(plan, baseline, repeatVerdict(baseline.size(), baselineVerdict, thirdVerdict));
+        putVerdicts(plan, candidate, repeatVerdict(candidate.size(), candidateVerdict, thirdVerdict));
+        completeRuns(plan, Set.of(), Set.of());
+        return new Prepared(experimentId, concat(baseline, candidate));
     }
 
     /**
@@ -615,12 +631,16 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, 1);
         String experimentId = createExperiment(scenario, 2, 2);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
-        assertThat(runIds).as("1 用例 × 2 重复 × 2 Target").hasSize(4);
-        submitPlan(experimentId, Map.of(
-                "target-1", List.of(baselineVerdict, baselineVerdict),
-                "target-2", List.of(candidateVerdict, candidateVerdict)));
-        return new Prepared(experimentId, runIds);
+        List<String> baseline = runsOfTarget(experimentId, "target-1");
+        List<String> candidate = runsOfTarget(experimentId, "target-2");
+        assertThat(baseline).as("1 用例 × 2 重复").hasSize(2);
+        assertThat(candidate).hasSize(2);
+
+        Map<String, String> plan = new LinkedHashMap<>();
+        putVerdicts(plan, baseline, List.of(baselineVerdict, baselineVerdict));
+        putVerdicts(plan, candidate, List.of(candidateVerdict, candidateVerdict));
+        completeRuns(plan, Set.of(), Set.of());
+        return new Prepared(experimentId, concat(baseline, candidate));
     }
 
     /**
@@ -636,11 +656,16 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, 3);
         String experimentId = createExperiment(scenario, 2, 1);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
-        assertThat(runIds).as("3 用例 × 1 重复 × 2 Target").hasSize(6);
-        submitPlan(experimentId, Map.of(
-                "target-1", baselineVerdicts, "target-2", candidateVerdicts));
-        return new Prepared(experimentId, runIds);
+        List<String> baseline = runsOfTarget(experimentId, "target-1");
+        List<String> candidate = runsOfTarget(experimentId, "target-2");
+        assertThat(baseline).as("3 用例 × 1 重复").hasSize(3);
+        assertThat(candidate).hasSize(3);
+
+        Map<String, String> plan = new LinkedHashMap<>();
+        putVerdicts(plan, baseline, baselineVerdicts);
+        putVerdicts(plan, candidate, candidateVerdicts);
+        completeRuns(plan, Set.of(), Set.of());
+        return new Prepared(experimentId, concat(baseline, candidate));
     }
 
     /**
@@ -656,7 +681,6 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, 3);
         String experimentId = createExperiment(scenario, 2, 1);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
         List<String> baselineRuns = runsOfTarget(experimentId, "target-1");
         List<String> candidateRuns = runsOfTarget(experimentId, "target-2");
         assertThat(candidateRuns).hasSize(3);
@@ -667,8 +691,8 @@ class ReportAggregationIT extends AbstractExecutionIT {
         plan.put(baselineRuns.get(1), "PASS");
         plan.put(candidateRuns.get(1), "FAIL");
         plan.put(baselineRuns.get(2), "PASS");
-        drainEvaluation(experimentId, plan, Set.of(candidateRuns.get(2)));
-        return new Prepared(experimentId, runIds);
+        completeRuns(plan, Set.of(candidateRuns.get(2)), Set.of());
+        return new Prepared(experimentId, concat(baselineRuns, candidateRuns));
     }
 
     /**
@@ -684,20 +708,19 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, 3);
         String experimentId = createExperiment(scenario, 2, 1);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
+        List<String> baselineRuns = runsOfTarget(experimentId, "target-1");
         List<String> candidateRuns = runsOfTarget(experimentId, "target-2");
         assertThat(candidateRuns).hasSize(3);
 
         // 前两个槽位正常评（1 个回归），第三个槽位的候选侧留给技术失败注入
         Map<String, String> plan = new LinkedHashMap<>();
-        List<String> baselineRuns = runsOfTarget(experimentId, "target-1");
         for (int i = 0; i < 2; i++) {
             plan.put(baselineRuns.get(i), baselineVerdict);
             plan.put(candidateRuns.get(i), candidateVerdict);
         }
         plan.put(baselineRuns.get(2), baselineVerdict);
-        drainEvaluation(experimentId, plan, Set.of(candidateRuns.get(2)));
-        return new Prepared(experimentId, runIds);
+        completeRuns(plan, Set.of(candidateRuns.get(2)), Set.of());
+        return new Prepared(experimentId, concat(baselineRuns, candidateRuns));
     }
 
     /**
@@ -712,85 +735,34 @@ class ReportAggregationIT extends AbstractExecutionIT {
         Scenario scenario = scenarioWith(planVersionId, 2);
         String experimentId = createExperiment(scenario, 2, 1);
         start(experimentId, idem("start"));
-        List<String> runIds = finishRuns(experimentId);
+        List<String> baselineRuns = runsOfTarget(experimentId, "target-1");
         List<String> candidateRuns = runsOfTarget(experimentId, "target-2");
         assertThat(candidateRuns).as("2 用例 × 1 重复 × 1 Target").hasSize(2);
 
-        // 候选第 1 个槽位留给技术失败注入：同一个 Job 会被反复领取、反复失败，直到重试耗尽
+        // 候选第 1 个槽位留给技术失败注入：它会反复领取、反复失败，直到重试耗尽
         Map<String, String> plan = new LinkedHashMap<>();
-        runsOfTarget(experimentId, "target-1").forEach(runId -> plan.put(runId, "PASS"));
+        putVerdicts(plan, baselineRuns, List.of("PASS", "PASS"));
         plan.put(candidateRuns.get(1), "PASS");
-        drainEvaluation(experimentId, plan, Set.of(candidateRuns.get(0)));
+        completeRuns(plan, Set.of(candidateRuns.get(0)), Set.of());
 
         assertThat(runStatus(candidateRuns.get(1)))
                 .as("正常槽位已完成，与技术失败槽位区分开").isEqualTo("COMPLETED");
-        return new Prepared(experimentId, runIds);
+        return new Prepared(experimentId, concat(baselineRuns, candidateRuns));
     }
 
-    /** 领取并封口该实验下所有 Run（走真实 Worker 协议）。 */
-    /**
-     * 领取并封口该实验下所有 Run（走真实 Worker 协议）。
-     *
-     * <p>必须循环领取：{@code maxTasks} 有上限（5），而实验可能有 6 个以上 Run。
-     * 只领一轮会让尾部 Run 永远停在 QUEUED——它在报告里表现为"缺失槽位"，
-     * 但缺失的原因是测试自己没跑完，不是被测行为。
-     */
-    private List<String> finishRuns(String experimentId) {
-        List<String> runIds = new ArrayList<>();
-        for (int round = 0; round < 20; round++) {
-            List<JsonNode> tasks = claimAs(workerId("runner"), "RUN:MOCK");
-            if (tasks.isEmpty()) {
-                break;
-            }
-            boolean progressed = false;
-            for (JsonNode task : tasks) {
-                String runId = task.path("runId").asText();
-                String owner = jdbc.queryForObject(
-                        "SELECT experiment_id FROM evaluation_runs WHERE id = ?",
-                        String.class, runId);
-                if (!experimentId.equals(owner)) {
-                    continue;
-                }
-                List<String> eventIds = appendEvents(task.path("attemptId").asText(),
-                        task.path("leaseToken").asText(), sampleEvents());
-                assertThat(completeRun(task.path("attemptId").asText(),
-                        task.path("leaseToken").asText(), "SUCCESS", "{\"answer\":\"42\"}",
-                        eventIds).getStatusCode().value()).isEqualTo(200);
-                runIds.add(runId);
-                progressed = true;
-            }
-            if (!progressed) {
-                // 本实验的 Run 已领完，剩下的属于别的用例
-                break;
-            }
+    /** 把结论按 Run 顺序铺进计划表。 */
+    private static void putVerdicts(Map<String, String> plan, List<String> runIds,
+                                    List<String> verdicts) {
+        assertThat(verdicts).as("结论数应与 Run 数一致").hasSize(runIds.size());
+        for (int i = 0; i < runIds.size(); i++) {
+            plan.put(runIds.get(i), verdicts.get(i));
         }
-        return runIds;
     }
 
-    /** 逐个领取评测 Job 并提交真实结论。 */
-    /**
-     * 按计划提交一批 Run 的结论。
-     *
-     * <p>刻意做成"先收集全部待提交 Run，再一次性领完并提交"：领取接口一次会返回多条任务，
-     * 如果边领边提交（每个 Run 领一次），第一次领到的其他任务会因为没提交而**继续持有租约**，
-     * 下一轮就领不到了——领不到不是断言失败，而是"这个 Run 没人评"，
-     * 报告里会表现为静默的缺失。
-     */
-private void submitPlan(String experimentId, Map<String, List<String>> byTarget) {
-        Map<String, String> plan = new LinkedHashMap<>();
-        byTarget.forEach((targetKey, verdicts) -> {
-            List<String> runIds = runsOfTarget(experimentId, targetKey);
-            if (verdicts == null) {
-                runIds.forEach(runId -> plan.put(runId, "PASS"));
-                return;
-            }
-            assertThat(verdicts).as("Target %s 的结论数应与 Run 数一致", targetKey)
-                    .hasSize(runIds.size());
-            for (int i = 0; i < runIds.size(); i++) {
-                plan.put(runIds.get(i), verdicts.get(i));
-            }
-        });
-        drainEvaluation(experimentId, plan);
+    private static List<String> concat(List<String> left, List<String> right) {
+        List<String> all = new ArrayList<>(left);
+        all.addAll(right);
+        return all;
     }
 
     /** 第一个槽位用 first，其余用 rest。 */
@@ -803,51 +775,55 @@ private void submitPlan(String experimentId, Map<String, List<String>> byTarget)
     }
 
     /**
-     * 反复领取并提交，直到计划里的 Run 全部拿到结论。
+     * 反复领取并把「执行结果 + 结论」一次交回，直到计划里的 Run 全部拿到结论。
      *
-     * <p>循环而不是一次性：Job 之间按 {@code executionOrder} 串行，
-     * 后面的 Job 在前面的完成前可能还领不到；而且领取有 {@code maxTasks} 上限，
-     * 一次领不完时剩下的会一直持有租约，再领就领不到了。
+     * <p><b>为什么是"一次交回"</b>：V3 里一题一任务。执行与评测不再是两个队列、
+     * 两个 Worker，因此这里也没有"先封口、再领 Job、再提交结论"的三段式；
+     * 一条 Run 只被领取一次、只被交回一次，测试构造的路径与生产完全一致。
      *
-     * <p>遇到计划外的 Run 直接失败而不是给它编个结论：领到计划外的 Job 说明构造有
-     * 意外副作用（跨用例残留或重复建实验），随手给它一个 PASS 会把问题掩盖成
-     * "数字看起来正常"。
+     * <p><b>为什么循环而不是放手领完</b>：领取有 {@code maxTasks} 上限（5），
+     * 实验可能有 6 个以上 Run；只领一轮会让尾部 Run 永远停在 QUEUED——
+     * 它在报告里表现为"缺失槽位"，但缺失的原因是测试自己没跑完，不是被测行为。
+     *
+     * @param plan               Run → 结论；不在表里的不提交
+     * @param techFailureRunIds  要走到技术终态的 Run；它们不会产生任何质量结论
+     * @param leaveUnfinished    被领取后故意不提交的 Run（用于构造"槽位缺失"）
      */
-    private void drainEvaluation(String experimentId, Map<String, String> plan) {
-        drainEvaluation(experimentId, plan, Set.of());
-    }
-
-    /**
-     * 提交计划内结论，同时把 {@code techFailureRunIds} 里的槽位反复失败到重试耗尽。
-     *
-     * <p>技术失败必须在**同一次领取循环里**注入，不能拆成"先排空其余 Job、再单独
-     * 领取这个"：领取一次会返回多条任务，跳过而不处理的那条会一直持有租约，
-     * 下一轮就再也领不到——现象是"任务不存在"，而真实原因是测试自己持着租约。
-     * 合并后每条技术失败槽位都完整走完 领取→失败→退避→再领取→…→耗尽 的真实路径。
-     *
-     * @param techFailureRunIds 需要走到技术终态的 Run；它们不会产生任何质量结论
-     */
-    private void drainEvaluation(String experimentId, Map<String, String> plan,
-                                 Set<String> techFailureRunIds) {
+    private void completeRuns(Map<String, String> plan, Set<String> techFailureRunIds,
+                              Set<String> leaveUnfinished) {
         Map<String, String> remaining = new LinkedHashMap<>(plan);
         Set<String> failing = new LinkedHashSet<>(techFailureRunIds);
+        Set<String> untouched = new LinkedHashSet<>(leaveUnfinished);
         Set<String> exhausted = new LinkedHashSet<>();
-        // 单次循环要容纳 正常提交 + 技术失败重试（默认 3 次），留足轮数
+        // 单次循环要容纳 正常提交 + 技术失败重试（默认 2 次），留足轮数
         for (int round = 0; round < 20; round++) {
-            if (remaining.isEmpty() && exhausted.size() == techFailureRunIds.size()) {
+            if (remaining.isEmpty() && exhausted.size() == failing.size()) {
                 break;
             }
-            List<JsonNode> tasks = claimAs(workerId("eval"), "EVAL:output.non_empty");
+            List<JsonNode> tasks = claimAs(workerId("runner"), "RUN:MOCK");
             if (tasks.isEmpty()) {
                 break;
             }
+            boolean progressed = false;
             for (JsonNode task : tasks) {
                 String runId = task.path("runId").asText();
+                String attemptId = task.path("attemptId").asText();
+                String token = task.path("leaseToken").asText();
+                if (untouched.contains(runId)) {
+                    // 故意不交回：租约留在手上，本轮结束它就停在 RUNNING
+                    progressed = true;
+                    continue;
+                }
                 String verdict = remaining.remove(runId);
                 if (verdict != null) {
-                    completeClaimed(task, verdict, scoreOf(verdict), "报告测试注入",
-                            "[]", "{\"empty\":false}", "RULE");
+                    List<String> eventIds = appendEvents(attemptId, token, sampleEvents());
+                    ResponseEntity<String> done = completeRunWith(attemptId, token, "SUCCESS",
+                            "{\"answer\":\"42\"}", eventIds,
+                            evals(task, verdict, scoreOf(verdict), "报告测试注入"));
+                    assertThat(done.getStatusCode().value())
+                            .as("提交 Run 结论: %s", done.getBody()).isEqualTo(200);
                     assertThat(runStatus(runId)).isEqualTo("COMPLETED");
+                    progressed = true;
                     continue;
                 }
                 if (!failing.contains(runId)) {
@@ -855,23 +831,25 @@ private void submitPlan(String experimentId, Map<String, List<String>> byTarget)
                             "领到了计划外的 Run " + runId + "，本用例的构造有副作用");
                 }
                 // 技术失败：注入可重试失败，并把退避窗口提前以便立刻进入下一次尝试
-                String jobId = singleJobId(runId);
-                jobFail(task.path("attemptId").asText(), task.path("leaseToken").asText(),
-                        "TRACE_FETCH_FAILED", true);
-                if ("FAILED".equals(jobStatus(jobId))) {
+                fail(attemptId, token, "TRACE_FETCH_FAILED", true);
+                if ("FAILED".equals(runStatus(runId))) {
                     exhausted.add(runId);
                 } else {
-                    forceRetryDue(jobId);
+                    forceRetryDue(runId);
                 }
+                progressed = true;
+            }
+            if (!progressed) {
+                break;
             }
         }
         assertThat(remaining).as("计划内的 Run 都应拿到结论").isEmpty();
         for (String runId : techFailureRunIds) {
             assertThat(runStatus(runId))
                     .as("技术失败槽位 %s 应走到终态", runId).isEqualTo("FAILED");
-            assertThat(resultCount(singleJobId(runId)))
+            assertThat(resultCount(runId))
                     .as("技术失败不产生质量结论").isZero();
-            assertThat(attemptStatuses(singleJobId(runId)))
+            assertThat(attemptStatuses(runId))
                     .as("应真实重试到耗尽，而不是一步置为失败").hasSizeGreaterThanOrEqualTo(2);
         }
     }
@@ -989,18 +967,14 @@ private void submitPlan(String experimentId, Map<String, List<String>> byTarget)
      * <p>删除顺序受外键约束：先断循环引用列，再自底向上删。
      * 刻意用真删而不是"标记缺失"，因为要验证的正是"报告能否处理槽位真的不存在"
      * ——离线导入只覆盖部分用例时就是这个形态。
+     *
+     * <p>V3 之后这里短了一整条"回执 → Job → 批次"的链路：结论直接按
+     * {@code run_id} 挂在 Run 上，删起来只需要一路向上。
      */
     private void deleteRunFully(String runId) {
-        jdbc.update("DELETE FROM evaluation_results WHERE job_id IN"
-                + " (SELECT id FROM evaluation_jobs WHERE run_id = ?)", runId);
-        jdbc.update("DELETE FROM evaluation_job_attempts WHERE job_id IN"
-                + " (SELECT id FROM evaluation_jobs WHERE run_id = ?)", runId);
-        jdbc.update("UPDATE evaluation_jobs SET active_attempt_id = NULL WHERE run_id = ?",
-                runId);
-        jdbc.update("DELETE FROM evaluation_jobs WHERE run_id = ?", runId);
-        jdbc.update("DELETE FROM evaluation_batch_runs WHERE run_id = ?", runId);
+        jdbc.update("DELETE FROM evaluation_results WHERE run_id = ?", runId);
         jdbc.update("UPDATE evaluation_runs SET active_attempt_id = NULL,"
-                + " accepted_attempt_id = NULL WHERE id = ?", runId);
+                + " accepted_attempt_id = NULL, output_artifact_id = NULL WHERE id = ?", runId);
         jdbc.update("DELETE FROM trace_events WHERE run_id = ?", runId);
         jdbc.update("DELETE FROM run_attempts WHERE run_id = ?", runId);
         jdbc.update("DELETE FROM evaluation_runs WHERE id = ?", runId);

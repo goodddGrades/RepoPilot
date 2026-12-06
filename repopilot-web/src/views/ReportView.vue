@@ -8,7 +8,6 @@ import { toastError } from '@/utils/feedback'
 import type {
   AnnotationView,
   Average,
-  BatchScope,
   CostBreakdown,
   ExperimentReport,
   GateResult,
@@ -47,7 +46,8 @@ const errorText = ref('')
 const report = ref<ExperimentReport | null>(null)
 
 const query = reactive({
-  batchScope: 'INITIAL' as BatchScope,
+  /** 0 = 最新轮（不传 evalRound，由后端决定）；>0 = 指定轮次 */
+  evalRound: 0,
   annotationView: 'AUTOMATIC' as AnnotationView,
   baselineTargetKey: '',
   candidateTargetKey: '',
@@ -55,6 +55,19 @@ const query = reactive({
   outcomeFilter: '' as PairOutcome | '',
   page: 1,
   pageSize: 20,
+})
+
+/**
+ * 已知的最新轮次。
+ *
+ * 只在"没指定轮次"的那次响应里更新：指定轮次时后端回的是那一轮，
+ * 拿它当上限会让下拉列表随着用户选择不断缩水。
+ */
+const latestRound = ref<number | null>(null)
+
+const roundOptions = computed(() => {
+  const latest = latestRound.value ?? 0
+  return Array.from({ length: latest }, (_, index) => index + 1)
 })
 
 const experimentId = computed(() => String(route.params.id ?? ''))
@@ -68,11 +81,14 @@ async function load(): Promise<void> {
   errorText.value = ''
   try {
     report.value = await getExperimentReport(experimentId.value, {
-      batchScope: query.batchScope,
+      evalRound: query.evalRound > 0 ? query.evalRound : undefined,
       annotationView: query.annotationView,
       baselineTargetKey: query.baselineTargetKey || undefined,
       candidateTargetKey: query.candidateTargetKey || undefined,
     })
+    if (query.evalRound === 0) {
+      latestRound.value = report.value.header.evalRound
+    }
     // Target 选项以服务端返回为准：前端不猜有哪些 Target
     if (!query.candidateTargetKey && report.value.targets.length >= 2) {
       query.candidateTargetKey = report.value.targets[1].targetKey
@@ -89,11 +105,19 @@ async function load(): Promise<void> {
 onMounted(load)
 
 watch(
-  () => [query.batchScope, query.annotationView, query.baselineTargetKey, query.candidateTargetKey],
+  () => [query.evalRound, query.annotationView, query.baselineTargetKey, query.candidateTargetKey],
   () => {
     query.page = 1
     void load()
   },
+)
+
+/** 是否在看历史轮：用来提醒"这是旧口径的结论，不是现在的分数"。 */
+const viewingHistoricalRound = computed(
+  () =>
+    query.evalRound > 0 &&
+    latestRound.value !== null &&
+    query.evalRound < latestRound.value,
 )
 
 // ------------------------------------------------------------------ 比率与数值
@@ -315,10 +339,20 @@ function barWidth(value: number, distribution?: VerdictDistribution | null): str
           <div class="page__toolbar">
             <span>报告筛选</span>
             <div class="page__toolbar-group">
-              <el-radio-group v-model="query.batchScope" size="small">
-                <el-radio-button value="INITIAL">初始批次</el-radio-button>
-                <el-radio-button value="LATEST">最新批次</el-radio-button>
-              </el-radio-group>
+              <el-select
+                :model-value="query.evalRound"
+                size="small"
+                style="width: 150px"
+                @change="query.evalRound = Number($event)"
+              >
+                <el-option :value="0" label="最新轮次" />
+                <el-option
+                  v-for="round in roundOptions"
+                  :key="round"
+                  :value="round"
+                  :label="`第 ${round} 轮`"
+                />
+              </el-select>
               <el-radio-group v-model="query.annotationView" size="small">
                 <el-radio-button value="AUTOMATIC">自动结论</el-radio-button>
                 <el-radio-button value="REVIEWED">含人工复核</el-radio-button>
@@ -356,14 +390,15 @@ function barWidth(value: number, distribution?: VerdictDistribution | null): str
         <el-empty v-if="!report && !loading" description="暂无报告数据" :image-size="72" />
 
         <template v-else-if="report">
-          <!-- 批次上下文：原样展示，不在前端推断 -->
+          <!-- 轮次上下文：原样展示，不在前端推断 -->
           <el-descriptions :column="4" size="small" border>
             <el-descriptions-item label="实验">{{ report.header.experimentName ?? report.header.experimentId }}</el-descriptions-item>
             <el-descriptions-item label="实验状态">{{ report.header.experimentStatus }}</el-descriptions-item>
-            <el-descriptions-item label="批次">
-              第 {{ report.header.batchNo }} 批（{{ report.header.batchScope }}）·{{ report.header.batchStatus }}
+            <el-descriptions-item label="评测轮次">
+              第 {{ report.header.evalRound }} 轮
+              <span v-if="viewingHistoricalRound" class="muted">（历史轮）</span>
+              <span v-else class="muted">（最新轮）</span>
             </el-descriptions-item>
-            <el-descriptions-item label="触发方式">{{ report.header.triggerType }}</el-descriptions-item>
             <el-descriptions-item label="方案版本">
               v{{ report.header.planVersion ?? '—' }}
             </el-descriptions-item>
@@ -375,7 +410,20 @@ function barWidth(value: number, distribution?: VerdictDistribution | null): str
             <el-descriptions-item label="结论视图">
               {{ report.header.annotationView === 'REVIEWED' ? '自动结论 + 人工复核' : '仅自动结论' }}
             </el-descriptions-item>
+            <el-descriptions-item label="方案 ID">
+              <span class="mono">{{ report.header.planVersionId }}</span>
+            </el-descriptions-item>
           </el-descriptions>
+
+          <el-alert
+            v-if="viewingHistoricalRound"
+            type="info"
+            :closable="false"
+            show-icon
+            style="margin-top: 12px"
+            title="当前为历史轮次的结论"
+            description="重评只重新打分、不重跑 Agent，历史轮次各自保留了当时的方案快照。这里显示的是第 N 轮用旧方案算出来的结果，不是现在的分数。"
+          />
 
           <el-alert
             v-if="report.header.annotationView === 'REVIEWED'"

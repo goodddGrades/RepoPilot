@@ -25,14 +25,15 @@ public class ReviewedVerdictQueryService {
     /**
      * 一条已审核人工结论。
      *
-     * @param slotKey   覆盖目标的键：Job 级为 {@code jobId}，Run 级为 {@code runId}
-     * @param runId     所属 Run
-     * @param jobId     绑定的 Job；Run 级复核任务为 {@code null}（表示覆盖该 Run 全部算子）
-     * @param verdict   人工结论；已是字典内取值
+     * @param slotKey    覆盖目标的键：方案项级为 {@code planItemId}，Run 级为 {@code runId}
+     * @param runId      所属 Run
+     * @param planItemId 绑定的方案项；Run 级复核任务为 {@code null}（表示覆盖该 Run 该轮全部算子）
+     * @param evalRound  复核针对的轮次；报告只能覆盖同一轮的结论
+     * @param verdict    人工结论；已是字典内取值
      * @param reviewedAt 审核时间
      */
-    public record Row(String slotKey, String runId, String jobId, String verdict,
-                      java.time.Instant reviewedAt) {
+    public record Row(String slotKey, String runId, String planItemId, Integer evalRound,
+                      String verdict, java.time.Instant reviewedAt) {
     }
 
     private final AnnotationRecordMapper recordMapper;
@@ -51,9 +52,10 @@ public class ReviewedVerdictQueryService {
     public List<Row> reviewedVerdictsOfExperiment(String experimentId) {
         return recordMapper.listReviewedVerdictsOfExperiment(experimentId).stream()
                 .map(row -> new Row(
-                        row.slotJobId != null ? row.slotJobId : row.slotRunId,
+                        row.slotPlanItemId != null ? row.slotPlanItemId : row.slotRunId,
                         row.slotRunId,
-                        row.slotJobId,
+                        row.slotPlanItemId,
+                        row.slotEvalRound,
                         row.verdict,
                         row.createdAt))
                 .toList();

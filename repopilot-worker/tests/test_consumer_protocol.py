@@ -16,8 +16,14 @@ from typing import Any
 import pytest
 
 from app.config import Settings
-from app.consumer import (ConsumeSummary, ConsumerError, RabbitConsumer, decode_envelope,
-                          validate_envelope)
+from app.consumer import (
+    ConsumeSummary,
+    ConsumerError,
+    RabbitConsumer,
+    decode_envelope,
+    resolve_target,
+    validate_envelope,
+)
 
 
 def make_settings(**overrides: Any) -> Settings:
@@ -513,8 +519,15 @@ def test_message_names_the_task_it_wants_executed():
     seen.clear()
     handle(consumer, valid_envelope(eventType="evaluation.ready",
                                     payload={"jobId": "01M5JOB000000000000000000"}), FakeChannel())
-    assert seen == [("EVALUATION", "01M5JOB000000000000000000")], \
-        "evaluation.ready 应解出 EVALUATION + jobId（不是 runId）"
+    assert seen == [(None, None)], \
+        "V3 起 evaluation.ready 已退役：不再点名评测任务，退化为扫库兜底"
+
+    # 这条断言不是"删掉的断言"，而是新模型下的正确结局：
+    # 一题一任务之后评测没有独立的唤醒链，硬把它解释成 ("EVALUATION", jobId)
+    # 会让 Worker 去抢一个不存在的 jobId，每次都 404，日志里全是噪声
+    assert resolve_target(decode_envelope(valid_envelope(
+        eventType="run.finished", payload={"runId": "01M5RUN000000000000000000"}))) \
+        == ("RUN", "01M5RUN000000000000000000"), "run.finished 仍指向同一个 Run"
 
     # 不点名任务的事件退回扫库兜底：两个参数都是 None
     seen.clear()

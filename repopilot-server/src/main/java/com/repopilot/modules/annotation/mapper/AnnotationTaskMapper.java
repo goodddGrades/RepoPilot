@@ -31,17 +31,16 @@ public interface AnnotationTaskMapper {
      * {@code "SELECT " + COLUMNS} 会拼成 {@code SELECTid, ...} 这种缺空格的 SQL，
      * 而这种错误编译期发现不了，只会在运行时炸。
      */
-    String COLUMNS = "id, run_id, evaluation_plan_item_id, eval_round, evaluation_job_id,"
+    String COLUMNS = "id, run_id, evaluation_plan_item_id, eval_round,"
             + " status, assignee_id, claimed_at,"
             + " submitted_at, reviewed_at, version, created_at, updated_at";
 
     @Insert("""
-            INSERT INTO annotation_tasks (id, run_id, evaluation_plan_item_id, eval_round, evaluation_job_id, status, assignee_id, claimed_at, submitted_at, reviewed_at, version, created_at, updated_at)
+            INSERT INTO annotation_tasks (id, run_id, evaluation_plan_item_id, eval_round, status, assignee_id, claimed_at, submitted_at, reviewed_at, version, created_at, updated_at)
             VALUES (#{id,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{runId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{evaluationPlanItemId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{evalRound},
-                   #{evaluationJobId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{status},
                    #{assigneeId},
                    #{claimedAt},

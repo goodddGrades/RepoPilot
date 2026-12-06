@@ -89,13 +89,15 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
     void businessQueuesDeadLetter() {
         // V2 只剩两层拓扑，断言因此变得简单而严格：
         //
-        // * 业务队列（run.ready / evaluation.ready / experiment.finished）
+        // * 业务队列（run.ready / experiment.finished）
         //   的 DLX 指向 repopilot.events.dlx——消费失败且不可重试时 reject 进 DLQ。
         // * 死信队列自己不带 DLX（它是终点）。
         //
         // V1 还有 3 个退避等待队列（DLX→再发布交换机）与 1 个再发布队列，
         // 那些断言随拓扑一起删除了——留着会要求一个不存在的 DLX，
         // 让"测试全绿"变成"测试在验证历史"。
+        // V3 又少了一个：evaluation.ready 不再是独立事件类型，
+        // 评测与执行是同一条唤醒链，因此业务队列从 3 个变成 2 个。
         List<String> declared = declarer.declare();
 
         List<String> businessQueues = declared.stream()
@@ -134,9 +136,16 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
     void deadLetterBindsEveryBusinessKey() {
         // 这是实测踩过的坑：初版 DLQ 只绑 dead.*，而 basic_reject 无法设置
         // 死信 routing key，死信沿用原 key 到达 DLX 后匹配不到队列、被丢弃。
+        //
+        // 断言用 containsExactlyInAnyOrder 而不是 contains：DLQ 是**全量**绑定，
+        // 多绑一个 key 就意味着多一条会进来的死信路径。V3 删掉 evaluation.ready 之后，
+        // 这里再多一个 key 反而是 bug（那说明还有第二条评测唤醒链）。
         assertThat(RabbitTopology.DEAD_LETTER_KEYS)
-                .contains(RabbitTopology.RK_RUN_READY, RabbitTopology.RK_EVALUATION_READY,
+                .containsExactlyInAnyOrder(RabbitTopology.RK_RUN_READY,
                         RabbitTopology.RK_RUN_FINISHED, RabbitTopology.RK_EXPERIMENT_FINISHED);
+        assertThat(RabbitTopology.DEAD_LETTER_KEYS)
+                .as("V3 起评测不再单独唤醒：一题一任务，只有 run.* 这两条链")
+                .doesNotContain("evaluation.ready");
         assertThat(RabbitTopology.DEAD_LETTER_KEYS)
                 .as("DLQ 不能用通配符：新增事件类型时应由声明处强制决定")
                 .noneMatch(k -> k.contains("*") || k.contains("#"));

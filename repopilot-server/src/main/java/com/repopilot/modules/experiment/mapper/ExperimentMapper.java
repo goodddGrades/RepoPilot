@@ -170,6 +170,28 @@ public interface ExperimentMapper {
     int markRunning(@Param("id") String id, @Param("updatedAt") Instant updatedAt);
 
     /**
+     * 重评把已经收口的实验拉回 {@code RUNNING}。
+     *
+     * <p><b>为什么必须是状态迁移，而不是"实验说 COMPLETED、库里却有 Run 在评测"：</b>
+     * 实验状态是"此刻还有没有在途工作"的唯一概括，报告门禁、取消、收口聚合都读它。
+     * 若重评不拉回 {@code RUNNING}，领取侧的 {@code e.status IN ('QUEUED','RUNNING')}
+     * 会把整轮重评排除在外——表现为"接口返回 202，Worker 永远领不到任务"。
+     *
+     * <p>只接受已收口的非取消终态；{@code CANCELLED} 不回 {@code RUNNING}
+     * （取消是用户裁决，重评不能把它复活）。{@code finished_at} 一并清空：
+     * 它还留在库里会让详情页显示"运行中，却有一个收口时间"。
+     */
+    @Update("""
+            UPDATE experiments
+               SET status = 'RUNNING',
+                   finished_at = NULL,
+                   updated_at = #{updatedAt}
+             WHERE id = #{id}
+               AND status IN ('COMPLETED', 'PARTIAL_FAILED')
+            """)
+    int reopenForReevaluation(@Param("id") String id, @Param("updatedAt") Instant updatedAt);
+
+    /**
      * 带前置状态的条件更新。
      *
      * <p>聚合与取消都走这里：{@code WHERE status = expected} 让"读到旧状态再写"的竞态

@@ -5,9 +5,8 @@ import { ArrowLeft, DataAnalysis, Refresh, Upload, VideoPlay } from '@element-pl
 
 import * as experimentApi from '@/api/experiments'
 import * as evaluationApi from '@/api/evaluation'
+import { newIdempotencyKey } from '@/api/http'
 import type {
-  EvaluationBatchStatus,
-  EvaluationBatchView,
   ExperimentStatus,
   ExperimentView,
   RunStatus,
@@ -71,7 +70,7 @@ async function loadRuns(): Promise<void> {
 }
 
 async function reload(): Promise<void> {
-  await Promise.all([loadExperiment(), loadRuns(), loadBatches()])
+  await Promise.all([loadExperiment(), loadRuns()])
 }
 
 onMounted(reload)
@@ -183,119 +182,85 @@ const waitingHint = computed(() => {
   )
 })
 
-/* ---------------- 评测批次 ---------------- */
+/* ---------------- 重评（V3：轮次，不是批次） ---------------- */
 
-const batches = ref<EvaluationBatchView[]>([])
-const batchLoading = ref(false)
-
-/** INITIAL 批次随实验启动创建、随实验取消；页面只允许取消重评批次。 */
-const BATCH_STATUS_TEXT: Record<EvaluationBatchStatus, string> = {
-  PENDING: '等待执行',
-  RUNNING: '评测中',
-  COMPLETED: '已完成',
-  PARTIAL_FAILED: '部分失败',
-  FAILED: '失败',
-  CANCELLED: '已取消',
-}
-
-const BATCH_STATUS_TAG: Record<
-  EvaluationBatchStatus,
-  'info' | 'primary' | 'success' | 'warning' | 'danger'
-> = {
-  PENDING: 'info',
-  RUNNING: 'primary',
-  COMPLETED: 'success',
-  PARTIAL_FAILED: 'warning',
-  FAILED: 'danger',
-  CANCELLED: 'info',
-}
-
-const TRIGGER_TEXT: Record<string, string> = {
-  INITIAL: '初始',
-  REEVALUATION: '重评',
-  MANUAL: '手动',
-}
-
-async function loadBatches(): Promise<void> {
-  if (!experimentId.value) {
-    return
-  }
-  batchLoading.value = true
-  try {
-    const page = await evaluationApi.listEvaluationBatches(experimentId.value, {
-      page: 1,
-      pageSize: 50,
-    })
-    batches.value = page.items
-  } catch (error) {
-    toastError(error, '加载评测批次失败')
-  } finally {
-    batchLoading.value = false
-  }
-}
-
-/** 新建重评批次对话框。 */
+/**
+ * 重评 = 对已完成的 Run 重新打分，**不重跑 Agent**。
+ *
+ * V3 里没有"批次"这个容器了：一次重评只是把选中的 Run 推进到下一轮，
+ * 历史轮次的结论原样保留。因此这里不需要"批次列表""批次进度""取消批次"
+ * 一整套 UI —— 只有"选 Run + 可选换方案版本 → 开下一轮"。
+ */
 const reevalVisible = ref(false)
 const reevalSubmitting = ref(false)
 const reevalForm = reactive({
+  /** 空字符串表示沿用实验当前绑定的方案版本 */
   planVersionId: '',
-  scope: 'ALL' as 'ALL' | 'SELECTED',
   runIds: [] as string[],
 })
 
-const canCreateBatch = computed(() =>
-  ['QUEUED', 'RUNNING', 'COMPLETED', 'PARTIAL_FAILED'].includes(
-    experiment.value?.status ?? '',
-  ),
+/**
+ * 只有已封口且 COMPLETED 的 Run 才能重评：没封口意味着执行还没结束，
+ * 非 COMPLETED 意味着上一轮就没有正常结束——对"没有结论"再评一次没有意义。
+ */
+const selectableRuns = computed(() =>
+  runs.value.filter((run) => run.sealedAt && run.status === 'COMPLETED'),
+)
+
+const canReevaluate = computed(
+  () =>
+    ['QUEUED', 'RUNNING', 'COMPLETED', 'PARTIAL_FAILED'].includes(experiment.value?.status ?? '') &&
+    selectableRuns.value.length > 0,
 )
 
 function openReevalDialog(): void {
-  reevalForm.planVersionId = experiment.value?.evaluationPlanVersionId ?? ''
-  reevalForm.scope = 'ALL'
-  reevalForm.runIds = []
+  reevalForm.planVersionId = ''
+  reevalForm.runIds = selectableRuns.value.map((run) => run.id)
   reevalVisible.value = true
 }
 
-/** 可勾选的是当前页里已封口的 Run——跨页选择做不到就明说，不假装支持。 */
-const selectableRuns = computed(() =>
-  runs.value.filter((run) => run.status === 'EVALUATING' || run.status === 'COMPLETED'),
-)
+/**
+ * 触发重评。
+ *
+ * 幂等键在打开对话框时生成，整次交互内复用：失败后重试仍是同一个请求，
+ * 不会因为"点了两次"开出两轮；成功后清空，下次打开对话框再开新一轮。
+ */
+const reevalKey = ref('')
 
-async function createReevalBatch(): Promise<void> {
+async function submitReevaluation(): Promise<void> {
+  if (!reevalForm.runIds.length) {
+    return
+  }
   reevalSubmitting.value = true
   try {
-    const batch = await evaluationApi.createEvaluationBatch(experimentId.value, {
-      planVersionId: reevalForm.planVersionId,
-      triggerType: 'REEVALUATION',
-      runIds: reevalForm.scope === 'SELECTED' ? reevalForm.runIds : undefined,
-      filter: reevalForm.scope === 'ALL' ? {} : undefined,
-    })
+    const receipt = await evaluationApi.createReevaluation(
+      experimentId.value,
+      {
+        planVersionId: reevalForm.planVersionId.trim() || undefined,
+        runIds: reevalForm.runIds,
+      },
+      reevalKey.value || undefined,
+    )
     reevalVisible.value = false
-    toastSuccess(`重评批次已创建（${batch.runCount} 个 Run），等待评测 Worker 领取`)
-    await loadBatches()
+    reevalKey.value = ''
+    const skipped = reevalForm.runIds.length - receipt.runCount
+    toastSuccess(
+      `已开启第 ${receipt.evalRound} 轮重评：${receipt.runCount} 个 Run 进入待评测` +
+        (skipped > 0 ? `（${skipped} 个已被其他请求抢先重评，本轮未计入）` : ''),
+    )
+    await loadRuns()
   } catch (error) {
-    toastError(error, '创建重评批次失败')
+    toastError(error, '触发重评失败')
   } finally {
     reevalSubmitting.value = false
   }
 }
 
-async function cancelBatch(batch: EvaluationBatchView): Promise<void> {
-  try {
-    await evaluationApi.cancelEvaluationBatch(batch.id, '前端取消')
-    toastSuccess('批次已取消，未终态任务不再执行')
-    await loadBatches()
-  } catch (error) {
-    toastError(error, '取消批次失败')
-  }
+/** 打开对话框时固定一个幂等键：连点两次不会开出两轮。 */
+function onReevalDialogOpened(): void {
+  reevalKey.value = newIdempotencyKey()
 }
 
-function batchCancelable(batch: EvaluationBatchView): boolean {
-  return (
-    batch.triggerType !== 'INITIAL' &&
-    (batch.status === 'PENDING' || batch.status === 'RUNNING')
-  )
-}
 </script>
 
 <template>
@@ -398,83 +363,48 @@ function batchCancelable(batch: EvaluationBatchView): boolean {
     <el-card class="page__card" shadow="never">
       <template #header>
         <div class="card-header">
-          <span>评测批次</span>
+          <span>评测</span>
           <span class="muted">
-            初始批次随实验启动创建；重评会新增批次，历史结果原样保留
+            一题一任务：Worker 领走 Run 之后把执行与规则/Judge 评分一条龙跑完，结论随执行一次交回。
+            重评只重新打分、不重跑 Agent，只把选中的 Run 推进到下一轮
           </span>
           <el-button
-            v-if="canCreateBatch"
+            v-if="canReevaluate"
             style="margin-left: auto"
             @click="openReevalDialog"
           >
-            新建重评批次
+            触发重评
           </el-button>
         </div>
       </template>
-      <el-table v-loading="batchLoading" :data="batches" size="small" style="width: 100%">
-        <el-table-column prop="batchNo" label="批次" width="80" />
-        <el-table-column label="来源" width="90">
-          <template #default="{ row }">{{ TRIGGER_TEXT[row.triggerType] ?? row.triggerType }}</template>
-        </el-table-column>
-        <el-table-column label="状态" width="110">
-          <template #default="{ row }">
-            <el-tag :type="BATCH_STATUS_TAG[row.status as EvaluationBatchStatus]" effect="light">
-              {{ BATCH_STATUS_TEXT[row.status as EvaluationBatchStatus] }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="runCount" label="Run 数" width="90" />
-        <el-table-column prop="expectedJobCount" label="任务总数" width="100" />
-        <el-table-column label="任务进度（待/中/成/败/跳）" min-width="200">
-          <template #default="{ row }">
-            <span class="mono">
-              {{ row.jobs.total > 0
-                ? `${row.jobs.pending} / ${row.jobs.running} / ${row.jobs.completed} / ${row.jobs.failed} / ${row.jobs.skipped}`
-                : '-' }}
-            </span>
-          </template>
-        </el-table-column>
-        <el-table-column label="方案版本" min-width="220">
-          <template #default="{ row }">
-            <span class="mono">{{ row.evaluationPlanVersionId }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="创建时间" width="170">
-          <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="90" fixed="right">
-          <template #default="{ row }">
-            <el-button
-              v-if="batchCancelable(row)"
-              link
-              type="danger"
-              @click="cancelBatch(row)"
-            >
-              取消
-            </el-button>
-          </template>
-        </el-table-column>
-        <template #empty>
-          <el-empty description="还没有评测批次（实验未提交）" />
-        </template>
-      </el-table>
+      <p class="muted" style="margin: 0 0 8px">
+        每个 Run 的规则/Judge 结论明细在「执行证据」页按轮次展示；这里不再有批次与任务队列进度——
+        一个 Run 是否评完，看它最新一轮的必需方案项是否都有结论。
+      </p>
+      <p v-if="!selectableRuns.length" class="muted" style="margin: 0">
+        当前页还没有可重评的 Run（需要已封口且已完成）。没有结论的 Run 不提供重评：
+        对"没有结论"再评一次仍然是"没有结论"。
+      </p>
+      <p v-else class="muted" style="margin: 0">
+        当前页有 {{ selectableRuns.length }} 个 Run 可重评。
+      </p>
     </el-card>
 
-    <el-dialog v-model="reevalVisible" title="新建重评批次" width="560px">
+    <el-dialog
+      v-model="reevalVisible"
+      title="触发重评"
+      width="620px"
+      @open="onReevalDialogOpened"
+    >
       <el-form label-width="100px">
         <el-form-item label="方案版本">
-          <el-input v-model="reevalForm.planVersionId" placeholder="评测方案版本 ID" />
+          <el-input v-model="reevalForm.planVersionId" placeholder="留空则沿用实验当前绑定的版本" />
           <div class="muted">
-            默认沿用实验创建时的方案版本；换成新版本即可对比"同一批 Run、两套算法"的结论
+            留空沿用实验创建时的方案版本；换成新版本即可对比「同一批 Run、两套算法」的结论。
+            历史轮次保留各自当初的方案快照，所以切回旧轮时看到的是老方案算出来的分。
           </div>
         </el-form-item>
-        <el-form-item label="重评范围">
-          <el-radio-group v-model="reevalForm.scope">
-            <el-radio value="ALL">全部可重评 Run（已封口）</el-radio>
-            <el-radio value="SELECTED">从下方 Run 列表勾选</el-radio>
-          </el-radio-group>
-        </el-form-item>
-        <el-form-item v-if="reevalForm.scope === 'SELECTED'" label="选择 Run">
+        <el-form-item label="选择 Run">
           <el-select
             v-model="reevalForm.runIds"
             multiple
@@ -489,6 +419,9 @@ function batchCancelable(batch: EvaluationBatchView): boolean {
               :value="run.id"
             />
           </el-select>
+          <div class="muted">
+            本版本不支持按条件批量选择，也不会跨页选择——选不到就明说，不假装支持。
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -496,10 +429,10 @@ function batchCancelable(batch: EvaluationBatchView): boolean {
         <el-button
           type="primary"
           :loading="reevalSubmitting"
-          :disabled="reevalForm.scope === 'SELECTED' && reevalForm.runIds.length === 0"
-          @click="createReevalBatch"
+          :disabled="reevalForm.runIds.length === 0"
+          @click="submitReevaluation"
         >
-          创建
+          开启下一轮
         </el-button>
       </template>
     </el-dialog>

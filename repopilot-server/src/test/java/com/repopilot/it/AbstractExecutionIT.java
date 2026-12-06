@@ -34,6 +34,15 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
 
     protected static final String WORKER_TOKEN = "it-worker-token";
 
+    /** 重试预算属于配置，不属于用例。写死数字会让"改了配置忘了改用例"变成一批莫名其妙的重试失败。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    protected com.repopilot.common.worker.WorkerProperties workerProps;
+
+    /** 单 Run 的尝试预算（含首次）。 */
+    protected int attemptBudget() {
+        return workerProps.maxAttemptsPerRun();
+    }
+
     /**
      * 每个用例从**干净的执行状态**开始。
      *
@@ -56,12 +65,8 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
         jdbc.update("DELETE FROM annotation_records");
         jdbc.update("DELETE FROM annotation_tasks");
         jdbc.update("DELETE FROM evaluation_results");
-        // TASK-007：Job 持有 active_attempt_id 循环引用 Attempt，先断开再删
-        jdbc.update("UPDATE evaluation_jobs SET active_attempt_id = NULL");
-        jdbc.update("DELETE FROM evaluation_job_attempts");
-        jdbc.update("DELETE FROM evaluation_jobs");
-        jdbc.update("DELETE FROM evaluation_batch_runs");
-        jdbc.update("DELETE FROM evaluation_batches");
+        // V3 之后没有评测 Job 与批次：一题一任务，结论直接挂在 Run 上。
+        // 这段清理因此短了一条"回执 → Job → 批次"的链路，只剩下 Run 域。
         jdbc.update("DELETE FROM trace_events");
         jdbc.update("DELETE FROM run_attempts");
         // 只删除 Run 侧产物：导入用的 Artifact 没有 run_id，属于 TASK-003 的用例数据
@@ -256,6 +261,10 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
         body.putObject("usage").put("totalTokens", 12);
         body.put("expectedEventCount", eventIds.size());
         body.put("eventManifestSha256", manifest(eventIds));
+        // V3：结论与执行结果同一次交回，缺必需项会被 400 拒绝。
+        // 这个辅助方法代表"正常封口"，因此默认补齐"全部方案项通过"；
+        // 想验证"缺结论被拒"的用例用 completeRunWith(..., null) 显式构造。
+        body.set("evaluations", evaluationsNode(defaultPassEvalsOfAttempt(attemptId)));
         return workerPost("/internal/v1/run-attempts/" + attemptId + "/complete", body);
     }
 
@@ -316,11 +325,16 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
     }
 
     // ==================================================================
-    // 评测侧助手（TASK-007 建立，TASK-009 复用）
+    // 评测侧助手（TASK-007 建立，TASK-009 复用，V3 按"一题一任务"重写）
     //
-    // 下沉到基类而不是各测试各写一份：标注工作台要验证"人工复核针对的是真实
-    // 评测结论"，就必须能造出真的 PENDING/FAILED Job 与真的 evaluation_results，
-    // 而这些素材的造法只有一条——走 Worker 协议真的领一次、真的提交一次。
+    // V3 之前这里有一整套 "jobComplete / jobFail / singleJobId / forceRetryDue"：
+    // 因为评测是**第二个任务**，测试必须扮演第二个 Worker 再领一次。
+    // 现在评测结论随同一次 /complete 交回，所以助手的形状变成了
+    // "把结论塞进完成请求" —— 少一次领取、少一张表、少一套重试时钟。
+    //
+    // 仍保留"真的走 Worker 协议"的做法（而不是直接 INSERT 结论）：
+    // 标注工作台、报告、门禁要验证的都是"真实协议产出的数据能否被正确读出"，
+    // 直接插表会让被测的校验路径整个跳过。
     // ==================================================================
 
     /** 方案里的一项：算子 + 串行顺序 + 算子配置。 */
@@ -329,6 +343,11 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
 
     protected static PlanItem item(String key, int order, String config) {
         return new PlanItem(key, order, config);
+    }
+
+    /** 一条待提交的评测结论。 */
+    protected record Eval(String planItemId, String verdict, BigDecimal score, String reason,
+                          String evidenceJson, String resultJson, String generatedBy) {
     }
 
     /** 在既有方案下追加一个已发布版本：需要"同 Run 不同方案版本"或自定义算子集时用。 */
@@ -380,7 +399,13 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
                 planVersionId, seed.planItemId());
     }
 
-    /** 以指定能力领取任务（{@code RUN:MOCK} 或 {@code EVAL:<算子 key>}）。 */
+    /**
+     * 以指定能力领取任务。
+     *
+     * <p>V3 起只有 {@code RUN:<runnerType>} 一种能力有意义：评测跟着执行走，
+     * 最后一个能领任务的人必须也能跑 Agent。{@code EVAL:*} 仍可被解析
+     * （旧 Worker 不会因为声明了它而报错），但它不再决定谁能领。
+     */
     protected List<JsonNode> claimAs(String workerId, String... capabilities) {
         ObjectNode body = objectMapper.createObjectNode();
         body.put("workerId", workerId);
@@ -409,9 +434,91 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
                 .orElseThrow(() -> new AssertionError("没有领到 Run " + runId + " 的任务"));
     }
 
-    /** 以字符串 JSON 提交执行结果（{@code outputJson} 传 null 表示没有输出）。 */
-    protected ResponseEntity<String> completeRun(String attemptId, String token, String outcome,
-                                                  String outputJson, List<String> eventIds) {
+    // ------------------------------------------------------------------ 方案项
+
+    /** 任务下发的方案项 id，顺序即执行顺序。 */
+    protected static List<String> planItemIds(JsonNode task) {
+        List<String> ids = new ArrayList<>();
+        task.path("input").path("planItems").forEach(node -> ids.add(node.path("planItemId").asText()));
+        return ids;
+    }
+
+    /** 按算子 key 找到任务里的方案项 id。 */
+    protected static String planItemIdOf(JsonNode task, String evaluatorKey) {
+        for (JsonNode node : task.path("input").path("planItems")) {
+            if (evaluatorKey.equals(node.path("evaluator").path("key").asText())) {
+                return node.path("planItemId").asText();
+            }
+        }
+        throw new AssertionError("任务里没有算子 " + evaluatorKey + " 的方案项");
+    }
+
+    /**
+     * 该方案项应该由谁生成结论。
+     *
+     * <p>服务端会校验这个一致性（{@code EvaluationResultWriter.requireGeneratorMatchesEvaluator}），
+     * 测试从这里推导而不是每处手写，才不会出现"改一个算子类型就要改十个用例"。
+     */
+    protected static String generatedByOf(JsonNode planItemNode) {
+        return switch (planItemNode.path("evaluator").path("type").asText()) {
+            case "LLM_JUDGE" -> "LLM";
+            case "TEST" -> "TEST";
+            default -> "RULE";
+        };
+    }
+
+    /** 单个方案项的结论（按算子 key 定位）。 */
+    protected Eval eval(JsonNode task, String evaluatorKey, String verdict, BigDecimal score, String reason) {
+        JsonNode found = null;
+        for (JsonNode node : task.path("input").path("planItems")) {
+            if (evaluatorKey.equals(node.path("evaluator").path("key").asText())) {
+                found = node;
+            }
+        }
+        assertThat(found).as("任务里应包含算子 " + evaluatorKey).isNotNull();
+        return new Eval(found.path("planItemId").asText(), verdict, score, reason, "[]",
+                "{\"note\":\"it\"}", generatedByOf(found));
+    }
+
+    /** 全部方案项统一结论。 */
+    protected List<Eval> evals(JsonNode task, String verdict, BigDecimal score, String reason) {
+        List<Eval> list = new ArrayList<>();
+        for (JsonNode node : task.path("input").path("planItems")) {
+            list.add(new Eval(node.path("planItemId").asText(), verdict, score, reason, "[]",
+                    "{\"note\":\"it\"}", generatedByOf(node)));
+        }
+        return list;
+    }
+
+    /** 全部方案项通过。 */
+    protected List<Eval> passAll(JsonNode task) {
+        return evals(task, "PASS", new BigDecimal("1.0"), "测试默认通过");
+    }
+
+    // -------------------------------------------------------------- 一次性交回
+
+    /** 把结论列表转成请求体里的 {@code evaluations} 数组（手工拼 body 的用例复用）。 */
+    protected ArrayNode evaluationsNode(List<Eval> evaluations) {
+        ArrayNode array = objectMapper.createArrayNode();
+        for (Eval evaluation : evaluations) {
+            ObjectNode node = array.addObject();
+            node.put("planItemId", evaluation.planItemId());
+            node.put("verdict", evaluation.verdict());
+            if (evaluation.score() != null) {
+                node.set("score", objectMapper.getNodeFactory().numberNode(evaluation.score()));
+            }
+            node.put("reason", evaluation.reason());
+            node.set("evidence", json(evaluation.evidenceJson() == null ? "[]" : evaluation.evidenceJson()));
+            node.set("result", json(evaluation.resultJson() == null ? "{}" : evaluation.resultJson()));
+            node.put("generatedBy", evaluation.generatedBy());
+        }
+        return array;
+    }
+
+    /** 以字符串 JSON 提交执行结果 + 评测结论（{@code outputJson} 传 null 表示没有输出）。 */
+    protected ResponseEntity<String> completeRunWith(String attemptId, String token, String outcome,
+                                                     String outputJson, List<String> eventIds,
+                                                     List<Eval> evaluations) {
         ObjectNode body = objectMapper.createObjectNode();
         body.put("leaseToken", token);
         body.put("taskOutcome", outcome);
@@ -421,69 +528,58 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
         body.putObject("usage").put("totalTokens", 12);
         body.put("expectedEventCount", eventIds.size());
         body.put("eventManifestSha256", manifest(eventIds));
+        if (evaluations != null) {
+            body.set("evaluations", evaluationsNode(evaluations));
+        }
         return workerPost("/internal/v1/run-attempts/" + attemptId + "/complete", body);
     }
 
-    protected ResponseEntity<String> jobComplete(String attemptId, String token, String verdict,
-                                                  BigDecimal score, String reason, String evidenceJson,
-                                                  String resultJson, String generatedBy) {
-        ObjectNode body = objectMapper.createObjectNode();
-        body.put("leaseToken", token);
-        body.put("verdict", verdict);
-        if (score != null) {
-            body.set("score", objectMapper.getNodeFactory().numberNode(score));
-        }
-        body.put("reason", reason);
-        body.set("evidence", json(evidenceJson == null ? "[]" : evidenceJson));
-        if (resultJson != null) {
-            body.set("result", json(resultJson));
-        }
-        body.put("generatedBy", generatedBy);
-        return workerPost("/internal/v1/job-attempts/" + attemptId + "/complete", body);
+    /**
+     * 标准完成：执行结果 + "全部方案项通过"。
+     *
+     * <p>为什么默认补齐结论而不是留空：V3 里没有"执行完了、评测另外排队"这个中间态，
+     * 不交结论的回执会被 400 拒绝（缺必需项）。想验证那条拒绝路径的用例
+     * 用 {@link #completeRunWith} 显式传 {@code null}。
+     */
+    protected ResponseEntity<String> completeRun(String attemptId, String token, String outcome,
+                                                 String outputJson, List<String> eventIds) {
+        return completeRunWith(attemptId, token, outcome, outputJson, eventIds,
+                defaultPassEvalsOfAttempt(attemptId));
     }
 
-    protected ResponseEntity<String> jobFail(String attemptId, String token, String code,
-                                             boolean retryable) {
-        ObjectNode body = objectMapper.createObjectNode();
-        body.put("leaseToken", token);
-        body.put("errorCode", code);
-        body.put("errorMessage", "测试注入 " + code);
-        body.put("retryableHint", retryable);
-        return workerPost("/internal/v1/job-attempts/" + attemptId + "/fail", body);
-    }
-
-    /** 提交一个结论并断言成功。 */
-    protected void completeClaimed(JsonNode task, String verdict, BigDecimal score, String reason,
-                                  String evidenceJson, String resultJson, String generatedBy) {
-        ResponseEntity<String> response = jobComplete(task.path("attemptId").asText(),
-                task.path("leaseToken").asText(), verdict, score, reason, evidenceJson, resultJson,
-                generatedBy);
-        assertThat(response.getStatusCode().value())
-                .as("提交 %s: %s", verdict, response.getBody()).isEqualTo(200);
+    /**
+     * 按库里的方案项生成"全通过"结论。
+     *
+     * <p>查库而不是读任务 JSON，是为了让 {@link #completeRun} 保持原来的四参数签名——
+     * 绝大多数用例关心的是"正常跑完"，不该为此多传一个任务节点。
+     */
+    protected List<Eval> defaultPassEvalsOfAttempt(String attemptId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT i.id AS item_id, e.evaluator_type AS evaluator_type"
+                        + " FROM evaluation_plan_items i"
+                        + " JOIN evaluator_definitions e ON e.id = i.evaluator_definition_id"
+                        + " JOIN evaluation_runs r ON r.evaluation_plan_version_id = i.plan_version_id"
+                        + " WHERE r.id = (SELECT run_id FROM run_attempts WHERE id = ?)"
+                        + "   AND i.required = 1"
+                        + " ORDER BY i.execution_order, i.id", attemptId);
+        List<Eval> list = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            String type = String.valueOf(row.get("evaluator_type"));
+            String generatedBy = switch (type) {
+                case "LLM_JUDGE" -> "LLM";
+                case "TEST" -> "TEST";
+                default -> "RULE";
+            };
+            list.add(new Eval(String.valueOf(row.get("item_id")), "PASS", new BigDecimal("1.0"),
+                    "测试默认通过", "[]", "{\"note\":\"it\"}", generatedBy));
+        }
+        return list;
     }
 
     /** 把重试时间提前，等下一次领取不用真的等退避窗口。 */
-    protected void forceRetryDue(String jobId) {
-        jdbc.update("UPDATE evaluation_jobs SET next_retry_at = ? WHERE id = ?",
-                Timestamp.from(Instant.now().minusSeconds(5)), jobId);
-    }
-
-    protected String singleJobId(String runId) {
-        List<String> ids = jdbc.queryForList("SELECT id FROM evaluation_jobs WHERE run_id = ?"
-                + " ORDER BY created_at, id", String.class, runId);
-        assertThat(ids).as("Run %s 应只有一个 Job（单算子方案）", runId).hasSize(1);
-        return ids.get(0);
-    }
-
-    protected String batchIdOf(String jobId) {
-        return jdbc.queryForObject("SELECT batch_id FROM evaluation_jobs WHERE id = ?",
-                String.class, jobId);
-    }
-
-    /** 一个 Run 可能在本批次里有多个 Job，按 Run 查批次更稳妥。 */
-    protected String batchIdOfRun(String runId) {
-        return jdbc.queryForObject("SELECT batch_id FROM evaluation_jobs WHERE run_id = ?"
-                + " ORDER BY created_at, id LIMIT 1", String.class, runId);
+    protected void forceRetryDue(String runId) {
+        jdbc.update("UPDATE evaluation_runs SET next_retry_at = ? WHERE id = ?",
+                Timestamp.from(Instant.now().minusSeconds(5)), runId);
     }
 
     /** 空字段在 NON_NULL 序列化下表现为缺省节点，两种情况都算"没有值"。 */
@@ -496,23 +592,32 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
                 String.class, runId);
     }
 
-    protected String jobStatus(String jobId) {
-        return jdbc.queryForObject("SELECT status FROM evaluation_jobs WHERE id = ?",
-                String.class, jobId);
+    /** Run 当前的评测轮次（首次 1，每次重评 +1）。 */
+    protected int evalRound(String runId) {
+        return jdbc.queryForObject("SELECT eval_round FROM evaluation_runs WHERE id = ?",
+                Integer.class, runId);
     }
 
     protected String attemptStatus(String attemptId) {
-        return jdbc.queryForObject("SELECT status FROM evaluation_job_attempts WHERE id = ?",
+        return jdbc.queryForObject("SELECT status FROM run_attempts WHERE id = ?",
                 String.class, attemptId);
     }
 
-    protected List<String> attemptStatuses(String jobId) {
-        return jdbc.queryForList("SELECT status FROM evaluation_job_attempts WHERE job_id = ?"
-                + " ORDER BY attempt_no", String.class, jobId);
+    /** 一个 Run 的全部尝试状态，按尝试序号升序。 */
+    protected List<String> attemptStatuses(String runId) {
+        return jdbc.queryForList("SELECT status FROM run_attempts WHERE run_id = ?"
+                + " ORDER BY attempt_no", String.class, runId);
     }
 
-    protected long resultCount(String jobId) {
-        return count("SELECT COUNT(*) FROM evaluation_results WHERE job_id = ?", jobId);
+    /** 该 Run 某一轮写下的结论条数。 */
+    protected long resultCount(String runId, int evalRound) {
+        return count("SELECT COUNT(*) FROM evaluation_results WHERE run_id = ? AND eval_round = ?",
+                runId, evalRound);
+    }
+
+    /** 该 Run 全部轮次的结论条数。 */
+    protected long resultCount(String runId) {
+        return count("SELECT COUNT(*) FROM evaluation_results WHERE run_id = ?", runId);
     }
 
     protected JsonNode json(String text) {

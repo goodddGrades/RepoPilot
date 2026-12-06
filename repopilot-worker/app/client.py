@@ -144,7 +144,17 @@ class WorkerClient:
     def complete(self, attempt_id: str, lease_token: str, *, task_outcome: str,
                  output: dict[str, Any] | None, usage: dict[str, Any] | None,
                  expected_event_count: int, manifest_sha256: str,
-                 output_artifact_id: str | None = None) -> dict[str, Any]:
+                 output_artifact_id: str | None = None,
+                 evaluations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """交回执行结果与评测结论。
+
+        **V3：一次交回。** 评测结论不再是"第二个任务"的结果，而是这次任务的一部分，
+        所以它跟输出、轨迹清单一起出现在同一个请求体里。少一次领取、少一套租约、
+        少一次心跳——也少了一个"执行完了但没人去评"的中间态。
+
+        ``evaluations`` 必须覆盖方案里全部 ``required`` 的方案项，每项最多一条；
+        后端缺项直接 400。可选方案项可以不给（表示"这个样本不适用该算子"）。
+        """
         body: dict[str, Any] = {
             "leaseToken": lease_token,
             "taskOutcome": task_outcome,
@@ -155,6 +165,8 @@ class WorkerClient:
         }
         if output_artifact_id:
             body["outputArtifactId"] = output_artifact_id
+        if evaluations is not None:
+            body["evaluations"] = evaluations
         return self._request("POST", f"/internal/v1/run-attempts/{attempt_id}/complete", body)
 
     def fail(self, attempt_id: str, lease_token: str, *, error_code: str, error_message: str,
@@ -163,39 +175,6 @@ class WorkerClient:
             "leaseToken": lease_token,
             "errorCode": error_code,
             "errorMessage": error_message,
-            "retryableHint": retryable_hint,
-            "usage": usage,
-        })
-
-    # ------------------------------------------------------------------ 评测（TASK-007）
-
-    def job_heartbeat(self, attempt_id: str, lease_token: str) -> dict[str, Any]:
-        return self._request("POST", f"/internal/v1/job-attempts/{attempt_id}/heartbeat",
-                             {"leaseToken": lease_token})
-
-    def job_complete(self, attempt_id: str, lease_token: str, *, verdict: str,
-                     score: float | None, reason: str, evidence: list[dict[str, Any]],
-                     result: dict[str, Any], generated_by: str,
-                     usage: dict[str, Any] | None = None) -> dict[str, Any]:
-        """提交评测结论。``verdict=FAIL`` 是质量失败，仍然是一次正常完成。"""
-        return self._request("POST", f"/internal/v1/job-attempts/{attempt_id}/complete", {
-            "leaseToken": lease_token,
-            "verdict": verdict,
-            "score": score,
-            "reason": reason,
-            "evidence": evidence,
-            "result": result,
-            "generatedBy": generated_by,
-            "usage": usage,
-        })
-
-    def job_fail(self, attempt_id: str, lease_token: str, *, error_code: str,
-                 error_message: str, retryable_hint: bool,
-                 usage: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self._request("POST", f"/internal/v1/job-attempts/{attempt_id}/fail", {
-            "leaseToken": lease_token,
-            "errorCode": error_code,
-            "errorMessage": error_message[:1024],
             "retryableHint": retryable_hint,
             "usage": usage,
         })

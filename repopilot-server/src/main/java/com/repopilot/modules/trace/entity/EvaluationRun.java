@@ -20,7 +20,7 @@ public class EvaluationRun {
     private String experimentTargetId;
     /** 固定样本；服务层校验属于实验版本 */
     private String datasetCaseId;
-    /** 本Run评测使用的已发布方案版本快照；expand 阶段可空，contract 阶段收紧为NOT NULL */
+    /** 本Run评测使用的已发布方案版本快照 */
     private String evaluationPlanVersionId;
     /** 评测轮次，首次为1，每次重评递增 */
     private Integer evalRound;

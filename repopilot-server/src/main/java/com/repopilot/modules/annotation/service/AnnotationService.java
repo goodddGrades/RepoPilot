@@ -21,6 +21,7 @@ import com.repopilot.modules.annotation.entity.AnnotationTask;
 import com.repopilot.modules.annotation.entity.FailureCategory;
 import com.repopilot.modules.annotation.mapper.AnnotationRecordMapper;
 import com.repopilot.modules.annotation.mapper.AnnotationTaskMapper;
+import com.repopilot.modules.evaluation.service.EvaluationInputService;
 import com.repopilot.modules.evaluation.service.EvaluationVerdictQueryService;
 import com.repopilot.modules.trace.entity.EvaluationRun;
 import com.repopilot.modules.trace.mapper.EvaluationRunMapper;
@@ -65,6 +66,7 @@ public class AnnotationService {
     private final AnnotationRecordMapper recordMapper;
     private final EvaluationRunMapper runMapper;
     private final EvaluationVerdictQueryService verdicts;
+    private final EvaluationInputService evaluationInputService;
     private final IdempotencyService idempotency;
     private final TransactionTemplate tx;
     private final ObjectMapper objectMapper;
@@ -74,6 +76,7 @@ public class AnnotationService {
                              AnnotationRecordMapper recordMapper,
                              EvaluationRunMapper runMapper,
                              EvaluationVerdictQueryService verdicts,
+                             EvaluationInputService evaluationInputService,
                              IdempotencyService idempotency,
                              org.springframework.transaction.PlatformTransactionManager txManager,
                              ObjectMapper objectMapper,
@@ -83,6 +86,7 @@ public class AnnotationService {
         this.recordMapper = recordMapper;
         this.runMapper = runMapper;
         this.verdicts = verdicts;
+        this.evaluationInputService = evaluationInputService;
         this.idempotency = idempotency;
         this.tx = new TransactionTemplate(txManager);
         this.objectMapper = objectMapper;
@@ -94,8 +98,14 @@ public class AnnotationService {
     /**
      * 为 Run 创建人工复核任务。
      *
-     * <p>任务按 Run 建立，可选绑定单个算子 Job。绑定 Job 时校验它确实属于该 Run——
-     * 否则"针对某个算子的复核"会指向另一个 Run 的结论。
+     * <p>任务按 Run 建立，可选绑定"某个方案项的某一轮"。
+     *
+     * <p><b>为什么要带轮次</b>：复核的是"当时看到的那一批结论"。如果之后发生重评，
+     * 任务仍指向原来的轮次，不会出现"复核结论突然对应到另一批分数"这种
+     * 无法追责的漂移。轮次在创建时就固定下来，不随 Run 当前轮次变化。
+     *
+     * <p>绑定方案项时校验它属于该 Run 冻结的方案版本——否则"针对某个算子的复核"
+     * 会指向一个这个 Run 根本没跑过的算子。
      */
     public IdempotentResult<AnnotationDtos.TaskView> create(JsonNode body, String idemKey) {
         String path = "/api/v1/annotation-tasks";
@@ -108,16 +118,24 @@ public class AnnotationService {
         }
 
         String runId = requireText(body, "runId");
-        String jobId = optionalText(body, "evaluationJobId");
+        String planItemId = optionalText(body, "evaluationPlanItemId");
 
         EvaluationRun run = runMapper.findById(runId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Run 不存在: " + runId));
-        if (jobId != null) {
-            var job = verdicts.requireJob(jobId);
-            if (!runId.equals(job.getRunId())) {
-                throw BusinessException.field("evaluationJobId",
-                        "评测任务不属于该 Run: " + jobId);
+        // 缺省取 Run 当前轮：创建任务的人通常是在看最新一轮的分数
+        int runRound = run.getEvalRound() == null ? 1 : run.getEvalRound();
+        Integer requestedRound = optionalInt(body, "evalRound");
+        int evalRound = requestedRound == null ? runRound : requestedRound;
+        if (evalRound < 1) {
+            throw BusinessException.field("evalRound", "evalRound 必须 >= 1");
+        }
+        if (planItemId != null) {
+            boolean known = evaluationInputService.planItems(run.getEvaluationPlanVersionId())
+                    .stream().anyMatch(item -> planItemId.equals(item.planItemId()));
+            if (!known) {
+                throw BusinessException.field("evaluationPlanItemId",
+                        "方案项不属于该 Run 的方案版本: " + planItemId);
             }
         }
 
@@ -125,7 +143,8 @@ public class AnnotationService {
         AnnotationTask task = new AnnotationTask();
         task.setId(Ulid.newId());
         task.setRunId(runId);
-        task.setEvaluationJobId(jobId);
+        task.setEvaluationPlanItemId(planItemId);
+        task.setEvalRound(evalRound);
         task.setStatus(AnnotationTaskStatus.PENDING);
         task.setVersion(0L);
         task.setCreatedAt(now);
@@ -327,8 +346,9 @@ public class AnnotationService {
             if (reason == null) {
                 continue;
             }
-            Verdict dominant = verdicts.dominantVerdictOfRun(run.getId());
-            hints.add(new AnnotationDtos.DispatchHint(run.getId(), null, reason,
+            int round = run.getEvalRound() == null ? 1 : run.getEvalRound();
+            Verdict dominant = verdicts.dominantVerdictOfRun(run.getId(), round);
+            hints.add(new AnnotationDtos.DispatchHint(run.getId(), round, reason,
                     dominant == null ? null : dominant.name(), run.getCreatedAt()));
         }
         return hints;
@@ -352,7 +372,8 @@ public class AnnotationService {
         if (status != RunStatus.COMPLETED) {
             return null;
         }
-        Verdict verdict = verdicts.dominantVerdictOfRun(run.getId());
+        Verdict verdict = verdicts.dominantVerdictOfRun(run.getId(),
+                run.getEvalRound() == null ? 1 : run.getEvalRound());
         return verdict == Verdict.FAIL ? "自动评测判定未通过" : null;
     }
 
@@ -427,22 +448,27 @@ public class AnnotationService {
     /**
      * 被复核的自动评测结论：只读，永不因人工判断而改变。
      *
-     * <p>优先取绑定 Job 的结论；任务只绑定到 Run（没指定具体算子）时，
-     * 退回该 Run 的主导结论。少了这个回落，Run 级复核任务的历史里就没有
+     * <p>优先取绑定方案项在该轮次的结论；任务只绑定到 Run（没指定具体算子）时，
+     * 退回该 Run 该轮的主导结论。少了这个回落，Run 级复核任务的历史里就没有
      * "机器当初判了什么"，复核者看不出自己改的是哪条结论——而这正是复核的意义。
      *
-     * <p>技术失败的 Run 没有任何结论，返回 {@code null}：缺失表示"机器没给出结论"，
+     * <p>轮次取任务自己的 {@code eval_round}，不是 Run 的当前轮：这样即便之后又重评了，
+     * 这条历史记录仍然对应它当初复核的那批分数。
+     *
+     * <p>技术失败/重评未完成时没有任何结论，返回 {@code null}：缺失表示"机器没给出结论"，
      * 不表示 PASS，也不表示 0 分。
      */
     private String autoVerdictOf(AnnotationTask task) {
-        Verdict verdict = task.getEvaluationJobId() == null
-                ? verdicts.dominantVerdictOfRun(task.getRunId())
-                : verdicts.verdictOfJob(task.getEvaluationJobId());
+        int round = task.getEvalRound() == null ? 1 : task.getEvalRound();
+        Verdict verdict = task.getEvaluationPlanItemId() == null
+                ? verdicts.dominantVerdictOfRun(task.getRunId(), round)
+                : verdicts.verdictOf(task.getRunId(), task.getEvaluationPlanItemId(), round);
         return verdict == null ? null : verdict.name();
     }
 
     private AnnotationDtos.TaskView toView(AnnotationTask task, List<AnnotationDtos.RecordView> records) {
-        return new AnnotationDtos.TaskView(task.getId(), task.getRunId(), task.getEvaluationJobId(),
+        return new AnnotationDtos.TaskView(task.getId(), task.getRunId(),
+                task.getEvaluationPlanItemId(), task.getEvalRound(),
                 task.getStatus().name(), task.getAssigneeId(), task.getVersion(),
                 task.getClaimedAt(), task.getSubmittedAt(), task.getReviewedAt(),
                 task.getCreatedAt(), task.getUpdatedAt(), records);
@@ -536,6 +562,15 @@ public class AnnotationService {
     private static String optionalText(JsonNode body, String field) {
         String value = body == null ? null : body.path(field).asText(null);
         return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    /** 可选整数：缺省或非数字都返回 null，由调用方决定缺省语义。 */
+    private static Integer optionalInt(JsonNode body, String field) {
+        JsonNode node = body == null ? null : body.get(field);
+        if (node == null || node.isNull() || !node.canConvertToInt()) {
+            return null;
+        }
+        return node.asInt();
     }
 
 }

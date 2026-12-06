@@ -30,8 +30,11 @@ log = get_logger("app.runtime")
 def build_runner(settings: Settings) -> Runner | None:
     """按能力声明构建 Runner；声明了执行能力却没有实现时直接失败，不静默降级。
 
-    纯评测 Worker（只声明 ``EVAL:*``）没有 Runner，这是合法配置：
-    它领取评测任务，不参与 Agent 执行。
+    **V3：没有 Runner 的 Worker 不再合法**。领取资格只看 ``RUN:<runnerType>``，
+    而一题一任务意味着领到的 Run 可能要先跑 Agent 再评测——没有 Runner 就只能
+    干活干到一半。因此这里返回 ``None`` 时上层直接拒绝启动，而不是让人以为
+    "纯评测 Worker 还能领活"。确实只需要算分的场景（重评）由
+    ``phase=EVALUATE_ONLY`` 表达，那是**任务**的属性，不是 Worker 的身份。
 
     ``RUN:CLI`` 在**装配阶段**就检查 CLI 是否可用：与其领到任务后才发现
     进程起不来，不如让 Worker 启动失败、运维立刻看到配置问题。
@@ -64,7 +67,13 @@ def build_runner(settings: Settings) -> Runner | None:
 
 
 def build_evaluators(settings: Settings) -> dict[str, Evaluator]:
-    """把 ``EVAL:<key>`` 能力解析成算子实现；未实现的 key 让启动失败。"""
+    """把 ``EVAL:<key>`` 能力解析成算子实现；未实现的 key 让启动失败。
+
+    **V3 起 ``EVAL:*`` 不再决定谁能领任务**。它现在只表达一件事：
+    "这个 Worker 能为这些算子构造运行期资源"（``test.command`` 需要能起子进程、
+    ``judge.rubric`` 需要模型客户端）。内置的无依赖算子随时可用，
+    由 :func:`registry.get` 兜底，不必声明。
+    """
     keys = [capability.split(":", 1)[1] for capability in settings.capabilities
             if capability.upper().startswith("EVAL:")]
     return registry.resolve(keys, settings) if keys else {}
@@ -82,8 +91,11 @@ class WorkerRuntime:
         self.client = WorkerClient(settings.server_base_url, settings.worker_token)
         self.runner = build_runner(settings)
         self.evaluators = build_evaluators(settings)
-        if self.runner is None and not self.evaluators:
-            raise RuntimeError(f"没有声明任何可用能力，capabilities={settings.capabilities}")
+        if self.runner is None:
+            raise RuntimeError(
+                "V3 起 Worker 必须声明一个可执行的 Runner 能力（例如 RUN:MOCK）："
+                "领取资格只看 RUN:<runnerType>，没有 Runner 的 Worker 永远领不到任务，"
+                f"capabilities={settings.capabilities}")
         self.poller = WorkerPoller(self.client, self.runner, settings, evaluators=self.evaluators)
         # 执行线程只有一个：Run 串行执行（一轮领几个由 WORKER_MAX_TASKS 决定）。
         # 并发执行会改变租约、心跳与"同一任务只被领一次"的语义，不在本任务范围。

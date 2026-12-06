@@ -75,17 +75,18 @@ public interface ReliabilityMetricsMapper {
      * <p><b>口径为什么变了（V2 Step 4）</b>：原实现关联 {@code inbox_events}，
      * 量的是"发布确认 → 消费者登记"。Inbox 删除后这条路没了，但问题本身还在：
      * 我们仍然想知道"一条消息确认发出之后，隔了多久才真的有人开始干活"。
-     * 新的落点是 {@code run_attempts.started_at}（Run）与
-     * {@code evaluation_job_attempts.started_at}（评测 Job）——这比"登记"更贴近
+     * 新的落点是 {@code run_attempts.started_at}——这比"登记"更贴近
      * 用户感知：登记成功不代表有人执行，开始执行才是。
      *
-     * <p><b>关联方式</b>：{@code OutboxWriter} 写库时用同一个 ULID 作为
-     * {@code outbox_events.id} 与信封 eventId，而 {@code aggregate_id} 就是
-     * 该事件指向的主体（{@code run.ready} → runId，{@code evaluation.ready} → jobId）。
+     * <p><b>V3 之后只剩一条链路</b>：评测不再有自己的队列与尝试表，
+     * {@code evaluation.ready} 与 {@code evaluation_job_attempts} 一起消失。
+     * 首次执行、离线首次评测、重评都由同一个 {@code run.ready} 唤醒、
+     * 同一张 {@code run_attempts} 承载，所以这里只有一个分支。
+     * 少一个 UNION 分支不是简化了指标，而是<b>系统的调度维度少了一个</b>。
      *
      * <p><b>为什么要用相关子查询取 MIN(started_at)</b>：一个 Run 可能有多次 Attempt
-     * （重试），直接 JOIN 会让同一事件出现多行，把样本量悄悄放大、均值失真。
-     * 取最早一次开始时间，等于"这个消息第一次被响应是什么时候"。
+     * （重试、或先执行后重评），直接 JOIN 会让同一事件出现多行，把样本量悄悄放大、
+     * 均值失真。取最早一次开始时间，等于"这个消息第一次被响应是什么时候"。
      * 顺带好处是只扫最近 100 条事件，每个事件一次索引查找，不做全表聚合。
      *
      * <p><b>为什么过滤掉负值</b>：重放的消息，其 Attempt 记录是<b>首次</b>执行时写的，
@@ -104,18 +105,6 @@ public interface ReliabilityMetricsMapper {
                              WHERE status = 'PUBLISHED'
                                AND published_at IS NOT NULL
                                AND event_type = 'run.ready'
-                             ORDER BY published_at DESC
-                             LIMIT 100) o
-                    UNION ALL
-                    SELECT TIMESTAMPDIFF(MICROSECOND, o.published_at,
-                                  (SELECT MIN(a.started_at)
-                                     FROM evaluation_job_attempts a
-                                    WHERE a.job_id = o.aggregate_id)) / 1000000.0
-                      FROM (SELECT aggregate_id, published_at
-                              FROM outbox_events
-                             WHERE status = 'PUBLISHED'
-                               AND published_at IS NOT NULL
-                               AND event_type = 'evaluation.ready'
                              ORDER BY published_at DESC
                              LIMIT 100) o) d
              WHERE lag_seconds >= 0
@@ -140,18 +129,6 @@ public interface ReliabilityMetricsMapper {
                              WHERE status = 'PUBLISHED'
                                AND published_at IS NOT NULL
                                AND event_type = 'run.ready'
-                             ORDER BY published_at DESC
-                             LIMIT 100) o
-                    UNION ALL
-                    SELECT TIMESTAMPDIFF(MICROSECOND, o.published_at,
-                                  (SELECT MIN(a.started_at)
-                                     FROM evaluation_job_attempts a
-                                    WHERE a.job_id = o.aggregate_id)) / 1000000.0
-                      FROM (SELECT aggregate_id, published_at
-                              FROM outbox_events
-                             WHERE status = 'PUBLISHED'
-                               AND published_at IS NOT NULL
-                               AND event_type = 'evaluation.ready'
                              ORDER BY published_at DESC
                              LIMIT 100) o) d
              WHERE lag_seconds >= 0

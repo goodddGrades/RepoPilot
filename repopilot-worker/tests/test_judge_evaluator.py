@@ -33,7 +33,7 @@ def make_input(config: dict[str, Any], *, output: Any = "被测答案",
                case: dict[str, Any] | None = None) -> EvaluationInput:
     now = datetime.now(tz=timezone.utc)
     return EvaluationInput(
-        job_id="01JOB", batch_id="01BATCH", execution_order=1, required=True,
+        plan_item_id="01ITEM", eval_round=1, execution_order=1, required=True,
         run_id="01RUN", mode="ONLINE", task_outcome="SUCCESS",
         accepted_attempt_id="01ATTEMPT", output=output, output_artifact_id=None,
         usage={}, case=case if case is not None else {"expected": {"answer": "42"}},

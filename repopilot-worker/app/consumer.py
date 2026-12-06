@@ -56,8 +56,8 @@ ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执
 
 * **可重试**（基础设施错误：后端暂时不可用、依赖抖动）→ **直接 ACK**，
   计入 ``deferred``。退避**不在这里做**：
-  任务的权威状态在后端数据库，``evaluation_runs.next_retry_at`` /
-  ``evaluation_jobs.next_retry_at`` 才是"下次什么时候重试"的唯一答案，
+  任务的权威状态在后端数据库，``evaluation_runs.next_retry_at``
+  才是"下次什么时候重试"的唯一答案，
   由 ``WorkService.maintain()`` 在退避到点时重新发出 ``*_ready`` 事件。
   这条唤醒丢了，任务最坏情况是慢一个扫描周期，不会消失。
 
@@ -238,6 +238,12 @@ def resolve_target(envelope: dict[str, Any]) -> tuple[str | None, str | None]:
     （它只是"某个实验收口了，去扫一遍"），此时退回扫库兜底。
     把"不点名"当成契约错误会让正常事件进死信。
 
+    **V3：``evaluation.ready`` 已退役**。一题一任务之后，评测不再有独立的唤醒链，
+    所以这里不再解析出 ``("EVALUATION", jobId)``。旧消息如果还在队列里被投递进来，
+    会落到"不点名"分支去扫库——那条 Run 早已被处理掉，扫库只会扫到空。
+    把它当成契约错误拒进死信反而是错的：它是**历史上合法**的事件，
+    只是现在的系统里已经没有对应的任务。
+
     为什么不用路由键推断 kind：``run.ready`` 与 ``run.finished`` 共用同一个
     执行队列，路由键能区分事件但对应同一个 kind；而队列名（``repopilot.run.ready``）
     与 kind（``RUN``）不是同一个概念，混用迟早会漂移。
@@ -249,9 +255,6 @@ def resolve_target(envelope: dict[str, Any]) -> tuple[str | None, str | None]:
     if event_type in ("run.ready", "run.finished"):
         run_id = payload.get("runId")
         return ("RUN", run_id) if run_id else (None, None)
-    if event_type == "evaluation.ready":
-        job_id = payload.get("jobId")
-        return ("EVALUATION", job_id) if job_id else (None, None)
     return None, None
 
 

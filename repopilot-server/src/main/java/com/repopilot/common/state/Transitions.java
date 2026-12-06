@@ -26,10 +26,6 @@ public final class Transitions {
             new EnumMap<>(RunStatus.class);
     private static final Map<RunStatus, EnumSet<RunStatus>> RUN_OFFLINE =
             new EnumMap<>(RunStatus.class);
-    private static final Map<JobStatus, EnumSet<JobStatus>> JOB =
-            new EnumMap<>(JobStatus.class);
-    private static final Map<BatchStatus, EnumSet<BatchStatus>> BATCH =
-            new EnumMap<>(BatchStatus.class);
     private static final Map<AttemptStatus, EnumSet<AttemptStatus>> ATTEMPT =
             new EnumMap<>(AttemptStatus.class);
     private static final Map<AnnotationTaskStatus, EnumSet<AnnotationTaskStatus>> ANNOTATION =
@@ -48,6 +44,14 @@ public final class Transitions {
         allow(EXPERIMENT, ExperimentStatus.DRAFT, ExperimentStatus.CANCELLED);
         allow(EXPERIMENT, ExperimentStatus.QUEUED, ExperimentStatus.CANCELLED);
         allow(EXPERIMENT, ExperimentStatus.RUNNING, ExperimentStatus.CANCELLED);
+        // V3：重评是唯一允许"从收口态再往前走"的场景。
+        //
+        // 实验状态回答的是"此刻还有没有在途工作"。重评开了一轮之后确实还有 Run 在跑
+        // 算子，若实验继续自称 COMPLETED，领取侧会按实验状态把这一轮整个排除，
+        // 报告门禁也会对着一个有在途工作的实验说"已收口"。
+        // 被取消的实验不在此列——取消是用户裁决，重评不能把它复活。
+        allow(EXPERIMENT, ExperimentStatus.COMPLETED, ExperimentStatus.RUNNING);
+        allow(EXPERIMENT, ExperimentStatus.PARTIAL_FAILED, ExperimentStatus.RUNNING);
 
         // 在线 Run：PENDING→QUEUED→RUNNING→EVALUATING→COMPLETED
         allow(RUN_ONLINE, RunStatus.PENDING, RunStatus.QUEUED);
@@ -60,23 +64,17 @@ public final class Transitions {
         for (Map<RunStatus, EnumSet<RunStatus>> table : java.util.List.of(RUN_ONLINE, RUN_OFFLINE)) {
             allow(table, RunStatus.RUNNING, RunStatus.FAILED, RunStatus.TIMED_OUT);
             allow(table, RunStatus.EVALUATING, RunStatus.FAILED);
+            // V3：已封口的 Run 被领取时统一置成 RUNNING（执行重试用同一条路径），
+            // 因此 EVALUATING→RUNNING 是"拿到待评测任务"的合法迁移，不是回退。
+            allow(table, RunStatus.EVALUATING, RunStatus.RUNNING);
+            // 重评：已完成的 Run 重新进入待评测，历史轮次的结论不会被覆盖。
+            allow(table, RunStatus.COMPLETED, RunStatus.EVALUATING);
             for (RunStatus from : RunStatus.values()) {
                 if (!isRunTerminal(from)) {
                     allow(table, from, RunStatus.CANCELLED);
                 }
             }
         }
-
-        // Job：重试保持 RUNNING 并追加 Attempt，因此 COMPLETED/FAILED 不再回到 RUNNING
-        allow(JOB, JobStatus.PENDING, JobStatus.RUNNING);
-        allow(JOB, JobStatus.RUNNING, JobStatus.COMPLETED, JobStatus.FAILED);
-        allow(JOB, JobStatus.PENDING, JobStatus.SKIPPED);
-
-        allow(BATCH, BatchStatus.PENDING, BatchStatus.RUNNING);
-        allow(BATCH, BatchStatus.RUNNING, BatchStatus.COMPLETED,
-                BatchStatus.PARTIAL_FAILED, BatchStatus.FAILED);
-        allow(BATCH, BatchStatus.PENDING, BatchStatus.CANCELLED);
-        allow(BATCH, BatchStatus.RUNNING, BatchStatus.CANCELLED);
 
         allow(ATTEMPT, AttemptStatus.RUNNING, AttemptStatus.COMPLETED,
                 AttemptStatus.FAILED, AttemptStatus.TIMED_OUT, AttemptStatus.CANCELLED);
@@ -125,14 +123,6 @@ public final class Transitions {
         return allows(mode == RunMode.OFFLINE ? RUN_OFFLINE : RUN_ONLINE, from, to);
     }
 
-    public static boolean allows(JobStatus from, JobStatus to) {
-        return allows(JOB, from, to);
-    }
-
-    public static boolean allows(BatchStatus from, BatchStatus to) {
-        return allows(BATCH, from, to);
-    }
-
     public static boolean allows(AttemptStatus from, AttemptStatus to) {
         return allows(ATTEMPT, from, to);
     }
@@ -155,14 +145,6 @@ public final class Transitions {
 
     public static void require(RunStatus from, RunStatus to, RunMode mode) {
         requireAllows(allows(from, to, mode), "EvaluationRun(" + mode + ")", from, to);
-    }
-
-    public static void require(JobStatus from, JobStatus to) {
-        requireAllows(allows(from, to), "EvaluationJob", from, to);
-    }
-
-    public static void require(BatchStatus from, BatchStatus to) {
-        requireAllows(allows(from, to), "EvaluationBatch", from, to);
     }
 
     public static void require(AttemptStatus from, AttemptStatus to) {

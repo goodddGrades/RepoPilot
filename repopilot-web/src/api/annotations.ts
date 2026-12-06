@@ -43,14 +43,22 @@ export function listDispatchCandidates(
   return getJson<DispatchHint[]>(`/v1/experiments/${experimentId}/annotation-candidates${buildQuery({ limit })}`)
 }
 
+/**
+ * 创建人工复核任务。
+ *
+ * 复核对象由 `(runId, evaluationPlanItemId, evalRound)` 定位：
+ * 两个可选字段都缺省时，任务落在该 Run **当前轮**的主导结论上。
+ * 轮次在创建时就固定下来，之后发生重评也不会让这条任务"改指"另一批分数。
+ */
 export function createAnnotationTask(
   runId: string,
-  evaluationJobId?: string,
+  evaluationPlanItemId?: string,
+  evalRound?: number,
   idempotencyKey?: string,
 ): Promise<AnnotationTaskView> {
   return postJson<AnnotationTaskView>(
     '/v1/annotation-tasks',
-    { runId, evaluationJobId },
+    { runId, evaluationPlanItemId, evalRound },
     idempotencyKey,
   )
 }

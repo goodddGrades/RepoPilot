@@ -24,9 +24,6 @@ import com.repopilot.modules.agent.service.AgentVersionService;
 import com.repopilot.modules.dataset.entity.DatasetCase;
 import com.repopilot.modules.dataset.entity.DatasetVersion;
 import com.repopilot.modules.dataset.service.DatasetVersionService;
-import com.repopilot.modules.evaluation.entity.EvaluationBatch;
-import com.repopilot.modules.evaluation.service.EvaluationBatchService;
-import com.repopilot.modules.evaluation.service.EvaluationJobService;
 import com.repopilot.modules.evaluationconfig.entity.EvaluationPlanItem;
 import com.repopilot.modules.evaluationconfig.entity.EvaluationPlanVersion;
 import com.repopilot.modules.evaluationconfig.service.EvaluationPlanVersionService;
@@ -75,8 +72,6 @@ public class ExperimentService {
     private final AgentVersionService agentVersionService;
     private final DatasetVersionService datasetVersionService;
     private final EvaluationPlanVersionService planVersionService;
-    private final EvaluationBatchService batchService;
-    private final EvaluationJobService jobService;
     private final RunStore runStore;
     private final RunnerRegistry runnerRegistry;
     private final IdempotencyService idempotency;
@@ -89,8 +84,6 @@ public class ExperimentService {
                              AgentVersionService agentVersionService,
                              DatasetVersionService datasetVersionService,
                              EvaluationPlanVersionService planVersionService,
-                             EvaluationBatchService batchService,
-                             EvaluationJobService jobService,
                              RunStore runStore,
                              RunnerRegistry runnerRegistry,
                              IdempotencyService idempotency,
@@ -102,8 +95,6 @@ public class ExperimentService {
         this.agentVersionService = agentVersionService;
         this.datasetVersionService = datasetVersionService;
         this.planVersionService = planVersionService;
-        this.batchService = batchService;
-        this.jobService = jobService;
         this.runStore = runStore;
         this.runnerRegistry = runnerRegistry;
         this.idempotency = idempotency;
@@ -391,11 +382,6 @@ public class ExperimentService {
             outbox.writeRunReady(run.getId(), id);
         }
 
-        EvaluationBatch batch = batchService.createInitial(id, planVersion.getId(),
-                totalRuns, totalRuns * items.size(), SYSTEM_ACTOR, now);
-        batchService.registerRuns(batch.getId(), id,
-                runs.stream().map(EvaluationRun::getId).toList(), now);
-
         ExperimentDtos.StatusResult result =
                 new ExperimentDtos.StatusResult(id, ExperimentStatus.QUEUED.name());
         idempotency.record(scope, idemKey, hash, "experiment", id, 202, result);
@@ -451,19 +437,17 @@ public class ExperimentService {
         }
 
         for (EvaluationRun run : runs) {
-            if (runStore.markEvaluating(run.getId(), now) != 1) {
+            if (runStore.markEvaluating(run.getId(), planVersion.getId(), now) != 1) {
                 throw new BusinessException(ErrorCode.INVALID_STATE_TRANSITION,
                         "离线 Run 状态已变化，无法进入评测: " + run.getId());
             }
         }
 
-        EvaluationBatch batch = batchService.createInitial(id, planVersion.getId(),
-                runs.size(), (long) runs.size() * items.size(), SYSTEM_ACTOR, now);
-        batchService.registerRuns(batch.getId(), id,
-                runs.stream().map(EvaluationRun::getId).toList(), now);
+        // 离线 Run 已封口，直接进入"待评测"：推 run.ready，Worker 领到后看到
+        // phase=EVALUATE_ONLY 就跳过 Agent、只跑方案里的算子。
+        // V3 不再有"评测 Job"这一层队列，离线与在线共用同一条任务通道。
         for (EvaluationRun run : runs) {
-            // 离线没有 accepted Attempt：评测输入取自 Run 自身的封口数据
-            jobService.createPendingJobs(run.getId(), batch.getId(), planVersion.getId(), null);
+            outbox.writeRunReady(run.getId(), id);
         }
 
         ExperimentDtos.StatusResult result =
@@ -517,8 +501,6 @@ public class ExperimentService {
                     // Run 还 RUNNING 的窗口里完成回调仍可能通过 Run 的状态检查。
                     runStore.cancelNonTerminal(id, now);
                     runStore.cancelRunningAttempts(id, now);
-                    batchService.cancelNonTerminal(id, now);
-                    jobService.skipPendingByExperiment(id);
 
                     ExperimentDtos.StatusResult result =
                             new ExperimentDtos.StatusResult(id, ExperimentStatus.CANCELLED.name());
@@ -536,6 +518,9 @@ public class ExperimentService {
         run.setExperimentId(experiment.getId());
         run.setExperimentTargetId(target.getId());
         run.setDatasetCaseId(datasetCase.getId());
+        // 方案版本在这里就冻结到 Run 上：实验之后换方案，已经发出去的 Run 仍按原口径评。
+        run.setEvaluationPlanVersionId(experiment.getEvaluationPlanVersionId());
+        run.setEvalRound(1);
         run.setRepeatIndex(repeat);
         run.setMode(RunMode.ONLINE);
         run.setStatus(RunStatus.PENDING);

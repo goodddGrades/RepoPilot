@@ -277,8 +277,10 @@ function cancelTask(task: AnnotationTaskView): void {
 }
 
 function dispatchCandidate(hint: DispatchHint): void {
+  // 建议是 Run 级的：不指定方案项，只把轮次带过去，
+  // 让"机器当初判了什么"对应到建议里给出的那一轮，而不是派单之后的当前轮。
   void act(
-    () => annotationApi.createAnnotationTask(hint.runId, hint.evaluationJobId),
+    () => annotationApi.createAnnotationTask(hint.runId, undefined, hint.evalRound),
     '已创建人工复核任务',
   ).then(() => loadCandidates())
 }
@@ -536,8 +538,12 @@ function shortId(value?: string): string {
           <el-descriptions-item label="Run">
             <router-link class="mono" :to="`/runs/${current.runId}`">{{ shortId(current.runId) }}</router-link>
           </el-descriptions-item>
-          <el-descriptions-item label="评测 Job">
-            <span class="mono">{{ shortId(current.evaluationJobId) }}</span>
+          <el-descriptions-item label="评测对象">
+            <span v-if="current.evaluationPlanItemId" class="mono">
+              {{ shortId(current.evaluationPlanItemId) }}
+            </span>
+            <span v-else class="muted">整轮主导结论</span>
+            <span class="muted"> · 第 {{ current.evalRound ?? 1 }} 轮</span>
           </el-descriptions-item>
           <el-descriptions-item label="状态">
             <el-tag :type="statusTag[current.status]" size="small">

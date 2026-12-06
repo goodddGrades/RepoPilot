@@ -53,11 +53,16 @@ public class RunController {
         return Responses.ok(runQueryService.attempts(id, page, pageSize));
     }
 
-    @GetMapping("/runs/{id}/evaluation-jobs")
-    public ResponseEntity<ApiResponse<RunDtos.JobSummaryView>> jobs(
-            @PathVariable String id,
-            @RequestParam(required = false) String batchId) {
-        return Responses.ok(runQueryService.jobs(id, batchId));
+    /**
+     * 该 Run 出现过的评测轮次（升序）。
+     *
+     * <p>替代旧模型的 {@code /runs/{id}/evaluation-jobs}：V3 之后一个 Run 的评测结果
+     * 直接挂在轮次上，详情的 {@code evaluationRounds} 已含明细，这里只提供轮次清单，
+     * 供前端做"切回旧轮"的选择器。
+     */
+    @GetMapping("/runs/{id}/evaluation-rounds")
+    public ResponseEntity<ApiResponse<java.util.List<Integer>>> rounds(@PathVariable String id) {
+        return Responses.ok(runQueryService.rounds(id));
     }
 
     /**

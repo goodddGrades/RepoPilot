@@ -74,7 +74,7 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
     void outboxWriteRollsBackWithBusinessTransaction() {
         String experimentId = createAndStartExperiment();
 
-        // 一个 Run 完成 → 创建评测 Job → 写 evaluation.ready 事件，全部在一个事务里
+        // 一个 Run 完成 → 同一事务里封口 + 落结论 + 收口实验 → 写 run.ready 事件
         List<JsonNode> before = outboxRows();
         assertThat(before).as("Run 封口应产生通知事件").isNotEmpty();
 
@@ -104,9 +104,15 @@ class MessagingReliabilityIT extends AbstractExecutionIT {
             if ("run.ready".equals(eventType) || "run.finished".equals(eventType)) {
                 assertThat(envelope.path("aggregateType").asText()).isEqualTo("RUN");
                 assertThat(envelope.path("payload").fieldNames()).toIterable().containsExactly("runId");
-            } else if ("evaluation.ready".equals(eventType)) {
-                assertThat(envelope.path("aggregateType").asText()).isEqualTo("EVALUATION_JOB");
-                assertThat(envelope.path("payload").fieldNames()).toIterable().containsExactly("jobId");
+            } else if ("experiment.finished".equals(eventType)) {
+                assertThat(envelope.path("aggregateType").asText()).isEqualTo("EXPERIMENT");
+                assertThat(envelope.path("payload").fieldNames()).toIterable()
+                        .containsExactly("experimentId");
+            } else {
+                // V3 起评测不再是一条独立的事件链：一题一任务，
+                // 唤醒信号只有 run.* 与 experiment.finished，evaluation.ready 已退役。
+                // 出现别的类型说明服务端又写出了一条没有消费者认识的唤醒
+                throw new AssertionError("契约外的事件类型: " + eventType);
             }
         }
     }

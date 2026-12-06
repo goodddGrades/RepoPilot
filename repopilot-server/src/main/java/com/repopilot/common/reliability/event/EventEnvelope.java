@@ -30,6 +30,17 @@ public record EventEnvelope(int schemaVersion,
 
     /** 契约允许的事件类型。新增类型必须同时更新 JSON Schema 与消费者。 */
     public static final String RUN_READY = "run.ready";
+    /**
+     * 已退役的评测唤醒事件（V3）。
+     *
+     * <p>一题一任务之后，评测跟着执行走，Worker 由 {@code run.ready} 唤醒一次就干完全程，
+     * 不再有"评测任务另行排队"这件事。常量保留的理由只有两个：
+     * 解析历史 Outbox 行与 DLQ 里的旧消息时不能直接炸掉；
+     * 运维工具据此把老消息标成"V3 之前的事件"。
+     *
+     * <p><b>它已经不再被发布</b>：{@code RabbitTopology.queueFor} 对它返回 {@code null}，
+     * 拓扑里也没有对应的队列与绑定——发出去只会变成不可路由的悬空事件。
+     */
     public static final String EVALUATION_READY = "evaluation.ready";
     public static final String RUN_FINISHED = "run.finished";
     public static final String EXPERIMENT_FINISHED = "experiment.finished";

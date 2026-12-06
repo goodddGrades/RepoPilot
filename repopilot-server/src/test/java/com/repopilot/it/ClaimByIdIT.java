@@ -203,55 +203,52 @@ class ClaimByIdIT extends AbstractExecutionIT {
     }
 
     @Test
-    @DisplayName("评测 Job 串行门控：前序未终态时后一个 409，前序完成后可抢")
-    void evaluationJobSerialGateIsEnforcedByTheSameUpdate() {
+    @DisplayName("claim-one 只认 RUN：kind=EVALUATION 直接 400，同一 Run 第二次抢 409")
+    void claimOneAcceptsOnlyRunKindAndIsSingleWinner() {
+        // 这条用例替代了旧的「评测 Job 串行门控」。
+        //
+        // 旧用例守的是：Job 之间的 execution_order 门控由 claim-one 的同一条条件 UPDATE 判定。
+        // V3 之后**不存在评测 Job**，算子串行是同一台 Worker 内部的执行顺序
+        // （由 repopilot-worker/tests/test_evaluator_dispatch.py 覆盖）。
+        // 队列侧剩下的不变式只有两条，正好由这里守住：
+        //   1. 不存在第二种可领取的任务类型——否则"两拨 Worker 抢单"会悄悄回来；
+        //   2. 同一个 Run 只能被一个执行者领走——claim-one 的条件 UPDATE 仍是权威判据。
         String planVersionId = publishPlan(List.of(
                 item("output.non_empty", 1, "{\"outputPath\":\"$.output\"}"),
-                item("answer.exact_match", 2, "{\"outputPath\":\"$.output\",\"expectedPath\":\"$.expected\"}")));
+                item("answer.exact_match", 2,
+                        "{\"outputPath\":\"$.output\",\"expectedPath\":\"$.expected\"}")));
         Scenario scenario = scenarioWith(planVersionId, 1);
         String experimentId = createExperiment(scenario, 1, 1);
         start(experimentId, "start-" + scenario.suffix());
         String runId = runIdOf(experimentId, "QUEUED");
 
-        JsonNode runTask = data(claimOne("gate-worker", "RUN", runId, "RUN:MOCK"));
+        // kind=EVALUATION：明确拒绝，而不是静默忽略后返回一个别的东西
+        ResponseEntity<String> evaluation = claimOne("gate-worker", "EVALUATION", runId, "RUN:MOCK");
+        assertThat(evaluation.getStatusCode().value()).isEqualTo(400);
+        assertThat(firstError(evaluation).path("field").asText()).isEqualTo("kind");
+        assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isZero();
+
+        // kind 省略等价于 RUN
+        JsonNode runTask = data(claimOne("gate-worker-2", "RUN", runId, "RUN:MOCK"));
+        assertThat(runTask.path("kind").asText()).isEqualTo("RUN");
+        assertThat(runTask.path("runId").asText()).isEqualTo(runId);
+        // 方案项一次给全：两个算子都在这一个任务里跑
+        assertThat(runTask.path("input").path("planItems").size()).isEqualTo(2);
+
+        // 已被领走 → 第二个执行者抢不到，且不会多插一条 Attempt
+        ResponseEntity<String> secondWinner = claimOne("gate-worker-3", "RUN", runId, "RUN:MOCK");
+        assertThat(secondWinner.getStatusCode().value()).isEqualTo(409);
+        assertThat(codeOf(secondWinner)).isEqualTo("NOT_CLAIMABLE");
+        assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isEqualTo(1);
+
         completeRunTask(runTask);
-
-        List<String> jobIds = jdbc.queryForList("""
-                SELECT j.id FROM evaluation_jobs j
-                JOIN evaluation_plan_items i ON i.id = j.evaluation_plan_item_id
-                WHERE j.run_id = ? ORDER BY i.execution_order ASC
-                """, String.class, runId);
-        assertThat(jobIds).hasSize(2);
-
-        ResponseEntity<String> second = claimOne("gate-worker-2", "EVALUATION", jobIds.get(1),
-                "EVAL:output.non_empty,EVAL:answer.exact_match");
-        assertThat(second.getStatusCode().value()).isEqualTo(409);
-        assertThat(codeOf(second)).isEqualTo("NOT_CLAIMABLE");
-
-        ResponseEntity<String> first = claimOne("gate-worker-3", "EVALUATION", jobIds.get(0),
-                "EVAL:output.non_empty,EVAL:answer.exact_match");
-        assertThat(first.getStatusCode().value()).isEqualTo(200);
-        JsonNode jobTask = data(first);
-        assertThat(jobTask.path("kind").asText()).isEqualTo("EVALUATION");
-        assertThat(jobTask.path("jobId").asText()).isEqualTo(jobIds.get(0));
-
-        // 第一个 Job 终态后：链式派发把第二个 Job 的唤醒写进 Outbox，
-        // 且此时再抢第二个 Job 就能成功（门控条件已满足）
-        jdbc.update("DELETE FROM outbox_events WHERE aggregate_id = ?", jobIds.get(1));
-        completeClaimed(jobTask, "PASS", new java.math.BigDecimal("1.0"), "ok",
-                "[]", "{\"ok\":true}", "RULE");
-        assertThat(count("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id = ?"
-                + " AND event_type = 'evaluation.ready'", jobIds.get(1)))
-                .as("Job 终态必须在同一事务里补发下一个 Job 的唤醒")
-                .isEqualTo(1);
-
-        ResponseEntity<String> next = claimOne("gate-worker-4", "EVALUATION", jobIds.get(1),
-                "EVAL:output.non_empty,EVAL:answer.exact_match");
-        assertThat(next.getStatusCode().value()).isEqualTo(200);
+        // 收口后这个 Run 不再是候选：再抢一次仍然是 409
+        assertThat(claimOne("gate-worker-4", "RUN", runId, "RUN:MOCK").getStatusCode().value())
+                .isEqualTo(409);
     }
 
     @Test
-    @DisplayName("巡逻重投：超时无人认领的 Run 与可执行 Job 都会被重新投递")
+    @DisplayName("巡逻重投：超时无人认领的 Run 会被重新投递")
     void maintenanceRedispatchesOrphans() {
         String planVersionId = publishPlan(List.of(
                 item("output.non_empty", 1, "{\"outputPath\":\"$.output\"}")));
@@ -277,24 +274,12 @@ class ClaimByIdIT extends AbstractExecutionIT {
         assertThat(again.redispatched()).isZero();
         assertThat(count("SELECT COUNT(*) FROM outbox_events")).isZero();
 
-        // 评测 Job 的孤儿重投：只有"前序已终态"的那一个可执行，另一个不能投
+        // V3 之后每个 Run 只有一个任务，因此孤儿重投也只有这一条路径：
+        // "评测 Job 的孤儿重投"随 Job 表一起消失，取而代之的是
+        // "离线/重评把 Run 推进到 EVALUATING 却没有消息"——同样由这里兜底，
+        // 并且在 EvaluationEngineIT#offlineRunUsesTheSameEngine 里被复用。
         JsonNode runTask = data(claimOne("orphan-worker", "RUN", runId, "RUN:MOCK"));
         completeRunTask(runTask);
-        List<String> jobIds = jdbc.queryForList("""
-                SELECT j.id FROM evaluation_jobs j
-                JOIN evaluation_plan_items i ON i.id = j.evaluation_plan_item_id
-                WHERE j.run_id = ? ORDER BY i.execution_order ASC
-                """, String.class, runId);
-        assertThat(jobIds).hasSize(1);
-
-        jdbc.update("DELETE FROM outbox_events");
-        jdbc.update("UPDATE evaluation_jobs SET updated_at = DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE)"
-                + " WHERE run_id = ?", runId);
-        workService.maintain();
-        assertThat(count("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id = ?"
-                + " AND event_type = 'evaluation.ready'", jobIds.get(0)))
-                .as("孤儿评测 Job 必须被重新投递")
-                .isEqualTo(1);
     }
 
     // ------------------------------------------------------------------ 辅助
@@ -343,18 +328,18 @@ class ClaimByIdIT extends AbstractExecutionIT {
     }
 
     /**
-     * 提交一次成功执行并断言封口成功。
+     * 提交一次成功执行（含评测结论）并断言收口成功。
      *
-     * <p>走的是真实协议：先上报样例事件拿到受理清单，再用清单摘要封口——
-     * 少了这一步 {@code expectedEventCount}/{@code eventManifestSha256} 对不上，封口会被拒。
+     * <p>走的是真实协议：先上报样例事件拿到受理清单，再用清单摘要 + 方案项结论一起交回——
+     * 少了任一步，封口或结论校验会被拒。
      */
     private void completeRunTask(JsonNode task) {
         String attemptId = task.path("attemptId").asText();
         String token = task.path("leaseToken").asText();
         List<String> eventIds = appendEvents(attemptId, token, sampleEvents());
-        ResponseEntity<String> response = complete(attemptId, token, "SUCCESS",
-                objectMapper.createObjectNode().put("answer", "42"), eventIds);
+        ResponseEntity<String> response = completeRunWith(attemptId, token, "SUCCESS",
+                "{\"answer\":\"42\"}", eventIds, passAll(task));
         assertThat(response.getStatusCode().value())
-                .as("Run 封口: %s", response.getBody()).isEqualTo(200);
+                .as("Run 收口: %s", response.getBody()).isEqualTo(200);
     }
 }

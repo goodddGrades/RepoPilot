@@ -19,7 +19,8 @@ public final class AnnotationDtos {
 
     public record TaskView(String id,
                            String runId,
-                           String evaluationJobId,
+                           String evaluationPlanItemId,
+                           Integer evalRound,
                            String status,
                            String assigneeId,
                            long version,
@@ -48,7 +49,15 @@ public final class AnnotationDtos {
                              Instant createdAt) {
     }
 
-    public record CreateTaskRequest(String runId, String evaluationJobId) {
+    /**
+     * 创建任务的请求体。
+     *
+     * <p>V3 起复核对象从 {@code evaluationJobId} 换成
+     * {@code (runId, evaluationPlanItemId, evalRound)}：Job 表随批次一起删掉了，
+     * 一条结论的定位键变成"哪个 Run、哪个方案项、第几轮"。
+     * 两个可选字段都缺省时，任务落在 Run 当前轮的主导结论上。
+     */
+    public record CreateTaskRequest(String runId, String evaluationPlanItemId, Integer evalRound) {
     }
 
     public record SubmitRequest(Long expectedVersion,
@@ -68,9 +77,14 @@ public final class AnnotationDtos {
     public record CancelRequest(Long expectedVersion, String reason) {
     }
 
-    /** 分派建议：哪些 Run 需要人工复核（自动失败或结论冲突）。 */
+    /**
+     * 分派建议：哪些 Run 需要人工复核（自动失败或结论冲突）。
+     *
+     * <p>建议是 Run 级的，因此只带轮次不带方案项：{@code autoVerdict} 给的是
+     * 该轮的主导结论，复核人点进去之后再决定要针对哪个算子。
+     */
     public record DispatchHint(String runId,
-                               String evaluationJobId,
+                               Integer evalRound,
                                String reason,
                                String autoVerdict,
                                Instant createdAt) {

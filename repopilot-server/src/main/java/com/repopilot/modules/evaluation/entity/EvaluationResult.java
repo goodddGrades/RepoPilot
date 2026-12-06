@@ -6,7 +6,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 
 /**
- * 每个Job唯一最终自动结论。
+ * 每个Run的每个方案项每轮唯一最终自动结论。
  *
  * <p>对应表 {@code evaluation_results}，仅用于持久化，不作为 API 响应直接返回：
  * 对外 DTO 由后续 TASK 按契约裁剪，避免把内部列暴露成接口字段。
@@ -15,16 +15,14 @@ public class EvaluationResult {
 
     /** 应用层生成ULID，ascii_bin */
     private String id;
-    /** 所属Job */
-    private String jobId;
-    /** 产生结果的合法算子尝试 */
-    private String jobAttemptId;
-    /** 所属Run；contract 阶段替代 job_id 成为定位键 */
+    /** 所属Run，结果定位键 */
     private String runId;
     /** 固定方案项 */
     private String evaluationPlanItemId;
-    /** 评测轮次；contract 阶段收紧为NOT NULL */
+    /** 评测轮次，首次为1，每次重评递增 */
     private Integer evalRound;
+    /** 该轮结论使用的方案版本快照；重评换方案后历史轮次仍可复现 */
+    private String evaluationPlanVersionId;
     /** 产生该结论的Run尝试，审计指针（不建逻辑关联） */
     private String runAttemptId;
     /** 质量结论 */
@@ -51,22 +49,6 @@ public class EvaluationResult {
         this.id = id;
     }
 
-    public String getJobId() {
-        return jobId;
-    }
-
-    public void setJobId(String jobId) {
-        this.jobId = jobId;
-    }
-
-    public String getJobAttemptId() {
-        return jobAttemptId;
-    }
-
-    public void setJobAttemptId(String jobAttemptId) {
-        this.jobAttemptId = jobAttemptId;
-    }
-
     public String getRunId() {
         return runId;
     }
@@ -89,6 +71,14 @@ public class EvaluationResult {
 
     public void setEvalRound(Integer evalRound) {
         this.evalRound = evalRound;
+    }
+
+    public String getEvaluationPlanVersionId() {
+        return evaluationPlanVersionId;
+    }
+
+    public void setEvaluationPlanVersionId(String evaluationPlanVersionId) {
+        this.evaluationPlanVersionId = evaluationPlanVersionId;
     }
 
     public String getRunAttemptId() {

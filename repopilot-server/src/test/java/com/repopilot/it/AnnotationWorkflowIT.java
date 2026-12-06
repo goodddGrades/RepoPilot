@@ -64,20 +64,27 @@ class AnnotationWorkflowIT extends AbstractOfflineIT {
     }
 
     @Test
-    @DisplayName("跨 Run 绑定 Job 被拒：证据与结论都不能指向别的 Run")
-    void crossRunJobBindingIsRejected() {
+    @DisplayName("跨方案项绑定被拒：不能指向这个 Run 没跑过的算子")
+    void crossPlanVersionItemBindingIsRejected() {
         String runA = reviewableRun();
-        String runB = reviewableRun();
-        assertThat(runA).as("两个 Run 必须是不同的，否则测的就不是跨 Run 绑定").isNotEqualTo(runB);
-        String jobOfA = singleJobId(runA);
+        // 另一个 Run 用的是另一个方案版本（answer.exact_match），它的方案项不属于 RunA 的版本
+        String runB = reviewableRunWith(List.of(
+                item("answer.exact_match", 1,
+                        "{\"outputPath\":\"answer\",\"expectedPath\":\"answer\"}")));
+        assertThat(runA).as("两个 Run 必须是不同的，否则测的就不是跨方案绑定").isNotEqualTo(runB);
+        String itemOfB = jdbc.queryForObject(
+                "SELECT i.id FROM evaluation_plan_items i"
+                        + " JOIN evaluation_runs r ON r.evaluation_plan_version_id = i.plan_version_id"
+                        + " WHERE r.id = ? ORDER BY i.execution_order LIMIT 1", String.class, runB);
 
         ObjectNode body = objectMapper.createObjectNode();
-        body.put("runId", runB);
-        body.put("evaluationJobId", jobOfA);
+        body.put("runId", runA);
+        // 旧模型这里传的是 evaluationJobId；V3 换成"方案项 + 轮次"，校验的是方案版本归属
+        body.put("evaluationPlanItemId", itemOfB);
         ResponseEntity<String> response = post("/api/v1/annotation-tasks", idem("cross"), body.toString());
 
         assertThat(response.getStatusCode().value()).isEqualTo(400);
-        assertThat(response.getBody()).contains("不属于该 Run");
+        assertThat(response.getBody()).contains("不属于该 Run 的方案版本");
     }
 
     @Test
@@ -166,10 +173,9 @@ class AnnotationWorkflowIT extends AbstractOfflineIT {
     @DisplayName("提交后状态与记录同事务更新，原始自动结论保持不变")
     void submitPersistsRecordWithoutTouchingAutoResult() {
         String runId = reviewableRun();
-        String jobId = singleJobId(runId);
         String beforeResult = jdbc.queryForObject(
                 "SELECT CONCAT(verdict, '|', IFNULL(reason, 'NULL'), '|', IFNULL(score, 'NULL')) "
-                        + "FROM evaluation_results WHERE job_id = ?", String.class, jobId);
+                        + "FROM evaluation_results WHERE run_id = ? AND eval_round = 1", String.class, runId);
 
         JsonNode task = createTaskData(runId, idem("submit"));
         JsonNode claimed = claim(task, idem("sc"));
@@ -190,7 +196,7 @@ class AnnotationWorkflowIT extends AbstractOfflineIT {
         // 自动结果字节级不变
         String afterResult = jdbc.queryForObject(
                 "SELECT CONCAT(verdict, '|', IFNULL(reason, 'NULL'), '|', IFNULL(score, 'NULL')) "
-                        + "FROM evaluation_results WHERE job_id = ?", String.class, jobId);
+                        + "FROM evaluation_results WHERE run_id = ? AND eval_round = 1", String.class, runId);
         assertThat(afterResult).isEqualTo(beforeResult);
 
         assertThat(taskId).isNotBlank();
@@ -449,39 +455,57 @@ class AnnotationWorkflowIT extends AbstractOfflineIT {
     // ------------------------------------------------------------------ 素材构造
     //
     // 标注流程的输入是"真实的评测结论"，所以素材必须走完整链路造出来：
-    // 发方案 → 建实验 → 领执行任务 → 写轨迹 → 执行封口 → 领评测 Job → 提交结论。
+    // 发方案 → 建实验 → 领任务 → 写轨迹 → 一次交回（输出 + 结论）。
     // 直接往 evaluation_runs 塞一行 FAILED 是自欺欺人：那样测的就不是
     // "针对真实结论的复核"，而是"针对伪造行的复核"。
+    //
+    // V3 与旧版本的差别只在末端：结论不再由第二个 Worker 提交，而是随同一次
+    // /complete 交回，因此这里少了一次 claim、少了一层 jobId。
 
     /** 一个自动判未通过的 Run：Run COMPLETED，但结论是 FAIL——最典型的复核对象。 */
     private String reviewableRun() {
-        return buildSingleRunWithVerdict("FAIL", new BigDecimal("0.0"), "输出为空");
+        return buildSingleRunWithVerdict("FAIL", new BigDecimal("0.0"), "输出为空", null);
+    }
+
+    /** 换一套方案造 Run（用于"方案项不属于该 Run 的方案版本"这类校验）。 */
+    private String reviewableRunWith(List<PlanItem> items) {
+        return buildSingleRunWithVerdict("FAIL", new BigDecimal("0.0"), "输出为空", items);
     }
 
     private String passingRun() {
-        return buildSingleRunWithVerdict("PASS", new BigDecimal("1.0"), "输出非空");
+        return buildSingleRunWithVerdict("PASS", new BigDecimal("1.0"), "输出非空", null);
     }
 
-    /** 一个算不出结论的 Run：Job 重试预算耗尽 → Run FAILED，且没有任何 evaluation_results。 */
+    /** 一个算不出结论的 Run：重试预算耗尽 → Run FAILED，且没有任何 evaluation_results。 */
     private String techFailedRun() {
         Prepared prepared = preparedRun(1);
-        String jobId = singleJobId(prepared.runIds().get(0));
-        for (int attempt = 1; attempt <= 3; attempt++) {
-            JsonNode task = taskOf(claimAs(workerId("eval"), "EVAL:output.non_empty"), jobRunId(jobId));
-            jobFail(task.path("attemptId").asText(), task.path("leaseToken").asText(),
-                    "TRACE_FETCH_FAILED", true);
-            forceRetryDue(jobId);
+        String runId = prepared.runIds().get(0);
+        JsonNode task = prepared.tasks().get(runId);
+        int budget = attemptBudget();
+        for (int attempt = 1; attempt <= budget; attempt++) {
+            assertThat(fail(task.path("attemptId").asText(), task.path("leaseToken").asText(),
+                    "TRACE_FETCH_FAILED", true).getStatusCode().value()).isEqualTo(200);
+            if (attempt < budget) {
+                forceRetryDue(runId);
+                task = single(claimAs(workerId("runner"), "RUN:MOCK"));
+            }
         }
-        assertThat(runStatus(jobRunId(jobId))).as("重试耗尽后 Run 应判失败").isEqualTo("FAILED");
-        assertThat(resultCount(jobId)).as("技术失败不产生质量结论").isZero();
-        return jobRunId(jobId);
+        assertThat(runStatus(runId)).as("重试耗尽后 Run 应判失败").isEqualTo("FAILED");
+        assertThat(resultCount(runId)).as("技术失败不产生质量结论").isZero();
+        return runId;
     }
 
-    private String buildSingleRunWithVerdict(String verdict, BigDecimal score, String reason) {
-        Prepared prepared = preparedRun(1);
+    private String buildSingleRunWithVerdict(String verdict, BigDecimal score, String reason,
+                                             List<PlanItem> planItems) {
+        Prepared prepared = planItems == null
+                ? preparedRun(1)
+                : preparedRun(1, planItems);
         String runId = prepared.runIds().get(0);
-        JsonNode task = taskOf(claimAs(workerId("eval"), "EVAL:output.non_empty"), runId);
-        completeClaimed(task, verdict, score, reason, "[]", "{\"empty\":false}", "RULE");
+        JsonNode task = prepared.tasks().get(runId);
+        assertThat(completeRunWith(task.path("attemptId").asText(), task.path("leaseToken").asText(),
+                "SUCCESS", "{\"answer\":\"42\"}", prepared.eventIds().get(runId),
+                evals(task, verdict, score, reason))
+                .getStatusCode().value()).isEqualTo(200);
         assertThat(runStatus(runId)).isEqualTo("COMPLETED");
         return runId;
     }
@@ -501,26 +525,20 @@ class AnnotationWorkflowIT extends AbstractOfflineIT {
         String passing = runIds.get(1);
         String techFailed = runIds.get(2);
 
-        // order=1 的 Job 可并行领取：一次领满三个，再逐个给结论
-        List<JsonNode> jobs = claimAs(workerId("eval"), "EVAL:output.non_empty");
-        assertThat(jobs).as("三个 Run 各一个 Job，应一次领满").hasSize(3);
-        completeClaimed(taskOf(jobs, autoFailed), "FAIL", new BigDecimal("0.0"), "输出为空",
-                "[]", "{\"empty\":false}", "RULE");
-        completeClaimed(taskOf(jobs, passing), "PASS", new BigDecimal("1.0"), "输出非空",
-                "[]", "{\"empty\":false}", "RULE");
+        completeWith(prepared, autoFailed, "FAIL", new BigDecimal("0.0"), "输出为空");
+        completeWith(prepared, passing, "PASS", new BigDecimal("1.0"), "输出非空");
 
-        // 第三个 Job 在**同一波**里就已经被领取（租约在手），所以第一次失败要直接用
-        // 手里的 attempt；之后每次重试才需要重新领取。
-        JsonNode failing = taskOf(jobs, techFailed);
-        String jobId = singleJobId(techFailed);
-        for (int attempt = 1; attempt <= 3; attempt++) {
-            jobFail(failing.path("attemptId").asText(), failing.path("leaseToken").asText(),
+        // 第三个 Run 反复失败到预算耗尽：它不会留下任何结论
+        JsonNode failing = prepared.tasks().get(techFailed);
+        int budget = attemptBudget();
+        for (int attempt = 1; attempt <= budget; attempt++) {
+            fail(failing.path("attemptId").asText(), failing.path("leaseToken").asText(),
                     "TRACE_FETCH_FAILED", true);
-            forceRetryDue(jobId);
-            if (attempt < 3) {
-                // 重新领取时只应拿到这个 Run 的 Job：前两个 Run 已 COMPLETED
-                List<JsonNode> retry = claimAs(workerId("eval"), "EVAL:output.non_empty");
-                assertThat(retry).as("第 %d 次重试应恰好领到一个 Job", attempt).hasSize(1);
+            if (attempt < budget) {
+                forceRetryDue(techFailed);
+                List<JsonNode> retry = claimAs(workerId("runner"), "RUN:MOCK");
+                // 前两个 Run 已 COMPLETED，重试只应拿到这一个
+                assertThat(retry).as("第 %d 次重试应恰好领到一个任务", attempt).hasSize(1);
                 failing = taskOf(retry, techFailed);
             }
         }
@@ -531,36 +549,52 @@ class AnnotationWorkflowIT extends AbstractOfflineIT {
         return new Mixed(prepared.experimentId(), autoFailed, passing, techFailed);
     }
 
+    private void completeWith(Prepared prepared, String runId, String verdict, BigDecimal score,
+                              String reason) {
+        JsonNode task = prepared.tasks().get(runId);
+        assertThat(completeRunWith(task.path("attemptId").asText(), task.path("leaseToken").asText(),
+                "SUCCESS", "{\"answer\":\"42\"}", prepared.eventIds().get(runId),
+                evals(task, verdict, score, reason))
+                .getStatusCode().value()).isEqualTo(200);
+    }
+
     private record Mixed(String experimentId, String autoFailed, String passing, String techFailed) {
     }
 
-    private record Prepared(String experimentId, List<String> runIds) {
+    private record Prepared(String experimentId, List<String> runIds,
+                            java.util.Map<String, JsonNode> tasks,
+                            java.util.Map<String, List<String>> eventIds) {
     }
 
-    private String jobRunId(String jobId) {
-        return jdbc.queryForObject("SELECT run_id FROM evaluation_jobs WHERE id = ?",
-                String.class, jobId);
-    }
-
-    /** 跑到"执行已封口、评测 Job 已生成待领取"这一步。 */
     private Prepared preparedRun(int runCount) {
-        String planVersionId = publishPlan(List.of(
-                item("output.non_empty", 1, "{\"outputPath\":\"answer\"}")));
+        return preparedRun(runCount, List.of(item("output.non_empty", 1, "{\"outputPath\":\"answer\"}")));
+    }
+
+    /**
+     * 跑到"任务已领取、轨迹已写入、结论还没交回"这一步。
+     *
+     * <p>不在这里直接完成：不同用例要给出不同的结论（FAIL / PASS / 技术失败），
+     * 统一完成会把"造出指定结论"这件事挤进一个巨型 switch。
+     */
+    private Prepared preparedRun(int runCount, List<PlanItem> planItems) {
+        String planVersionId = publishPlan(planItems);
         Scenario scenario = scenarioWith(planVersionId, 1);
         // 1 target × 1 case × runCount 重复 = runCount 个 Run
         String experimentId = createExperiment(scenario, 1, runCount);
         start(experimentId, idem("start"));
 
         List<String> runIds = new ArrayList<>();
+        java.util.Map<String, JsonNode> tasks = new java.util.HashMap<>();
+        java.util.Map<String, List<String>> eventIdsByRun = new java.util.HashMap<>();
         for (JsonNode runTask : claimAs(workerId("runner"), "RUN:MOCK")) {
+            String runId = runTask.path("runId").asText();
             List<String> eventIds = appendEvents(runTask.path("attemptId").asText(),
                     runTask.path("leaseToken").asText(), sampleEvents());
-            assertThat(completeRun(runTask.path("attemptId").asText(),
-                    runTask.path("leaseToken").asText(), "SUCCESS", "{\"answer\":\"42\"}", eventIds)
-                    .getStatusCode().value()).isEqualTo(200);
-            runIds.add(runTask.path("runId").asText());
+            runIds.add(runId);
+            tasks.put(runId, runTask);
+            eventIdsByRun.put(runId, eventIds);
         }
         assertThat(runIds).hasSize(runCount);
-        return new Prepared(experimentId, runIds);
+        return new Prepared(experimentId, runIds, tasks, eventIdsByRun);
     }
 }

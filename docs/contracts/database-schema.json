@@ -1001,8 +1001,8 @@
         {
           "name": "evaluation_plan_version_id",
           "type": "CHAR(26)",
-          "nullable": true,
-          "description": "本Run评测使用的已发布方案版本快照；expand 阶段可空，contract 阶段收紧为NOT NULL"
+          "nullable": false,
+          "description": "本Run评测使用的已发布方案版本快照"
         },
         {
           "name": "eval_round",
@@ -1751,629 +1751,8 @@
         }
       ]
     },
-    "evaluation_batches": {
-      "description": "一次对待评测Run集合按固定方案版本的批量评测；Run集合由evaluation_batch_runs固定，重评创建新批次；每实验最多一个INITIAL批次由生成列唯一键强制",
-      "columns": [
-        {
-          "name": "id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "应用层生成ULID，ascii_bin"
-        },
-        {
-          "name": "experiment_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "所属实验"
-        },
-        {
-          "name": "evaluation_plan_version_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "本批次使用的已发布方案版本，可不同于实验初始版本"
-        },
-        {
-          "name": "batch_no",
-          "type": "INT",
-          "nullable": false,
-          "description": "实验内递增，从1开始"
-        },
-        {
-          "name": "trigger_type",
-          "type": "VARCHAR(32)",
-          "nullable": false,
-          "description": "INITIAL/REEVALUATION/MANUAL"
-        },
-        {
-          "name": "parent_batch_id",
-          "type": "CHAR(26)",
-          "nullable": true,
-          "description": "重评来源批次，首次批次为空"
-        },
-        {
-          "name": "initial_experiment_id",
-          "type": "CHAR(26)",
-          "nullable": true,
-          "generated_expression": "IF(trigger_type = 'INITIAL', experiment_id, NULL)",
-          "generated_stored": true,
-          "description": "生成列：INITIAL批次取experiment_id，其余为NULL；唯一键利用MySQL多NULL允许的特性，保证每实验最多一个INITIAL批次"
-        },
-        {
-          "name": "selection_json",
-          "type": "JSON",
-          "nullable": false,
-          "description": "Run选择范围快照：显式runIds或过滤条件与排除原因"
-        },
-        {
-          "name": "status",
-          "type": "VARCHAR(32)",
-          "nullable": false,
-          "description": "技术状态",
-          "default": "PENDING"
-        },
-        {
-          "name": "expected_job_count",
-          "type": "BIGINT",
-          "nullable": false,
-          "description": "创建Job前冻结的应有Job数",
-          "default": "0"
-        },
-        {
-          "name": "created_by",
-          "type": "VARCHAR(128)",
-          "nullable": false,
-          "description": "发起人或调度器标识，不做虚假用户外键"
-        },
-        {
-          "name": "started_at",
-          "type": "DATETIME(3)",
-          "nullable": true,
-          "description": "首次开始时间"
-        },
-        {
-          "name": "finished_at",
-          "type": "DATETIME(3)",
-          "nullable": true,
-          "description": "终态时间"
-        },
-        {
-          "name": "created_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "UTC创建时间"
-        },
-        {
-          "name": "updated_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "UTC更新时间"
-        }
-      ],
-      "primary_key": [
-        "id"
-      ],
-      "unique_keys": [
-        [
-          "experiment_id",
-          "batch_no"
-        ],
-        [
-          "id",
-          "evaluation_plan_version_id"
-        ],
-        [
-          "id",
-          "experiment_id"
-        ],
-        [
-          "initial_experiment_id"
-        ]
-      ],
-      "indexes": [
-        [
-          "experiment_id",
-          "status",
-          "created_at"
-        ],
-        [
-          "status",
-          "created_at",
-          "id"
-        ],
-        [
-          "evaluation_plan_version_id"
-        ],
-        [
-          "parent_batch_id",
-          "experiment_id"
-        ]
-      ],
-      "checks": [
-        "batch_no >= 1",
-        "expected_job_count >= 0",
-        "trigger_type IN ('INITIAL', 'REEVALUATION', 'MANUAL')",
-        "status IN ('PENDING', 'RUNNING', 'COMPLETED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED')",
-        "trigger_type <> 'INITIAL' OR parent_batch_id IS NULL",
-        "parent_batch_id IS NULL OR parent_batch_id <> id"
-      ],
-      "foreign_keys": [
-        {
-          "columns": [
-            "experiment_id"
-          ],
-          "references_table": "experiments",
-          "references_columns": [
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "evaluation_plan_version_id"
-          ],
-          "references_table": "evaluation_plan_versions",
-          "references_columns": [
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "parent_batch_id",
-            "experiment_id"
-          ],
-          "references_table": "evaluation_batches",
-          "references_columns": [
-            "id",
-            "experiment_id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT",
-          "optional": true,
-          "optional_reason": "INITIAL 批次没有父批次；NULL 表示无来源批次，非空时必须同实验"
-        }
-      ]
-    },
-    "evaluation_batch_runs": {
-      "description": "批次固定登记的Run集合；主键即(batch_id, run_id)，无独立生命周期",
-      "columns": [
-        {
-          "name": "batch_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "评测批次"
-        },
-        {
-          "name": "run_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "参与该批次的Run"
-        },
-        {
-          "name": "experiment_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "冗余自批次与Run，供两条复合外键强制同实验"
-        },
-        {
-          "name": "created_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "加入时间"
-        }
-      ],
-      "primary_key": [
-        "batch_id",
-        "run_id"
-      ],
-      "unique_keys": [],
-      "indexes": [
-        [
-          "batch_id",
-          "experiment_id"
-        ],
-        [
-          "run_id",
-          "experiment_id"
-        ]
-      ],
-      "checks": [],
-      "foreign_keys": [
-        {
-          "columns": [
-            "batch_id",
-            "experiment_id"
-          ],
-          "references_table": "evaluation_batches",
-          "references_columns": [
-            "id",
-            "experiment_id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "run_id",
-            "experiment_id"
-          ],
-          "references_table": "evaluation_runs",
-          "references_columns": [
-            "id",
-            "experiment_id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        }
-      ]
-    },
-    "evaluation_jobs": {
-      "description": "批次内Run×方案项的逻辑评测任务；Run必须已登记在evaluation_batch_runs",
-      "columns": [
-        {
-          "name": "id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "应用层生成ULID，ascii_bin"
-        },
-        {
-          "name": "run_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "所属Run，必须已登记在本批次"
-        },
-        {
-          "name": "batch_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "所属评测批次"
-        },
-        {
-          "name": "evaluation_plan_version_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "冗余自批次，用于复合外键锁定方案项归属"
-        },
-        {
-          "name": "evaluation_plan_item_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "固定方案项，服务层检查属于实验方案"
-        },
-        {
-          "name": "status",
-          "type": "VARCHAR(32)",
-          "nullable": false,
-          "description": "技术状态",
-          "default": "PENDING"
-        },
-        {
-          "name": "attempt_count",
-          "type": "INT",
-          "nullable": false,
-          "description": "已创建尝试数",
-          "default": "0"
-        },
-        {
-          "name": "active_attempt_id",
-          "type": "CHAR(26)",
-          "nullable": true,
-          "description": "当前尝试"
-        },
-        {
-          "name": "next_retry_at",
-          "type": "DATETIME(3)",
-          "nullable": true,
-          "description": "退避时间"
-        },
-        {
-          "name": "input_hash",
-          "type": "CHAR(64)",
-          "nullable": false,
-          "description": "封口Run及固定算子输入摘要"
-        },
-        {
-          "name": "started_at",
-          "type": "DATETIME(3)",
-          "nullable": true,
-          "description": "首次领取"
-        },
-        {
-          "name": "finished_at",
-          "type": "DATETIME(3)",
-          "nullable": true,
-          "description": "终态时间"
-        },
-        {
-          "name": "error_code",
-          "type": "VARCHAR(64)",
-          "nullable": true,
-          "description": "最终技术失败原因"
-        },
-        {
-          "name": "error_message",
-          "type": "VARCHAR(1024)",
-          "nullable": true,
-          "description": "脱敏错误摘要"
-        },
-        {
-          "name": "created_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "UTC创建时间"
-        },
-        {
-          "name": "updated_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "UTC更新时间"
-        }
-      ],
-      "primary_key": [
-        "id"
-      ],
-      "unique_keys": [
-        [
-          "batch_id",
-          "run_id",
-          "evaluation_plan_item_id"
-        ],
-        [
-          "run_id",
-          "id"
-        ]
-      ],
-      "indexes": [
-        [
-          "status",
-          "next_retry_at",
-          "created_at",
-          "id"
-        ],
-        [
-          "batch_id",
-          "evaluation_plan_version_id"
-        ],
-        [
-          "evaluation_plan_version_id",
-          "evaluation_plan_item_id"
-        ],
-        [
-          "id",
-          "active_attempt_id"
-        ]
-      ],
-      "checks": [
-        "attempt_count >= 0",
-        "status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'SKIPPED')"
-      ],
-      "foreign_keys": [
-        {
-          "columns": [
-            "run_id"
-          ],
-          "references_table": "evaluation_runs",
-          "references_columns": [
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "batch_id"
-          ],
-          "references_table": "evaluation_batches",
-          "references_columns": [
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "batch_id",
-            "evaluation_plan_version_id"
-          ],
-          "references_table": "evaluation_batches",
-          "references_columns": [
-            "id",
-            "evaluation_plan_version_id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "evaluation_plan_version_id",
-            "evaluation_plan_item_id"
-          ],
-          "references_table": "evaluation_plan_items",
-          "references_columns": [
-            "plan_version_id",
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "id",
-            "active_attempt_id"
-          ],
-          "references_table": "evaluation_job_attempts",
-          "references_columns": [
-            "job_id",
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT",
-          "optional": true,
-          "optional_reason": "Job 空闲时没有当前尝试"
-        },
-        {
-          "columns": [
-            "batch_id",
-            "run_id"
-          ],
-          "references_table": "evaluation_batch_runs",
-          "references_columns": [
-            "batch_id",
-            "run_id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        }
-      ]
-    },
-    "evaluation_job_attempts": {
-      "description": "算子重试历史与租约",
-      "columns": [
-        {
-          "name": "id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "应用层生成ULID，ascii_bin"
-        },
-        {
-          "name": "job_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "所属Job"
-        },
-        {
-          "name": "attempt_no",
-          "type": "INT",
-          "nullable": false,
-          "description": "单调递增"
-        },
-        {
-          "name": "worker_id",
-          "type": "VARCHAR(128)",
-          "nullable": false,
-          "description": "Worker实例"
-        },
-        {
-          "name": "status",
-          "type": "VARCHAR(32)",
-          "nullable": false,
-          "description": "尝试状态",
-          "default": "RUNNING"
-        },
-        {
-          "name": "lease_token_hash",
-          "type": "CHAR(64)",
-          "nullable": false,
-          "description": "Token摘要"
-        },
-        {
-          "name": "lease_until",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "租约截止"
-        },
-        {
-          "name": "deadline_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "硬截止"
-        },
-        {
-          "name": "completion_hash",
-          "type": "CHAR(64)",
-          "nullable": true,
-          "description": "回调摘要"
-        },
-        {
-          "name": "result_json",
-          "type": "JSON",
-          "nullable": true,
-          "description": "本次尝试结果，仅最终合法尝试晋升Result"
-        },
-        {
-          "name": "usage_json",
-          "type": "JSON",
-          "nullable": true,
-          "description": "Judge等实际成本"
-        },
-        {
-          "name": "error_code",
-          "type": "VARCHAR(64)",
-          "nullable": true,
-          "description": "技术错误码"
-        },
-        {
-          "name": "error_message",
-          "type": "VARCHAR(1024)",
-          "nullable": true,
-          "description": "脱敏错误摘要"
-        },
-        {
-          "name": "started_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "开始时间"
-        },
-        {
-          "name": "finished_at",
-          "type": "DATETIME(3)",
-          "nullable": true,
-          "description": "结束时间"
-        },
-        {
-          "name": "created_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "UTC创建时间"
-        },
-        {
-          "name": "updated_at",
-          "type": "DATETIME(3)",
-          "nullable": false,
-          "description": "UTC更新时间"
-        }
-      ],
-      "primary_key": [
-        "id"
-      ],
-      "unique_keys": [
-        [
-          "job_id",
-          "attempt_no"
-        ],
-        [
-          "job_id",
-          "id"
-        ]
-      ],
-      "indexes": [
-        [
-          "status",
-          "lease_until"
-        ]
-      ],
-      "checks": [
-        "attempt_no >= 1",
-        "status IN ('RUNNING', 'COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED')"
-      ],
-      "foreign_keys": [
-        {
-          "columns": [
-            "job_id"
-          ],
-          "references_table": "evaluation_jobs",
-          "references_columns": [
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        }
-      ]
-    },
     "evaluation_results": {
-      "description": "每个Job唯一最终自动结论",
+      "description": "每个Run的每个方案项每轮唯一最终自动结论",
       "columns": [
         {
           "name": "id",
@@ -2382,34 +1761,28 @@
           "description": "应用层生成ULID，ascii_bin"
         },
         {
-          "name": "job_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "所属Job"
-        },
-        {
-          "name": "job_attempt_id",
-          "type": "CHAR(26)",
-          "nullable": false,
-          "description": "产生结果的合法算子尝试"
-        },
-        {
           "name": "run_id",
           "type": "CHAR(26)",
-          "nullable": true,
-          "description": "所属Run；contract 阶段替代 job_id 成为定位键"
+          "nullable": false,
+          "description": "所属Run，结果定位键"
         },
         {
           "name": "evaluation_plan_item_id",
           "type": "CHAR(26)",
-          "nullable": true,
+          "nullable": false,
           "description": "固定方案项"
         },
         {
           "name": "eval_round",
           "type": "INT",
-          "nullable": true,
-          "description": "评测轮次；contract 阶段收紧为NOT NULL"
+          "nullable": false,
+          "description": "评测轮次，首次为1，每次重评递增"
+        },
+        {
+          "name": "evaluation_plan_version_id",
+          "type": "CHAR(26)",
+          "nullable": false,
+          "description": "该轮结论使用的方案版本快照；重评换方案后历史轮次仍可复现"
         },
         {
           "name": "run_attempt_id",
@@ -2465,9 +1838,6 @@
       ],
       "unique_keys": [
         [
-          "job_id"
-        ],
-        [
           "run_id",
           "evaluation_plan_item_id",
           "eval_round"
@@ -2475,47 +1845,23 @@
       ],
       "indexes": [
         [
-          "job_id",
-          "job_attempt_id"
-        ],
-        [
           "run_id",
           "eval_round"
         ],
         [
           "evaluation_plan_item_id"
+        ],
+        [
+          "evaluation_plan_version_id"
         ]
       ],
       "checks": [
+        "eval_round >= 1",
         "score IS NULL OR (score >= 0 AND score <= 1)",
         "verdict IN ('PASS', 'FAIL', 'INDETERMINATE', 'NOT_APPLICABLE')",
         "generated_by IN ('RULE', 'TEST', 'LLM', 'MOCK')"
       ],
       "foreign_keys": [
-        {
-          "columns": [
-            "job_id"
-          ],
-          "references_table": "evaluation_jobs",
-          "references_columns": [
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "job_id",
-            "job_attempt_id"
-          ],
-          "references_table": "evaluation_job_attempts",
-          "references_columns": [
-            "job_id",
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT"
-        },
         {
           "columns": [
             "run_id"
@@ -2532,6 +1878,17 @@
             "evaluation_plan_item_id"
           ],
           "references_table": "evaluation_plan_items",
+          "references_columns": [
+            "id"
+          ],
+          "on_delete": "RESTRICT",
+          "on_update": "RESTRICT"
+        },
+        {
+          "columns": [
+            "evaluation_plan_version_id"
+          ],
+          "references_table": "evaluation_plan_versions",
           "references_columns": [
             "id"
           ],
@@ -2559,19 +1916,14 @@
           "name": "evaluation_plan_item_id",
           "type": "CHAR(26)",
           "nullable": true,
-          "description": "可针对单个方案项；contract 阶段替代 evaluation_job_id"
+          "description": "针对单个方案项；替代已删除的 evaluation_job_id",
+          "comment": "可针对单个方案项；为空表示复核该轮的主导结论（Run 级复核）"
         },
         {
           "name": "eval_round",
           "type": "INT",
-          "nullable": true,
+          "nullable": false,
           "description": "评测轮次"
-        },
-        {
-          "name": "evaluation_job_id",
-          "type": "CHAR(26)",
-          "nullable": true,
-          "description": "可针对单算子"
         },
         {
           "name": "status",
@@ -2636,10 +1988,6 @@
         ],
         [
           "run_id",
-          "evaluation_job_id"
-        ],
-        [
-          "run_id",
           "evaluation_plan_item_id"
         ],
         [
@@ -2661,21 +2009,6 @@
           ],
           "on_delete": "RESTRICT",
           "on_update": "RESTRICT"
-        },
-        {
-          "columns": [
-            "run_id",
-            "evaluation_job_id"
-          ],
-          "references_table": "evaluation_jobs",
-          "references_columns": [
-            "run_id",
-            "id"
-          ],
-          "on_delete": "RESTRICT",
-          "on_update": "RESTRICT",
-          "optional": true,
-          "optional_reason": "Run 级标注不绑定具体 Job"
         },
         {
           "columns": [

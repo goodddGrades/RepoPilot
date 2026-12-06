@@ -5,7 +5,6 @@ import type {
   ExperimentView,
   PageResponse,
   RunDetail,
-  RunJobSummary,
   RunMode,
   RunStatus,
   RunView,
@@ -88,6 +87,12 @@ export function listRuns(
   )
 }
 
+/**
+ * Run 详情。
+ *
+ * V3 起评测结论直接挂在轮次上（`evaluationRounds`），不再有独立的
+ * "这个 Run 的评测任务列表"接口：一题一任务，结论随执行一起交回。
+ */
 export function getRun(id: string): Promise<RunDetail> {
   return getJson<RunDetail>(`/v1/runs/${id}`)
 }
@@ -97,13 +102,6 @@ export function listAttempts(
   params: { page?: number; pageSize?: number } = {},
 ): Promise<PageResponse<AttemptView>> {
   return getJson<PageResponse<AttemptView>>(`/v1/runs/${runId}/attempts${buildQuery({ ...params })}`)
-}
-
-export function getRunJobs(
-  runId: string,
-  params: { batchId?: string } = {},
-): Promise<RunJobSummary> {
-  return getJson<RunJobSummary>(`/v1/runs/${runId}/evaluation-jobs${buildQuery({ ...params })}`)
 }
 
 /** 状态文案：区分"执行结束"与"评测完成"，避免 EVALUATING 被显示成已完成。 */

@@ -3,7 +3,6 @@ package com.repopilot.modules.trace.dto;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.repopilot.common.state.AttemptStatus;
 import com.repopilot.common.state.GeneratedBy;
-import com.repopilot.common.state.JobStatus;
 import com.repopilot.common.state.RunMode;
 import com.repopilot.common.state.RunStatus;
 import com.repopilot.common.state.TaskOutcome;
@@ -104,67 +103,41 @@ public final class RunDtos {
         }
     }
 
-    /** 按批次分组的 Job 摘要；TASK-004 的 Job 只可能处于 PENDING/SKIPPED。 */
-    public record JobBatchSummary(String batchId,
-                                  int batchNo,
-                                  String planVersionId,
-                                  int total,
-                                  int pending,
-                                  int running,
-                                  int completed,
-                                  int failed,
-                                  int skipped) {
+    /**
+     * 一个评测轮次。
+     *
+     * <p>轮次是 V3 保留「重评」的方式：同一 Run 被重打分两次就有两个轮次，
+     * 历史轮次的结论不被覆盖。报告默认展示最新轮，可切回旧轮对比
+     * "改了 Judge 提示词之后分数怎么变"。
+     *
+     * <p>{@code planVersionId} 取该轮结论自己记录的快照，而不是 Run 当前的方案版本——
+     * 重评换过方案时，只有这样才能说清"旧轮是按老方案算的"。
+     */
+    public record EvaluationRoundView(int round,
+                                      String planVersionId,
+                                      List<EvaluationItemView> items) {
     }
 
     /**
-     * 一个评测 Job 的展示视图。
+     * 一个方案项的结论。
      *
-     * <p>{@code status} 是**技术状态**（PENDING/RUNNING/COMPLETED/FAILED/SKIPPED），
-     * {@code result.verdict} 是**质量结论**（PASS/FAIL/...）。两者必须分开看：
-     * {@code status=COMPLETED, verdict=FAIL} 表示"评测正常完成，结论是不合格"；
-     * {@code status=FAILED} 表示"评测本身没跑成"，此时没有 result。
-     *
-     * <p>{@code result} 为 null 时前端不得显示 0 分或"通过"——那是没有结论，不是零分。
+     * <p>{@code verdict} 为 null 表示<b>该轮没有这一项的结论</b>（例如重评失败、
+     * 或可选方案项被跳过）。前端不得把 null 显示成"未通过"或 0 分——
+     * 那是没有结论，不是结论为否。
      */
-    public record JobView(String id,
-                          String batchId,
-                          int batchNo,
-                          String evaluatorKey,
-                          int evaluatorVersion,
-                          String evaluatorType,
-                          int executionOrder,
-                          boolean required,
-                          JobStatus status,
-                          int attemptCount,
-                          String errorCode,
-                          String errorMessage,
-                          java.time.Instant startedAt,
-                          java.time.Instant finishedAt,
-                          JobResultView result,
-                          List<JobAttemptView> attempts) {
-    }
-
-    /** 最终结果（每个 Job 至多一条，由数据库唯一键保证）。 */
-    public record JobResultView(String id,
-                                String jobAttemptId,
-                                Verdict verdict,
-                                java.math.BigDecimal score,
-                                String reason,
-                                JsonNode evidence,
-                                JsonNode result,
-                                GeneratedBy generatedBy,
-                                java.time.Instant createdAt) {
-    }
-
-    /** 评测 Attempt 的历史；重试不会被覆盖，旧 Attempt 也保留错误信息。 */
-    public record JobAttemptView(String id,
-                                 int attemptNo,
-                                 String workerId,
-                                 AttemptStatus status,
-                                 java.time.Instant startedAt,
-                                 java.time.Instant finishedAt,
-                                 String errorCode,
-                                 String errorMessage) {
+    public record EvaluationItemView(String planItemId,
+                                     String evaluatorKey,
+                                     int evaluatorVersion,
+                                     String evaluatorType,
+                                     int executionOrder,
+                                     boolean required,
+                                     Verdict verdict,
+                                     java.math.BigDecimal score,
+                                     String reason,
+                                     JsonNode evidence,
+                                     JsonNode result,
+                                     GeneratedBy generatedBy,
+                                     java.time.Instant createdAt) {
     }
 
     /**
@@ -183,11 +156,6 @@ public final class RunDtos {
                             JsonNode observationMetadata,
                             long traceEventCount,
                             List<AttemptView> attempts,
-                            List<JobBatchSummary> jobBatches,
-                            List<JobView> jobs) {
-    }
-
-    /** {@code GET /runs/{id}/evaluation-jobs} 的响应：按批次分组 + 明细。 */
-    public record JobSummaryView(List<JobBatchSummary> batches, List<JobView> jobs) {
+                            List<EvaluationRoundView> evaluationRounds) {
     }
 }

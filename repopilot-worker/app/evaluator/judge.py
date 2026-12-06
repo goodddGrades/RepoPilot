@@ -31,6 +31,7 @@ import json
 import time
 from typing import Any
 
+from app.common.usage import accumulate_into as _accumulate_usage
 from app.evaluator.base import (
     MISSING,
     EvaluationDependencyError,
@@ -298,15 +299,13 @@ def _clip(text: str, limit: int = MAX_INPUT_CHARS) -> str:
 
 
 def _accumulate(total: dict[str, Any], addition: dict[str, Any]) -> None:
-    """成本与 token 累加；缺失不补 0。"""
-    for key, value in (addition or {}).items():
-        if key in ("elapsedMs", "currency"):
-            total.setdefault(key, value)
-            continue
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            total[key] = round(float(total.get(key, 0.0)) + float(value), 8)
-        else:
-            total.setdefault(key, value)
+    """成本与 token 累加；缺失不补 0。
+
+    规则统一放在 :func:`app.common.usage.merge_usage`：Judge 内部的多次重试累加
+    与"执行 + 评测两笔 usage 合并"必须是同一套语义，否则同一个数字在两处
+    会算出不同的值。这里保留函数名只是为了不改动调用点。
+    """
+    _accumulate_usage(total, addition)
 
 
 def _parse_verdict(text: str) -> dict[str, Any] | None:

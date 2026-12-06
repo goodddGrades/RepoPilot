@@ -96,17 +96,20 @@ export interface TargetMetrics {
   allAttemptsCost: CostBreakdown
 }
 
-/** 批次与实验上下文。前端必须原样展示，不允许自己推断。 */
+/**
+ * 实验与轮次上下文。前端必须原样展示，不允许自己推断。
+ *
+ * V3 起"范围"这一维度只剩轮次：批次容器随 `evaluation_batches` 一起删除，
+ * 一份结论的定位键是 `(run, 方案项, 轮次)`。`planVersionId` 取该轮结论自己
+ * 记录的快照，所以切回旧轮时看到的是"当初按哪个方案算的"。
+ */
 export interface ReportHeader {
   experimentId: string
   experimentName: string | null
   experimentStatus: string
   expectedRunCount: number
-  batchId: string
-  batchNo: number
-  batchScope: BatchScope
-  batchStatus: string
-  triggerType: string
+  /** 本报告对应第几轮评测 */
+  evalRound: number
   planVersionId: string
   planVersion: number | null
   gateRuleVersion: number | null
@@ -115,7 +118,6 @@ export interface ReportHeader {
   annotationView: AnnotationView
 }
 
-export type BatchScope = 'INITIAL' | 'LATEST'
 export type AnnotationView = 'AUTOMATIC' | 'REVIEWED'
 
 /** 配对槽位的判定结果。 */
@@ -234,8 +236,8 @@ export interface ExperimentReport {
 }
 
 export interface ReportQuery {
-  batchId?: string
-  batchScope?: BatchScope
+  /** 第几轮；不传取该实验的最新轮 */
+  evalRound?: number
   baselineTargetKey?: string
   candidateTargetKey?: string
   annotationView?: AnnotationView

@@ -306,8 +306,13 @@ public class RunStore {
         return runMapper.listByExperiment(experimentId);
     }
 
-    public int markEvaluating(String runId, Instant now) {
-        return runMapper.markEvaluating(runId, now);
+    public int markEvaluating(String runId, String planVersionId, Instant now) {
+        return runMapper.markEvaluating(runId, planVersionId, now);
+    }
+
+    /** 开始一轮重评：COMPLETED → EVALUATING 且轮次 +1。重复触发影响 0 行。 */
+    public int startReevaluation(String runId, String planVersionId, Instant now) {
+        return runMapper.startReevaluation(runId, planVersionId, now);
     }
 
     public void insertRun(EvaluationRun run) {
@@ -354,17 +359,29 @@ public class RunStore {
 
     // ---- TASK-007：评测收口 ----
 
-    public List<com.repopilot.modules.trace.dto.RunListRow> listByBatch(String batchId,
-                                                                        int limit, int offset) {
-        return runMapper.listByBatch(batchId, limit, offset);
-    }
-
-    public long countByBatch(String batchId) {
-        return runMapper.countByBatch(batchId);
-    }
-
     public int markEvaluated(String runId, Instant now) {
         return runMapper.markEvaluated(runId, now);
+    }
+
+    /**
+     * 纯评测任务完成：{@code RUNNING → COMPLETED}，带 attempt 条件做 fencing。
+     *
+     * <p>与 {@link #markEvaluated} 的区别：那条路径从 EVALUATING 出发（首次执行的封口态），
+     * 这条从 RUNNING 出发（离线首次评测与重评的领取态）。两者不能合并：
+     * 首次路径在封口时已经清空了 {@code active_attempt_id}，用它做条件必然影响 0 行。
+     */
+    public int markEvaluatedFromRunning(String runId, String attemptId, Instant now) {
+        return runMapper.markEvaluatedFromRunning(runId, attemptId, now);
+    }
+
+    /**
+     * 重评失败后把 Run 收回 COMPLETED。
+     *
+     * <p>为什么不是 FAILED：重评只影响"这一轮的分"，历史轮次的结论仍然有效且可切回。
+     * 把它打成 FAILED 会让一次 Judge 调不通看起来像"这个样本执行失败了"。
+     */
+    public int restoreCompleted(String runId, Instant now) {
+        return runMapper.restoreCompleted(runId, now);
     }
 
     public int markEvaluationFailed(String runId, Instant now) {
