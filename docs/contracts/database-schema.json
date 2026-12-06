@@ -999,6 +999,19 @@
           "description": "固定样本；服务层校验属于实验版本"
         },
         {
+          "name": "evaluation_plan_version_id",
+          "type": "CHAR(26)",
+          "nullable": true,
+          "description": "本Run评测使用的已发布方案版本快照；expand 阶段可空，contract 阶段收紧为NOT NULL"
+        },
+        {
+          "name": "eval_round",
+          "type": "INT",
+          "nullable": false,
+          "description": "评测轮次，首次为1，每次重评递增",
+          "default": "1"
+        },
+        {
           "name": "repeat_index",
           "type": "INT",
           "nullable": false,
@@ -1195,6 +1208,9 @@
         ],
         [
           "import_batch_id"
+        ],
+        [
+          "evaluation_plan_version_id"
         ]
       ],
       "checks": [
@@ -1204,7 +1220,8 @@
         "output_json IS NULL OR output_artifact_id IS NULL",
         "mode IN ('ONLINE', 'OFFLINE')",
         "task_outcome IN ('UNKNOWN', 'SUCCESS', 'FAILURE', 'NOT_APPLICABLE')",
-        "status IN ('PENDING', 'QUEUED', 'RUNNING', 'EVALUATING', 'COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED')"
+        "status IN ('PENDING', 'QUEUED', 'RUNNING', 'EVALUATING', 'COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED')",
+        "eval_round >= 1"
       ],
       "foreign_keys": [
         {
@@ -1288,6 +1305,17 @@
             "import_batch_id"
           ],
           "references_table": "import_batches",
+          "references_columns": [
+            "id"
+          ],
+          "on_delete": "RESTRICT",
+          "on_update": "RESTRICT"
+        },
+        {
+          "columns": [
+            "evaluation_plan_version_id"
+          ],
+          "references_table": "evaluation_plan_versions",
           "references_columns": [
             "id"
           ],
@@ -2366,6 +2394,30 @@
           "description": "产生结果的合法算子尝试"
         },
         {
+          "name": "run_id",
+          "type": "CHAR(26)",
+          "nullable": true,
+          "description": "所属Run；contract 阶段替代 job_id 成为定位键"
+        },
+        {
+          "name": "evaluation_plan_item_id",
+          "type": "CHAR(26)",
+          "nullable": true,
+          "description": "固定方案项"
+        },
+        {
+          "name": "eval_round",
+          "type": "INT",
+          "nullable": true,
+          "description": "评测轮次；contract 阶段收紧为NOT NULL"
+        },
+        {
+          "name": "run_attempt_id",
+          "type": "CHAR(26)",
+          "nullable": true,
+          "description": "产生该结论的Run尝试，审计指针（不建逻辑关联）"
+        },
+        {
           "name": "verdict",
           "type": "VARCHAR(32)",
           "nullable": false,
@@ -2414,12 +2466,24 @@
       "unique_keys": [
         [
           "job_id"
+        ],
+        [
+          "run_id",
+          "evaluation_plan_item_id",
+          "eval_round"
         ]
       ],
       "indexes": [
         [
           "job_id",
           "job_attempt_id"
+        ],
+        [
+          "run_id",
+          "eval_round"
+        ],
+        [
+          "evaluation_plan_item_id"
         ]
       ],
       "checks": [
@@ -2451,6 +2515,28 @@
           ],
           "on_delete": "RESTRICT",
           "on_update": "RESTRICT"
+        },
+        {
+          "columns": [
+            "run_id"
+          ],
+          "references_table": "evaluation_runs",
+          "references_columns": [
+            "id"
+          ],
+          "on_delete": "RESTRICT",
+          "on_update": "RESTRICT"
+        },
+        {
+          "columns": [
+            "evaluation_plan_item_id"
+          ],
+          "references_table": "evaluation_plan_items",
+          "references_columns": [
+            "id"
+          ],
+          "on_delete": "RESTRICT",
+          "on_update": "RESTRICT"
         }
       ]
     },
@@ -2468,6 +2554,18 @@
           "type": "CHAR(26)",
           "nullable": false,
           "description": "复核对象"
+        },
+        {
+          "name": "evaluation_plan_item_id",
+          "type": "CHAR(26)",
+          "nullable": true,
+          "description": "可针对单个方案项；contract 阶段替代 evaluation_job_id"
+        },
+        {
+          "name": "eval_round",
+          "type": "INT",
+          "nullable": true,
+          "description": "评测轮次"
         },
         {
           "name": "evaluation_job_id",
@@ -2539,6 +2637,13 @@
         [
           "run_id",
           "evaluation_job_id"
+        ],
+        [
+          "run_id",
+          "evaluation_plan_item_id"
+        ],
+        [
+          "evaluation_plan_item_id"
         ]
       ],
       "checks": [
@@ -2571,6 +2676,17 @@
           "on_update": "RESTRICT",
           "optional": true,
           "optional_reason": "Run 级标注不绑定具体 Job"
+        },
+        {
+          "columns": [
+            "evaluation_plan_item_id"
+          ],
+          "references_table": "evaluation_plan_items",
+          "references_columns": [
+            "id"
+          ],
+          "on_delete": "RESTRICT",
+          "on_update": "RESTRICT"
         }
       ]
     },

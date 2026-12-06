@@ -26,11 +26,13 @@ import java.util.Optional;
 public interface EvaluationRunMapper {
 
     @Insert("""
-            INSERT INTO evaluation_runs (id, experiment_id, experiment_target_id, dataset_case_id, repeat_index, import_batch_id, mode, status, task_outcome, source_system, source_record_id, source_record_hash, trace_id, external_trace_ref, output_json, output_artifact_id, usage_json, observation_metadata_json, attempt_count, active_attempt_id, accepted_attempt_id, next_retry_at, sealed_at, started_at, finished_at, created_at, updated_at)
+            INSERT INTO evaluation_runs (id, experiment_id, experiment_target_id, dataset_case_id, evaluation_plan_version_id, eval_round, repeat_index, import_batch_id, mode, status, task_outcome, source_system, source_record_id, source_record_hash, trace_id, external_trace_ref, output_json, output_artifact_id, usage_json, observation_metadata_json, attempt_count, active_attempt_id, accepted_attempt_id, next_retry_at, sealed_at, started_at, finished_at, created_at, updated_at)
             VALUES (#{id,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{experimentId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{experimentTargetId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{datasetCaseId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   #{evaluationPlanVersionId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   #{evalRound},
                    #{repeatIndex},
                    #{importBatchId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{mode},
@@ -62,6 +64,8 @@ public interface EvaluationRunMapper {
                    experiment_id,
                    experiment_target_id,
                    dataset_case_id,
+                   evaluation_plan_version_id,
+                   eval_round,
                    repeat_index,
                    import_batch_id,
                    mode,
@@ -100,13 +104,15 @@ public interface EvaluationRunMapper {
      */
     @Insert("""
             <script>
-            INSERT INTO evaluation_runs (id, experiment_id, experiment_target_id, dataset_case_id, repeat_index, import_batch_id, mode, status, task_outcome, source_system, source_record_id, source_record_hash, trace_id, external_trace_ref, output_json, output_artifact_id, usage_json, observation_metadata_json, attempt_count, active_attempt_id, accepted_attempt_id, next_retry_at, sealed_at, started_at, finished_at, created_at, updated_at)
+            INSERT INTO evaluation_runs (id, experiment_id, experiment_target_id, dataset_case_id, evaluation_plan_version_id, eval_round, repeat_index, import_batch_id, mode, status, task_outcome, source_system, source_record_id, source_record_hash, trace_id, external_trace_ref, output_json, output_artifact_id, usage_json, observation_metadata_json, attempt_count, active_attempt_id, accepted_attempt_id, next_retry_at, sealed_at, started_at, finished_at, created_at, updated_at)
             VALUES
             <foreach collection="runs" item="r" separator=",">
             (#{r.id,typeHandler=com.repopilot.common.id.UlidTypeHandler},
              #{r.experimentId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
              #{r.experimentTargetId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
              #{r.datasetCaseId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+             #{r.evaluationPlanVersionId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+             #{r.evalRound},
              #{r.repeatIndex},
              #{r.importBatchId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
              #{r.mode},

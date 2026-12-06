@@ -20,10 +20,14 @@ import java.util.Optional;
 public interface EvaluationResultMapper {
 
     @Insert("""
-            INSERT INTO evaluation_results (id, job_id, job_attempt_id, verdict, score, reason, evidence_json, result_json, generated_by, created_at)
+            INSERT INTO evaluation_results (id, job_id, job_attempt_id, run_id, evaluation_plan_item_id, eval_round, run_attempt_id, verdict, score, reason, evidence_json, result_json, generated_by, created_at)
             VALUES (#{id,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{jobId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{jobAttemptId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   #{runId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   #{evaluationPlanItemId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
+                   #{evalRound},
+                   #{runAttemptId,typeHandler=com.repopilot.common.id.UlidTypeHandler},
                    #{verdict},
                    #{score},
                    #{reason},
@@ -38,6 +42,10 @@ public interface EvaluationResultMapper {
             SELECT id,
                    job_id,
                    job_attempt_id,
+                   run_id,
+                   evaluation_plan_item_id,
+                   eval_round,
+                   run_attempt_id,
                    verdict,
                    score,
                    reason,

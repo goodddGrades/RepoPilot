@@ -20,6 +20,10 @@ public class EvaluationRun {
     private String experimentTargetId;
     /** 固定样本；服务层校验属于实验版本 */
     private String datasetCaseId;
+    /** 本Run评测使用的已发布方案版本快照；expand 阶段可空，contract 阶段收紧为NOT NULL */
+    private String evaluationPlanVersionId;
+    /** 评测轮次，首次为1，每次重评递增 */
+    private Integer evalRound;
     /** 逻辑重复编号，与Attempt不同 */
     private Integer repeatIndex;
     /** 首次创建此Run的批次 */
@@ -98,6 +102,22 @@ public class EvaluationRun {
 
     public void setDatasetCaseId(String datasetCaseId) {
         this.datasetCaseId = datasetCaseId;
+    }
+
+    public String getEvaluationPlanVersionId() {
+        return evaluationPlanVersionId;
+    }
+
+    public void setEvaluationPlanVersionId(String evaluationPlanVersionId) {
+        this.evaluationPlanVersionId = evaluationPlanVersionId;
+    }
+
+    public Integer getEvalRound() {
+        return evalRound;
+    }
+
+    public void setEvalRound(Integer evalRound) {
+        this.evalRound = evalRound;
     }
 
     public Integer getRepeatIndex() {

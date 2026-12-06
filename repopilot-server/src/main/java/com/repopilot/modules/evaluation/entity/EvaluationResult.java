@@ -19,6 +19,14 @@ public class EvaluationResult {
     private String jobId;
     /** 产生结果的合法算子尝试 */
     private String jobAttemptId;
+    /** 所属Run；contract 阶段替代 job_id 成为定位键 */
+    private String runId;
+    /** 固定方案项 */
+    private String evaluationPlanItemId;
+    /** 评测轮次；contract 阶段收紧为NOT NULL */
+    private Integer evalRound;
+    /** 产生该结论的Run尝试，审计指针（不建逻辑关联） */
+    private String runAttemptId;
     /** 质量结论 */
     private Verdict verdict;
     /** 0到1，可空 */
@@ -57,6 +65,38 @@ public class EvaluationResult {
 
     public void setJobAttemptId(String jobAttemptId) {
         this.jobAttemptId = jobAttemptId;
+    }
+
+    public String getRunId() {
+        return runId;
+    }
+
+    public void setRunId(String runId) {
+        this.runId = runId;
+    }
+
+    public String getEvaluationPlanItemId() {
+        return evaluationPlanItemId;
+    }
+
+    public void setEvaluationPlanItemId(String evaluationPlanItemId) {
+        this.evaluationPlanItemId = evaluationPlanItemId;
+    }
+
+    public Integer getEvalRound() {
+        return evalRound;
+    }
+
+    public void setEvalRound(Integer evalRound) {
+        this.evalRound = evalRound;
+    }
+
+    public String getRunAttemptId() {
+        return runAttemptId;
+    }
+
+    public void setRunAttemptId(String runAttemptId) {
+        this.runAttemptId = runAttemptId;
     }
 
     public Verdict getVerdict() {
