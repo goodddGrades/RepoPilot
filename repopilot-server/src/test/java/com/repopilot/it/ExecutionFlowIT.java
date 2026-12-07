@@ -144,8 +144,9 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         assertThat(failed.getStatusCode().value()).isEqualTo(200);
         assertThat(data(failed).path("retryScheduled").asBoolean()).isTrue();
 
+        // V3：可重试失败把 Run 交回 QUEUED（等待 MQ 的 TTL 档位），RUNNING 只表示"有人在跑"
         assertThat(jdbc.queryForObject("SELECT status FROM evaluation_runs WHERE id = ?", String.class, runId))
-                .isEqualTo("RUNNING");
+                .isEqualTo("QUEUED");
         assertThat(jdbc.queryForObject("SELECT active_attempt_id FROM evaluation_runs WHERE id = ?",
                 String.class, runId)).isNull();
         assertThat(count("SELECT COUNT(*) FROM run_attempts WHERE run_id = ?", runId)).isEqualTo(1);
@@ -234,7 +235,7 @@ class ExecutionFlowIT extends AbstractExecutionIT {
         assertThat(late.getStatusCode().value()).isEqualTo(409);
         assertThat(codeOf(late)).isEqualTo("STALE_ATTEMPT");
         assertThat(jdbc.queryForObject("SELECT status FROM evaluation_runs WHERE id = ?", String.class, runId))
-                .isEqualTo("RUNNING");
+                .isEqualTo("QUEUED");
 
         jdbc.update("UPDATE evaluation_runs SET next_retry_at = ? WHERE id = ?",
                 Timestamp.from(Instant.now().minusSeconds(5)), runId);

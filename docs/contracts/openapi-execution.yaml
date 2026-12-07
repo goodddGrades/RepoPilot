@@ -273,27 +273,6 @@ paths:
                                 type: array
                                 items: { $ref: '#/components/schemas/Attempt' }
 
-  /api/v1/runs/{id}/evaluation-jobs:
-    get:
-      operationId: listRunJobs
-      summary: Run 的评测任务（按批次分组）
-      parameters:
-        - $ref: '#/components/parameters/RunId'
-        - name: batchId
-          in: query
-          schema: { type: string }
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: './openapi-common.yaml#/components/schemas/Success'
-                  - type: object
-                    properties:
-                      data: { $ref: '#/components/schemas/JobSummary' }
-
   /internal/v1/work/claim:
     post:
       operationId: claimWork
@@ -331,16 +310,18 @@ paths:
       operationId: claimWorkById
       summary: Worker 按 ID 抢占指定任务（V2）
       description: |
-        消息里只有一个 ID（`run.ready` 的 `payload.runId`、`evaluation.ready` 的
-        `payload.jobId`），Worker 用这个端点**点名抢占**，不再为一条消息扫一遍候选表。
+        消息里只有一个 ID（`run.ready` 的 `payload.runId`），Worker 用这个端点**点名抢占**，
+        不再为一条消息扫一遍候选表。V3 只有这一种任务：评测不再有独立唤醒链。
 
         与 `POST /internal/v1/work/claim` 的差别只有候选来源：本端点不做扫描，
         直接对给定 ID 做**单条全条件原子 UPDATE**。
-        全部前置条件（实验状态、`active_attempt_id IS NULL`、
-        `next_retry_at` 已到点、Runner 能力匹配；评测 Job 还要加
-        「前序 `execution_order` 全部终态」的串行门控）都写在同一条 UPDATE 的
-        `WHERE` 里，以**影响行数**作为唯一权威判据：
-        1 行 = 抢到，0 行 = 没抢到。
+        全部前置条件（实验状态、`active_attempt_id IS NULL`、`next_retry_at` 已到点、
+        Runner 能力匹配、重试预算未耗尽）都写在同一条 UPDATE 的 `WHERE` 里，
+        以**影响行数**作为唯一权威判据：1 行 = 抢到，0 行 = 没抢到。
+
+        能力条件只在"要真的跑一次 Agent"（`sealed_at IS NULL`）时生效：
+        已封口的 Run（离线导入、重评）只跑算子，跑的是哪个 Runner 无关紧要，
+        硬套 `RUN:*` 只会让一台纯评测机被迫声明它并不使用的执行能力。
 
         并发语义：
 
@@ -355,7 +336,7 @@ paths:
         把它混进成功路径会让缺陷永远看不见。
 
         实现注意：V7 的外键要求先插 Attempt 再写 `active_attempt_id`，
-        而 `(run_id, attempt_no)` / `(job_id, attempt_no)` 有唯一索引，
+        而 `(run_id, attempt_no)` 有唯一索引，
         所以并发下后手方会在插 Attempt 时撞 `DuplicateKeyException`——
         这同样收敛成 409 `NOT_CLAIMABLE`，而不是 500。
       security:
@@ -458,12 +439,20 @@ paths:
   /internal/v1/run-attempts/{attemptId}/complete:
     post:
       operationId: completeAttempt
-      summary: 成功完成
+      summary: 完成（执行 + 评测一次交回）
       description: |
-        先核对"已接受事件数量 + 清单摘要"，再把 Run 推进到 `EVALUATING`、锁定 acceptedAttempt、
-        生成 `PENDING` 评测任务。Attempt 置 `COMPLETED` 与 Run 封口必须同时成功，否则整体回滚。
+        V3 的**唯一收口点**：一题一任务，执行与评测在同一次调用里交回。
 
-        完成响应丢失时，用**同一正文**重发返回原回执；正文不同返回 409。
+        先核对"已接受事件数量 + 清单摘要"，再在**同一事务**里：Attempt 置 `COMPLETED`、
+        Run 封口（落 acceptedAttempt）、写入 `evaluations` 里每个方案项的结论
+        （键为 `runId + planItemId + evalRound`）、触发 Run 与实验的聚合。
+        任意一步失败整体回滚——不会出现"封口了但没有结论"的中间态。
+
+        `evaluations` 允许少于方案项数：算子按 `required` 决定是否能产出结论，
+        缺的那一项就是"没有结论"，报告会如实显示为空，不补 0、不补 PASS。
+
+        完成响应丢失时，用**同一正文**重发返回原回执；正文不同返回 409
+        （摘要包含 `evaluations`，因此"同一 Attempt 换一份结论"会被拒绝）。
       security:
         - WorkerBearer: []
       parameters:
@@ -494,9 +483,17 @@ paths:
       operationId: failAttempt
       summary: 失败回调
       description: |
-        `retryableHint=true` 且未超过 `maxAttemptsPerRun` 时，Run 保持 `RUNNING`、清空 activeAttempt
-        并按退避安排下次领取（不新增 Run）；否则 Run 进入 `FAILED`/`TIMED_OUT` 终态。
-        是否重试由后端决定，Worker 的建议只是 hint。
+        `retryableHint=true` 且未超过 `maxAttemptsPerRun` 时，Run 回到 `QUEUED`、清空 activeAttempt、
+        写保护时限 `nextRetryAt = now + 档位时长 + 保护余量`，并在回执里给出 `retryTier` 与
+        `retryRoutingKey`——Worker 据此把一条新唤醒投进对应的 TTL 等待队列（`retry.5s/30s/120s`）。
+        否则 Run 进入 `FAILED`/`TIMED_OUT` 终态。
+
+        **纯评测任务的重评失败另算**：`evalRound > 1` 时收回 `COMPLETED` 而不是判失败，
+        因为历史轮次的结论仍然有效，这一轮没算出来只表现为"该轮无结论"。
+
+        是否重试由后端决定，Worker 的建议只是 hint；档位也由后端算（配置在 Java 侧，
+        让 Worker 自己数会产生第二份真相）。MQ 投递失败不影响正确性：
+        保护时限到点后巡逻会补发，最坏情况是多等一个巡逻周期。
       security:
         - WorkerBearer: []
       parameters:
@@ -727,64 +724,9 @@ components:
         finishedAt: { type: [string, 'null'], format: date-time }
         createdAt: { type: string, format: date-time }
 
-    BatchSummary:
-      type: object
-      properties:
-        batchId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
-        batchNo: { type: integer }
-        planVersionId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
-        total: { type: integer }
-        pending: { type: integer }
-        running: { type: integer }
-        completed: { type: integer }
-        failed: { type: integer }
-        skipped: { type: integer }
-
-    Job:
-      type: object
-      description: |
-        TASK-007 扩展：`result` 与 `attempts` 来自评测执行引擎落库的结果与 Attempt 历史，
-        重评批次会带着新的 `batchId` 追加而不是覆盖。`attempts` 按尝试号升序，
-        重试不覆盖旧 Attempt 的错误信息。
-      properties:
-        id: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
-        batchId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
-        batchNo: { type: integer }
-        evaluatorKey: { type: string }
-        evaluatorVersion: { type: integer }
-        evaluatorType:
-          type: string
-          enum: [RULE, TRACE, COST, TEST, LLM_JUDGE]
-        executionOrder: { type: integer }
-        required: { type: boolean }
-        status:
-          type: string
-          enum: [PENDING, RUNNING, COMPLETED, FAILED, SKIPPED]
-        attemptCount: { type: integer }
-        errorCode: { type: [string, 'null'] }
-        errorMessage: { type: [string, 'null'] }
-        startedAt: { type: [string, 'null'], format: date-time }
-        finishedAt: { type: [string, 'null'], format: date-time }
-        result:
-          $ref: './openapi-evaluation.yaml#/components/schemas/JobResult'
-        attempts:
-          type: array
-          items: { $ref: './openapi-evaluation.yaml#/components/schemas/JobAttempt' }
-
-    JobSummary:
-      type: object
-      required: [batches, jobs]
-      properties:
-        batches:
-          type: array
-          items: { $ref: '#/components/schemas/BatchSummary' }
-        jobs:
-          type: array
-          items: { $ref: '#/components/schemas/Job' }
-
     RunDetail:
       type: object
-      required: [run, traceEventCount, attempts, jobBatches, jobs]
+      required: [run, traceEventCount, attempts, evaluationRounds]
       properties:
         run: { $ref: '#/components/schemas/Run' }
         sourceSystem:
@@ -810,12 +752,61 @@ components:
         attempts:
           type: array
           items: { $ref: '#/components/schemas/Attempt' }
-        jobBatches:
+        evaluationRounds:
           type: array
-          items: { $ref: '#/components/schemas/BatchSummary' }
-        jobs:
+          description: |
+            V3：结论直接挂在 Run 上，按轮次分组（批次与 Job 两个概念已不存在）。
+
+            轮次只在两种情况下出现：Run 还在 `EVALUATING` / `RUNNING` 时后端会补一个
+            空轮次表示"这一轮尚未产出"；以及历史上真的算过的轮次。
+            终态且从未产出结论的 Run 不会拿到假轮次——没有就是没有。
+
+            每个方案项的 `verdict` 为 `null` 表示**这一轮没有该项结论**
+            （重评失败、或可选算子被跳过）。它是"没有结论"，不是"结论为否"，
+            前端不得显示成未通过或 0 分。
+          items: { $ref: '#/components/schemas/EvaluationRoundView' }
+
+    EvaluationRoundView:
+      type: object
+      required: [round, items]
+      properties:
+        round: { type: integer, minimum: 1 }
+        planVersionId:
+          type: [string, 'null']
+          description: 这一轮使用的方案版本快照；未产出结论时可能为空
+        items:
           type: array
-          items: { $ref: '#/components/schemas/Job' }
+          description: 按 `executionOrder` 升序；包含该轮方案里的全部方案项（含无结论的）
+          items: { $ref: '#/components/schemas/EvaluationItemView' }
+
+    EvaluationItemView:
+      type: object
+      description: |
+        一个方案项在某一轮的结论。字段刻意可空：`verdict`/`score`/`reason` 为空
+        表示"这项没产出结论"，页面必须把这种状态与 `FAIL` 区分开。
+      required: [planItemId, evaluatorKey, evaluatorVersion, evaluatorType, executionOrder, required]
+      properties:
+        planItemId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
+        evaluatorKey: { type: string }
+        evaluatorVersion: { type: integer }
+        evaluatorType:
+          type: string
+          enum: [RULE, TRACE, COST, TEST, LLM_JUDGE]
+        executionOrder: { type: integer }
+        required: { type: boolean }
+        verdict:
+          type: [string, 'null']
+          enum: [PASS, FAIL, INDETERMINATE, NOT_APPLICABLE, null]
+        score:
+          type: [number, 'null']
+          description: 0..1，精度 5 位（`DECIMAL(6,5)`）
+        reason: { type: [string, 'null'] }
+        evidence: { type: [object, 'null'] }
+        result: { type: [object, 'null'] }
+        generatedBy:
+          type: [string, 'null']
+          enum: [RULE, TEST, LLM, HUMAN, null]
+        createdAt: { type: [string, 'null'], format: date-time }
 
     ClaimRequest:
       type: object
@@ -825,27 +816,31 @@ components:
         capabilities:
           type: array
           maxItems: 32
-          items: { type: string, pattern: '^(RUN|EVAL):[A-Z0-9_]+$' }
+          description: |
+            V3 只有一种任务（一题一任务），因此只有 `RUN:<RUNNER_TYPE>` 一种能力声明。
+            `EVAL:*` 随评测 Job 一起退役——评测跟着执行走，不需要独立的能力声明。
+          items: { type: string, pattern: '^RUN:[A-Z0-9_]+$' }
         maxTasks: { type: integer, minimum: 1, maximum: 10 }
 
     ClaimOneRequest:
       type: object
       required: [workerId, kind, id, capabilities]
       description: |
-        `kind` 必须与消息的 `eventType` 对应：
-        `run.ready` / `run.finished` → `RUN`（`id` 是 runId）；
-        `evaluation.ready` → `EVALUATION`（`id` 是 jobId）。
+        `kind` 固定为 `RUN`，`id` 是消息 `payload.runId`：
+        V3 只有一种任务，`evaluation.ready` 这条链已经不存在。
 
         `capabilities` 必须一起带上：抢占的 `WHERE` 里要校验 Runner 能力匹配，
         不带的话后端无法判断"这个 Worker 能不能跑这个任务"。
+        （已封口的 Run 只跑算子，能力条件对它不生效，原因见
+        `POST /internal/v1/work/claim-one` 的描述。）
       properties:
         workerId: { type: string, maxLength: 64 }
-        kind: { type: string, enum: [RUN, EVALUATION] }
+        kind: { type: string, enum: [RUN] }
         id: { type: string, maxLength: 64 }
         capabilities:
           type: array
           maxItems: 32
-          items: { type: string, pattern: '^(RUN|EVAL):[A-Z0-9_]+$' }
+          items: { type: string, pattern: '^RUN:[A-Z0-9_]+$' }
 
     ClaimResult:
       type: object
@@ -861,41 +856,113 @@ components:
       properties:
         kind:
           type: string
-          enum: [RUN, EVALUATION]
+          enum: [RUN]
           description: |
-            `RUN` 的 `input` 是 `RunInput`，回调走 `/run-attempts/**`；
-            `EVALUATION`（TASK-007）的 `input` 是评测输入，回调走 `/job-attempts/**`。
-            两种任务的租约、心跳与 fencing 规则一致，但业务语义不同：
-            评测任务的"完成"是提交结论（verdict/score/evidence）。
+            V3 只有一种任务：一题一任务。执行与评测是同一次尝试，回调统一走
+            `/internal/v1/run-attempts/**`。`EVALUATION` 任务类型随评测 Job 一起退役。
         runId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
         attemptId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
         attemptNo: { type: integer, minimum: 1 }
         leaseToken: { type: string, description: 明文只在此处返回一次；后端仅存 SHA-256 摘要 }
         leaseUntil: { type: string, format: date-time }
         deadlineAt: { type: string, format: date-time, description: 硬截止，续租不能突破 }
-        jobId:
-          type: string
-          description: 仅 `kind=EVALUATION` 有值，指向 `evaluation_jobs.id`；完成/失败回执据此关联结果。
-        input:
-          oneOf:
-            - $ref: '#/components/schemas/RunInput'
-            - $ref: './openapi-evaluation.yaml#/components/schemas/EvaluationInput'
+        input: { $ref: '#/components/schemas/RunInput' }
 
     RunInput:
       type: object
-      required: [experimentId, targetKey, agentVersionId, runnerType, agentConfig, datasetCase]
+      required: [experimentId, targetKey, runnerType, phase, evalRound, planVersionId, planItems]
+      description: |
+        一个 Run 的完整输入。离线 Run 与纯评测任务没有 `agentVersionId`
+        （`experiment_targets.agent_version_id` 本来就可以为空），
+        `phase=EVALUATE_ONLY` 时后端也不会下发 `agentConfig`。
       properties:
         experimentId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
         targetKey: { type: string }
-        agentVersionId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
-        runnerType: { type: string, enum: [MOCK, CODEX, CUSTOM] }
-        agentConfig: { type: object }
+        agentVersionId:
+          type: [string, 'null']
+          description: 仅需要真的跑 Agent 时有值
+        runnerType:
+          type: string
+          enum: [MOCK, CODEX, CUSTOM]
+        agentConfig: { type: [object, 'null'] }
         budget:
-          type: object
+          type: [object, 'null']
           properties:
             maxCostUsd: { type: number }
             maxTokens: { type: integer }
         datasetCase: { $ref: '#/components/schemas/CasePayload' }
+        phase:
+          type: string
+          enum: [EXECUTE_AND_EVALUATE, EVALUATE_ONLY]
+          description: |
+            `EXECUTE_AND_EVALUATE`：首次在线执行——跑 Agent、采集轨迹、当场评测。
+            `EVALUATE_ONLY`：离线导入的首次评测，以及所有重评——不跑 Agent，
+            只按 `planItems` 打分。判据是 `sealed_at` 是否非空，不是另设的状态。
+        evalRound:
+          type: integer
+          minimum: 1
+          description: 评测轮次。首次为 1，每次重评 +1；结论按 `(runId, planItemId, evalRound)` 落库
+        planVersionId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
+        planItems:
+          type: array
+          description: 方案项清单，顺序即执行顺序；每项都必须返回一条结论
+          items: { $ref: '#/components/schemas/PlanItemPayload' }
+        runSnapshot:
+          description: 仅 `phase=EVALUATE_ONLY` 时非空；已封口的输出与轨迹清单
+          oneOf:
+            - $ref: '#/components/schemas/RunSnapshot'
+            - type: 'null'
+
+    PlanItemPayload:
+      type: object
+      required: [planItemId, executionOrder, required, evaluator, config]
+      properties:
+        planItemId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
+        executionOrder: { type: integer }
+        required: { type: boolean }
+        evaluator:
+          type: object
+          required: [key, version, type]
+          properties:
+            key: { type: string }
+            version: { type: integer }
+            type:
+              type: string
+              enum: [RULE, TRACE, COST, TEST, LLM_JUDGE]
+            implementationRef: { type: string }
+        config: { type: object }
+
+    RunSnapshot:
+      type: object
+      description: |
+        只描述**已封口**的执行结果：被拒绝或失败的 Attempt 不在这里，
+        失败重试的 Trace 也不会被合并进一次成功调用。离线 Run 没有 Attempt，
+        `acceptedAttemptId` 为空、`trace.eventsUrl` 不带 attemptId 过滤。
+      required: [runId, mode, taskOutcome, trace]
+      properties:
+        runId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
+        mode: { type: string, enum: [ONLINE, OFFLINE] }
+        taskOutcome: { type: string, enum: [SUCCESS, FAILURE, NOT_APPLICABLE] }
+        acceptedAttemptId:
+          type: [string, 'null']
+          description: 离线 Run 没有 Attempt
+        output: { type: [object, 'null'] }
+        outputArtifactId: { type: [string, 'null'] }
+        usage: { type: [object, 'null'] }
+        datasetCase: { $ref: '#/components/schemas/CasePayload' }
+        trace:
+          type: object
+          required: [sealed, eventsUrl, eventCount, manifestSha256]
+          properties:
+            sealed: { type: boolean }
+            eventsUrl:
+              type: string
+              description: 后端相对路径；Worker 只能读这一个 Run 的已封口事件
+            eventCount: { type: integer, minimum: 0 }
+            manifestSha256:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+              description: 数量或摘要不符时按技术错误处理，不拿残缺轨迹去判分
 
     CasePayload:
       type: object
@@ -979,7 +1046,9 @@ components:
           type: [object, 'null']
           description: 与 outputArtifactId 互斥
         outputArtifactId: { type: [string, 'null'] }
-        usage: { type: [object, 'null'] }
+        usage:
+          type: [object, 'null']
+          description: 含 Judge 的 token 与成本——同一个 Attempt 的用量不再拆成两行
         observationMetadata:
           type: [object, 'null']
           description: 可选；缺省时后端补最小快照
@@ -988,13 +1057,37 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: 已接受 eventId 按 ASCII 升序、LF 连接、末尾无 LF，对 UTF-8 求 SHA-256
+        evaluations:
+          type: array
+          description: |
+            本次（这一轮）产出的结论。纯执行不产出结论时可为空数组。
+            `verdict=FAIL` 是**质量**失败，任务仍然算完成；只有 Worker 自己跑挂了才走 `/fail`。
+          items: { $ref: '#/components/schemas/EvaluationResultInput' }
+
+    EvaluationResultInput:
+      type: object
+      required: [planItemId, verdict]
+      properties:
+        planItemId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
+        verdict: { type: string, enum: [PASS, FAIL, INDETERMINATE, NOT_APPLICABLE] }
+        score:
+          type: [number, 'null']
+          description: 取值范围 0..1，精度 5 位（`DECIMAL(6,5)`）；超精度服务端拒绝
+        reason: { type: [string, 'null'] }
+        evidence: { type: [object, 'null'] }
+        result: { type: [object, 'null'] }
+        generatedBy:
+          type: [string, 'null']
+          enum: [RULE, TEST, LLM, HUMAN, null]
+          description: 必须与算子类型一致（`LLM_JUDGE→LLM`、`TEST→TEST`、其余→`RULE`）
 
     CompleteResult:
       type: object
-      required: [attemptId, status]
+      required: [attemptId, status, evaluationCount]
       properties:
         attemptId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
         status: { type: string, enum: [COMPLETED] }
+        evaluationCount: { type: integer, minimum: 0 }
 
     FailRequest:
       type: object
@@ -1019,7 +1112,21 @@ components:
         retryScheduled:
           type: boolean
           description: 由后端决定是否重试，不完全采纳 retryableHint
-        nextRetryAt: { type: [string, 'null'], format: date-time }
+        nextRetryAt:
+          type: [string, 'null']
+          format: date-time
+          description: |
+            数据库侧的保护时限 = 档位时长 + 保护余量。
+            在此之前巡逻**不会**补发（避免与 MQ 的 TTL 倒计时抢跑）。
+        retryTier:
+          type: integer
+          minimum: 0
+          description: 档位序号（1 起）；不排重试时为 0
+        retryRoutingKey:
+          type: [string, 'null']
+          description: |
+            Worker 投延迟消息用的 routing key（`retry.5s` / `retry.30s` / `retry.120s`）。
+            不排重试时为 null——此时投任何消息都是多余的，会让一个已终态的 Run 被无谓叫醒。
 
     Artifact:
       type: object

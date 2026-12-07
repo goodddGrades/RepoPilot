@@ -24,4 +24,4 @@ usage结构固定基础字段：inputTokens、outputTokens、totalTokens、costA
 
 来源优先明确的供应商计费，其次按固定价格快照估算并标ESTIMATED；缓存/推理token等额外量保留扩展字段。不把不可观测成本算作零；不同币种分别报告，不隐式兑换。
 
-报告的“最终观察成本”取接受Attempt或离线usage；“平台实际执行成本”汇总所有RunAttempt和JobAttempt（包括重试和Judge）。这两个口径必须分开，避免只展示成功那次费用。
+报告的“最终观察成本”取接受Attempt或离线usage；“平台实际执行成本”汇总所有RunAttempt（包括重试）与该轮全部算子调用（含 Judge）的用量。这两个口径必须分开，避免只展示成功那次费用。Judge 的 token 与成本并入同一次 Attempt 的 `usage_json`——它不是一次独立执行，没有自己的 Attempt。

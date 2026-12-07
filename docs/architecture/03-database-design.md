@@ -10,17 +10,17 @@ MySQL 8，InnoDB，utf8mb4_bin；ULID列用CHAR(26)/ascii_bin，统一大写且�
 
 所有外键RESTRICT，无级联删除。普通多态资源引用不能伪造外键。在线/离线模式、跨版本归属、Artifact属于同Run等跨行规则由Java事务校验，见领域文档。
 
-主键约定：业务表一律 `id CHAR(26)`（ULID）。唯一的例外是纯关联表 `evaluation_batch_runs`，它没有独立生命周期，使用 `(batch_id, run_id)` 复合主键；若加 ULID 代理键只会多一份宽索引而不增加约束力。
+主键约定：业务表一律 `id CHAR(26)`（ULID）。V1/V2 曾有一个例外——纯关联表 `evaluation_batch_runs` 用 `(batch_id, run_id)` 复合主键；该表已随批次模型在 V10 删除，**现在没有任何表脱离这条约定**。
 
 ## 建表与迁移顺序
 
-先建身份/版本/方案，再建Experiment/Target，接着创建Run、Attempt、Artifact、Trace、评测批次、批次Run登记、Job及其Attempt、Result、Annotation、Import、Outbox/Inbox/API幂等表。Run与Attempt互引、Run与Artifact及Import互引，Job与JobAttempt互引；先创建所有表，再用ALTER TABLE添加循环外键；不能禁用foreign_key_checks掩盖依赖。复合外键的被引用列均有对应UNIQUE（含 `evaluation_batches(id, experiment_id)`、`evaluation_runs(id, experiment_id)`、`evaluation_plan_items(plan_version_id, id)`）。
+先建身份/版本/方案，再建 Experiment/Target，接着创建 Run、Attempt、Artifact、Trace、评测结论、Annotation、Import、Outbox/API幂等表。
 
-评测批次必须早于 Job 创建：Job 的 `(batch_id, evaluation_plan_version_id)` 指向批次，`(evaluation_plan_version_id, evaluation_plan_item_id)` 指向方案项，因此在数据库层就拒绝"Job 使用不属于本批次方案版本的算子项"。
+**V8 起没有物理外键**：47 条外键被逐条 DROP，改由「前缀/唯一索引 + 服务层校验 + 集成测试」保证引用完整性。理由写在 V8 迁移与 06 文档里——物理外键把"写入顺序"变成一条隐性契约，而本系统的写入顺序由租约与条件更新决定，两者冲突时表现为难以复现的死锁与级联阻塞。代价是引用完整性不再由数据库兜底，因此每张表的索引必须能让服务层用**单条索引扫描**完成校验，且 `SchemaDictionaryIT` 逐条比对索引是否还在。
 
-`evaluation_batch_runs` 必须早于 Job：Job 的 `(batch_id, run_id)` 指向这张登记表，因此"Job 评测了一个没被登记进本批次的 Run"在数据库层就被拒绝。批次创建与 Run 登记在同一事务提交，之后不得增删——否则历史批次的样本范围会漂移。
+V3 没有"批次"和"Job"，所以不存在这两条建表依赖。取代它们的是**结论表的定位键**：`evaluation_results` 的 UNIQUE 是 `(run_id, evaluation_plan_item_id, eval_round)`，配合 `(evaluation_plan_version_id, evaluation_plan_item_id)` 的前缀索引，一次索引查找就能同时回答"这一轮的这一项有没有结论"和"这一项是否属于本轮方案版本"。
 
-按仓库已有Flyway最大版本连续编号，推荐拆分身份配置、实验执行、轨迹与评测批次、人工与导入、可靠性辅助五组；最后一组补循环外键。新项目可把全部建表和最后补外键放在同一个按依赖排序的迁移集合。每个阶段完成后保证Flyway状态可验证，不能改写已执行迁移。
+按仓库已有Flyway最大版本连续编号，推荐拆分身份配置、实验执行、轨迹与结论、人工与导入、可靠性辅助五组。新项目可把全部建表和最后补外键放在同一个按依赖排序的迁移集合。每个阶段完成后保证Flyway状态可验证，不能改写已执行迁移。
 
 ## 字段、约束与索引
 
@@ -309,6 +309,8 @@ CHECK：`repeat_count >= 1`。
 | import_batch_id | CHAR(26) | 是 | - | 首次创建此Run的批次 |
 | mode | VARCHAR(32) | 否 | - | 须与实验相同 |
 | status | VARCHAR(32) | 否 | PENDING | 技术状态 |
+| eval_round | INT | 否 | 1 | 当前评测轮次；重评 +1，结论按轮次分开存 |
+| evaluation_plan_version_id | CHAR(26) | 否 | - | 提交时冻结的方案版本；重评不会改它 |
 | task_outcome | VARCHAR(32) | 否 | UNKNOWN | 业务任务结果 |
 | source_system | VARCHAR(64) | 是 | - | 离线必填，在线可空 |
 | source_record_id | VARCHAR(128) | 是 | - | 外部记录标识，成对出现 |
@@ -443,166 +445,40 @@ CHECK：`sequence_no IS NULL OR sequence_no >= 0`。
 
 外键：(artifact_id) → artifacts(id)；RESTRICT。
 
-## evaluation_batches
-
-一次对待评测 Run 集合按固定方案版本的批量评测；Run 集合由 `evaluation_batch_runs` 固定，重评创建新批次。
-
-| 字段 | 类型 | 可空 | 默认 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | CHAR(26) | 否 | - | 应用层生成ULID，ascii_bin |
-| experiment_id | CHAR(26) | 否 | - | 所属实验 |
-| evaluation_plan_version_id | CHAR(26) | 否 | - | 本批次使用的已发布方案版本，可不同于实验初始版本 |
-| batch_no | INT | 否 | - | 实验内递增，从1开始 |
-| trigger_type | VARCHAR(32) | 否 | - | INITIAL/REEVALUATION/MANUAL |
-| parent_batch_id | CHAR(26) | 是 | - | 重评来源批次，首次批次为空 |
-| initial_experiment_id | CHAR(26) | 是 | 生成列 | `IF(trigger_type = 'INITIAL', experiment_id, NULL)`，STORED；只为 INITIAL 批次产出实验 ID |
-| selection_json | JSON | 否 | - | Run选择范围快照：显式runIds或过滤条件与排除原因 |
-| status | VARCHAR(32) | 否 | PENDING | 技术状态 |
-| expected_job_count | BIGINT | 否 | 0 | 创建Job前冻结的应有Job数 |
-| created_by | VARCHAR(128) | 否 | - | 发起人或调度器标识，不做虚假用户外键 |
-| started_at | DATETIME(3) | 是 | - | 首次开始时间 |
-| finished_at | DATETIME(3) | 是 | - | 终态时间 |
-| created_at | DATETIME(3) | 否 | - | UTC创建时间 |
-| updated_at | DATETIME(3) | 否 | - | UTC更新时间 |
-
-唯一约束：(experiment_id, batch_no)；(id, evaluation_plan_version_id)（供 Job 复合外键引用）；(id, experiment_id)（供批次登记表与父批次复合外键引用，用于强制同实验）；(initial_experiment_id)（保证每个实验最多一个 INITIAL 批次）。
-
-`initial_experiment_id` 是唯一按下述方式"条件唯一"的列：生成表达式只在 `trigger_type='INITIAL'` 时写入 `experiment_id`，其余批次为 `NULL`，而 MySQL 唯一索引允许任意多行 `NULL`，因此每个实验最多一个 INITIAL 批次在**数据库层**成立，不依赖 Controller 判断或事务时序。选择生成列而不是"应用层先查再插"，是因为并发启动两个初始批次时应用层检查会双双通过；生成列 + 唯一键让后到者必然拿到重复键错误。
-
-查询索引：(experiment_id, status, created_at)；(status, created_at, id)；(evaluation_plan_version_id)；(parent_batch_id, experiment_id)。后两条为外键前缀索引，显式声明，不依赖 InnoDB 隐式创建；`experiment_id` 已由唯一键覆盖，不再重复建索引。
-
-CHECK：`batch_no >= 1`；`expected_job_count >= 0`；`trigger_type IN ('INITIAL', 'REEVALUATION', 'MANUAL')`；`status IN ('PENDING', 'RUNNING', 'COMPLETED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED')`；`trigger_type <> 'INITIAL' OR parent_batch_id IS NULL`（初始批次不得有父批次）；`parent_batch_id IS NULL OR parent_batch_id <> id`（禁止自引用成环的单步情形，更长的环由服务层拒绝）。
-
-外键：(experiment_id) → experiments(id)；RESTRICT。
-
-外键：(evaluation_plan_version_id) → evaluation_plan_versions(id)；RESTRICT。
-
-外键：(parent_batch_id, experiment_id) → evaluation_batches(id, experiment_id)；RESTRICT。可空列，勾选 optional：初始批次没有父批次；非空时父批次必须属于同一实验，跨实验的重评来源在数据库层被拒绝。
-
-## evaluation_batch_runs
-
-一个批次固定登记的 Run 集合；批次的样本范围在写入时就落库，而不是查询时按条件动态选择。
-
-| 字段 | 类型 | 可空 | 默认 | 说明 |
-| --- | --- | --- | --- | --- |
-| batch_id | CHAR(26) | 否 | - | 评测批次（与 run_id 组成主键） |
-| run_id | CHAR(26) | 否 | - | 参与该批次的 Run |
-| experiment_id | CHAR(26) | 否 | - | 冗余自批次与 Run，供两条复合外键强制同实验 |
-| created_at | DATETIME(3) | 否 | - | 加入时间 |
-
-主键：(batch_id, run_id)。关联表没有独立生命周期，使用业务键作复合主键；ULID 代理键只会多一份宽索引，不引入。同一批次重复登记同一 Run 由主键拒绝。
-
-唯一约束：除PK外无。
-
-查询索引：(batch_id, experiment_id)；(run_id, experiment_id)。前者是"批次内 Run 列表"的读取路径并支撑指向批次的外键；后者反查"某 Run 参与过哪些批次"并支撑指向 Run 的外键。
-
-CHECK：无额外CHECK。
-
-外键：(batch_id, experiment_id) → evaluation_batches(id, experiment_id)；RESTRICT。
-
-外键：(run_id, experiment_id) → evaluation_runs(id, experiment_id)；RESTRICT。
-
-两条复合外键共用 `experiment_id` 列，因此"批次属于实验 A、Run 属于实验 B"的组合无法成立：要同时满足两条外键，`experiment_id` 必须既等于批次的实验又等于 Run 的实验。`experiment_id` 本身不再单独建指向 `experiments` 的外键，其一致性由两条父外键传递保证。
-
-## evaluation_jobs
-
-批次内Run×方案项的逻辑评测任务。
-
-| 字段 | 类型 | 可空 | 默认 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | CHAR(26) | 否 | - | 应用层生成ULID，ascii_bin |
-| run_id | CHAR(26) | 否 | - | 所属Run |
-| batch_id | CHAR(26) | 否 | - | 所属评测批次 |
-| evaluation_plan_version_id | CHAR(26) | 否 | - | 冗余自批次，用于复合外键锁定方案项归属 |
-| evaluation_plan_item_id | CHAR(26) | 否 | - | 固定方案项，服务层检查属于实验方案 |
-| status | VARCHAR(32) | 否 | PENDING | 技术状态 |
-| attempt_count | INT | 否 | 0 | 已创建尝试数 |
-| active_attempt_id | CHAR(26) | 是 | - | 当前尝试 |
-| next_retry_at | DATETIME(3) | 是 | - | 退避时间 |
-| input_hash | CHAR(64) | 否 | - | 封口Run及固定算子输入摘要 |
-| started_at | DATETIME(3) | 是 | - | 首次领取 |
-| finished_at | DATETIME(3) | 是 | - | 终态时间 |
-| error_code | VARCHAR(64) | 是 | - | 最终技术失败原因 |
-| error_message | VARCHAR(1024) | 是 | - | 脱敏错误摘要 |
-| created_at | DATETIME(3) | 否 | - | UTC创建时间 |
-| updated_at | DATETIME(3) | 否 | - | UTC更新时间 |
-
-唯一约束：(batch_id, run_id, evaluation_plan_item_id)；(run_id, id)。
-
-查询索引：(status, next_retry_at, created_at, id)；(batch_id, evaluation_plan_version_id)；(evaluation_plan_version_id, evaluation_plan_item_id)；(id, active_attempt_id)。中间两条分别是复合外键所需的前缀索引；`(batch_id, run_id)` 无需再建索引，已由唯一键 `(batch_id, run_id, evaluation_plan_item_id)` 以左前缀覆盖。
-
-CHECK：`attempt_count >= 0`；`status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'SKIPPED')`。
-
-外键：(run_id) → evaluation_runs(id)；RESTRICT。单列外键只证明 Run 存在。
-
-外键：(batch_id) → evaluation_batches(id)；RESTRICT。单列外键只证明批次存在。
-
-外键：(batch_id, run_id) → evaluation_batch_runs(batch_id, run_id)；RESTRICT。这条才是语义约束：Job 的 Run 必须已被登记进本批次。它与上面两条单列外键不重复——两条单列外键各自成立时，Run 仍可能属于别的批次。
-
-外键：(batch_id, evaluation_plan_version_id) → evaluation_batches(id, evaluation_plan_version_id)；RESTRICT。
-
-外键：(evaluation_plan_version_id, evaluation_plan_item_id) → evaluation_plan_items(plan_version_id, id)；RESTRICT。
-
-外键：(id, active_attempt_id) → evaluation_job_attempts(job_id, id)；RESTRICT。可空列，勾选 optional：Job 空闲时没有当前尝试。
-
-## evaluation_job_attempts
-
-算子重试历史与租约。
-
-| 字段 | 类型 | 可空 | 默认 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | CHAR(26) | 否 | - | 应用层生成ULID，ascii_bin |
-| job_id | CHAR(26) | 否 | - | 所属Job |
-| attempt_no | INT | 否 | - | 单调递增 |
-| worker_id | VARCHAR(128) | 否 | - | Worker实例 |
-| status | VARCHAR(32) | 否 | RUNNING | 尝试状态 |
-| lease_token_hash | CHAR(64) | 否 | - | Token摘要 |
-| lease_until | DATETIME(3) | 否 | - | 租约截止 |
-| deadline_at | DATETIME(3) | 否 | - | 硬截止 |
-| completion_hash | CHAR(64) | 是 | - | 回调摘要 |
-| result_json | JSON | 是 | - | 本次尝试结果，仅最终合法尝试晋升Result |
-| usage_json | JSON | 是 | - | Judge等实际成本 |
-| error_code | VARCHAR(64) | 是 | - | 技术错误码 |
-| error_message | VARCHAR(1024) | 是 | - | 脱敏错误摘要 |
-| started_at | DATETIME(3) | 否 | - | 开始时间 |
-| finished_at | DATETIME(3) | 是 | - | 结束时间 |
-| created_at | DATETIME(3) | 否 | - | UTC创建时间 |
-| updated_at | DATETIME(3) | 否 | - | UTC更新时间 |
-
-唯一约束：(job_id, attempt_no)；(job_id, id)。
-
-查询索引：(status, lease_until)。
-
-CHECK：`attempt_no >= 1`；`status IN ('RUNNING', 'COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED')`。
-
-外键：(job_id) → evaluation_jobs(id)；RESTRICT。
-
 ## evaluation_results
 
-每个Job唯一最终自动结论。
+一条结论：某个 Run 的某个方案项在某一轮的结果。
+
+V3 把评测并进执行之后，这张表的定位键从"Job"换成了 **`(run_id, evaluation_plan_item_id, eval_round)`**：
+批次、Job、JobAttempt 三个概念都不存在了，结论直接挂在 Run 上。
 
 | 字段 | 类型 | 可空 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
 | id | CHAR(26) | 否 | - | 应用层生成ULID，ascii_bin |
-| job_id | CHAR(26) | 否 | - | 所属Job |
-| job_attempt_id | CHAR(26) | 否 | - | 产生结果的合法算子尝试 |
+| run_id | CHAR(26) | 否 | - | 所属 Run（也是归属实验的唯一来源） |
+| evaluation_plan_item_id | CHAR(26) | 否 | - | 方案项 |
+| eval_round | INT | 否 | 1 | 第几轮；重评只在这里 +1，历史轮次原样保留 |
+| evaluation_plan_version_id | CHAR(26) | 否 | - | 产生这条结论的方案版本快照 |
+| run_attempt_id | CHAR(26) | 是 | - | 产生结果的合法尝试；纯评测任务可能为空 |
 | verdict | VARCHAR(32) | 否 | - | 质量结论 |
-| score | DECIMAL(6,5) | 是 | - | 0到1，可空 |
+| score | DECIMAL(6,5) | 是 | - | 0 到 1，可空；超精度由服务端拒绝 |
 | reason | TEXT | 是 | - | 简要解释 |
 | evidence_json | JSON | 是 | - | 事件或附件引用 |
 | result_json | JSON | 否 | - | 完整结果，含缺失原因和实现信息 |
-| generated_by | VARCHAR(32) | 否 | - | 生成来源 |
+| generated_by | VARCHAR(32) | 否 | - | 生成来源；必须与算子类型一致 |
 | created_at | DATETIME(3) | 否 | - | UTC创建时间 |
 
-唯一约束：(job_id)。
+唯一约束：`(run_id, evaluation_plan_item_id, eval_round)`。
+三列缺一不可：少了 `eval_round` 就是"重评覆盖历史"，少了 `evaluation_plan_item_id`
+就是"同一轮里同一个方案项存了两份"——两种损坏在页面上都表现为"数据看着正常"。
+索引：随唯一键创建；另按 `(evaluation_plan_item_id)` 支撑按算子统计。
 
-查询索引：(job_id, job_attempt_id)。唯一键 `(job_id)` 约束"每 Job 一条最终结果"，这条前缀索引支撑"结果必须来自本 Job 的尝试"的复合外键，两者职责不同，都保留。
+CHECK：`eval_round >= 1`；`score IS NULL OR (score >= 0 AND score <= 1)`；
+`verdict IN ('PASS', 'FAIL', 'INDETERMINATE', 'NOT_APPLICABLE')`；
+`generated_by IN ('RULE', 'TEST', 'LLM', 'MOCK')`。
 
-CHECK：`score IS NULL OR (score >= 0 AND score <= 1)`；`verdict IN ('PASS', 'FAIL', 'INDETERMINATE', 'NOT_APPLICABLE')`；`generated_by IN ('RULE', 'TEST', 'LLM', 'MOCK')`。
-
-外键：(job_id) → evaluation_jobs(id)；RESTRICT。
-
-外键：(job_id, job_attempt_id) → evaluation_job_attempts(job_id, id)；RESTRICT。
+**没有 `experiment_id`**：归属只通过 `run_id` 表达。多存一份实验 ID 就多一个
+可能与 Run 不一致的冗余字段，而"这条结论属于哪个实验"永远应当由 Run 回答。
 
 ## annotation_tasks
 
@@ -612,7 +488,8 @@ CHECK：`score IS NULL OR (score >= 0 AND score <= 1)`；`verdict IN ('PASS', 'F
 | --- | --- | --- | --- | --- |
 | id | CHAR(26) | 否 | - | 应用层生成ULID，ascii_bin |
 | run_id | CHAR(26) | 否 | - | 复核对象 |
-| evaluation_job_id | CHAR(26) | 是 | - | 可针对单算子 |
+| evaluation_plan_item_id | CHAR(26) | 是 | - | 可针对单个方案项；空表示整轮主导结论 |
+| eval_round | INT | 否 | 1 | 复核的是哪一轮；人工结论只覆盖同轮次的自动结论 |
 | status | VARCHAR(32) | 否 | PENDING | 标注状态 |
 | assignee_id | VARCHAR(128) | 是 | - | 测试身份或未来用户ID，不建虚假users外键 |
 | claimed_at | DATETIME(3) | 是 | - | 领取时间 |
@@ -624,13 +501,12 @@ CHECK：`score IS NULL OR (score >= 0 AND score <= 1)`；`verdict IN ('PASS', 'F
 
 唯一约束：除PK外无。
 
-查询索引：(status, created_at, id)；(run_id, evaluation_job_id)。`(run_id)` 不再单独声明：它是 `(run_id, evaluation_job_id)` 的左前缀，已被覆盖。
+索引：`(status, created_at, id)`；`(run_id, evaluation_plan_item_id, eval_round)`。
 
-CHECK：`version >= 0`；`status IN ('PENDING', 'CLAIMED', 'SUBMITTED', 'REVIEWED', 'RETURNED', 'CANCELLED')`。
+CHECK：`version >= 0`；`status IN ('PENDING', 'CLAIMED', 'SUBMITTED', 'REVIEWED', 'RETURNED', 'CANCELLED')`；`eval_round >= 1`。
 
-外键：(run_id) → evaluation_runs(id)；RESTRICT。
-
-外键：(run_id, evaluation_job_id) → evaluation_jobs(run_id, id)；RESTRICT。可空列，勾选 optional：Run 级标注不绑定具体 Job。
+**`eval_round` 必须参与复核语义**：不按轮次过滤会让第 1 轮的人工判定覆盖第 2 轮的
+机器结论，报告读者会以为最新分也是人判的。
 
 ## annotation_records
 
@@ -815,9 +691,9 @@ CHECK：无额外CHECK。
 
 每表一个持久化Entity，JSON使用Jackson JsonNode及统一TypeHandler；解析失败抛异常。CHAR去空格规则必须明确，ULID始终26位。不要让数据库排序规则自动更改业务标识。时间精度按毫秒截断，测试非UTC JVM/连接配置，禁止偷偷转为服务器本地时间。
 
-`evaluation_jobs` 的 `batch_id` 与 `evaluation_plan_version_id` 是业务写入时由服务层从批次复制的一次性快照，不允许后续更新；数据库中通过两条复合外键保证三者一致。
+`evaluation_runs.evaluation_plan_version_id` 是 Run 封口时由服务层从实验复制的**方案版本快照**，不允许后续更新——它决定这一轮该用哪些算子，事后跟着实验配置漂移会让历史结论无法解释。
 
-`evaluation_batch_runs.experiment_id` 同理是从批次复制的快照列，存在的唯一目的是把"批次与 Run 同实验"变成两条单条外键即可检查的条件；它不单独建指向 `experiments` 的外键，避免多一条同义索引。
+`evaluation_results` 刻意**不**带 `experiment_id`：Run 已经唯一属于一个实验，多存一列要么靠外键保证一致（V8 起没有外键），要么靠服务层每次写入都记得复制——后者迟早会写入一个跨实验的值，而且从任何一张表都看不出矛盾。要按实验筛选走 `evaluation_runs.experiment_id` 的索引连接。
 
 Mapper只提供当前任务所需的基础读写，不一次性开放任意状态更新。后续领取和完成必须采用条件更新并检查影响行数，或锁行后变更。Entity不作为API响应。
 
@@ -836,4 +712,6 @@ Mapper只提供当前任务所需的基础读写，不一次性开放任意状�
 
 ## 必须在真实MySQL验证
 
-空库迁移、重复版本/样本/Run槽位/Attempt/eventId/Job最终结果、非法外键、非法score与状态、nullable离线AgentVersion、同Case不同Target/重复编号多个Run、UTC与JSON往返。评测批次另外验证：同批次同 Run 同方案项重复 Job 被拒绝；同 Run 在不同批次可各有一个 Job；Job 引用不属于本批次方案版本的 planItem 被复合外键拒绝；`parent_batch_id` 指向其他实验的批次被复合外键拒绝；跨实验 Run 登记进批次被复合外键拒绝；Job 引用未登记在本批次的 Run 被复合外键拒绝；同批次重复登记同一 Run 被主键拒绝；批次方案版本与选择范围不可更新。索引验收：导出 `information_schema.STATISTICS` 与设计字典逐表比对，确认每条外键都有显式左前缀索引、无多余隐式索引。检查所有复合外键真实生效。服务层测试另外覆盖在线AgentVersion必填、跨实验Case归属和发布不可变；不能把服务规则说成数据库CHECK已完成。
+空库迁移、重复版本/样本/Run槽位/Attempt/eventId/结论定位键、非法score与状态、nullable离线AgentVersion、同Case不同Target/重复编号多个Run、UTC与JSON往返。轮次语义另外验证：同一 `(run_id, plan_item_id, eval_round)` 重复结论被 UNIQUE 拒绝；同一 Run 的同方案项在不同 `eval_round` 可各有一条结论；`eval_round >= 1` 由 CHECK 兜住；`evaluation_results` 不带 `experiment_id`；被删除的四张批次/Job 表不得残留于任何迁移。索引验收：导出 `information_schema.STATISTICS` 与设计字典逐表比对，确认每条前缀/唯一索引都在、无多余隐式索引。V8 起没有物理外键，所以"非法外键被拒绝"这一条改为验证**服务层校验确实拦住了跨实验引用**（`SchemaDictionaryIT.noPhysicalForeignKeyShouldRemain` 反向确认 `information_schema` 里一条都不剩）。服务层测试另外覆盖在线AgentVersion必填、跨实验Case归属和发布不可变；不能把服务规则说成数据库CHECK已完成。
+
+`SchemaDictionaryIT` 把上面这些逐列、逐索引、逐 CHECK 与 `docs/architecture/database-schema.json` 比对——改表不同步改字典，它会红。

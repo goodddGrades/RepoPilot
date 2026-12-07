@@ -271,3 +271,76 @@ def test_deadline_is_parsed(settings: Settings) -> None:
     summary = poller.run_once()
 
     assert summary.completed == 1
+
+
+# --------------------------------------------------------------------- 延迟重试投递
+
+
+class RecordingPublisher:
+    """记录投递调用，不碰 broker。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, int]] = []
+
+    def publish(self, run_id: str, routing_key: str, tier: int) -> bool:
+        self.calls.append((run_id, routing_key, tier))
+        return True
+
+    def close(self) -> None:
+        pass
+
+
+def test_delayed_retry_follows_backend_routing_key(settings: Settings) -> None:
+    """后端算好的投递键必须被原样使用。
+
+    路由决策只有一处（Java 的 RabbitTopology）：Worker 自己推档位就会
+    和后端算出两套答案——比如第一次失败就等 120 秒，或者重评失败
+    （历史结论仍有效）被无谓重试。
+    """
+    client = FakeClient(make_task())
+    publisher = RecordingPublisher()
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings,
+                          retry_publisher=publisher)
+
+    poller._schedule_delayed_retry(
+        {"runId": "01J00000000000000000000001", "attemptId": "01J000000000000000000000AA"},
+        {"retryScheduled": True, "retryRoutingKey": "retry.30s", "retryTier": 2})
+
+    assert publisher.calls == [("01J00000000000000000000001", "retry.30s", 2)]
+
+
+def test_no_retry_means_no_publication(settings: Settings) -> None:
+    """不排重试时一条消息都不该发。
+
+    多发的延迟消息不是无害的：它会让一个已经终态的 Run 被"叫醒"，
+    Worker 去抢却抢不到（任务已终结），只是白耗一次领取。
+    """
+    client = FakeClient(make_task())
+    publisher = RecordingPublisher()
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings,
+                          retry_publisher=publisher)
+
+    poller._schedule_delayed_retry({"runId": "01J00000000000000000000001"},
+                                   {"retryScheduled": False, "retryRoutingKey": None,
+                                    "retryTier": 0})
+
+    assert publisher.calls == []
+
+
+def test_missing_routing_key_is_not_guessed(settings: Settings) -> None:
+    """后端说重试却没给键：不猜键，只留证据等巡逻补投。
+
+    猜错的后果是投进不存在的 binding——消息被 broker 退回，
+    而数据库那边已经写着"重试中"，两边看起来都没问题。
+    """
+    client = FakeClient(make_task())
+    publisher = RecordingPublisher()
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings,
+                          retry_publisher=publisher)
+
+    poller._schedule_delayed_retry({"runId": "01J00000000000000000000001",
+                                    "attemptId": "01J000000000000000000000AA"},
+                                   {"retryScheduled": True, "retryRoutingKey": None,
+                                    "retryTier": 1})
+
+    assert publisher.calls == []

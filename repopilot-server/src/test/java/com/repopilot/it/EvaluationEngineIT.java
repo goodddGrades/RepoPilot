@@ -405,8 +405,8 @@ class EvaluationEngineIT extends AbstractOfflineIT {
         assertThat(attemptStatus(firstAttempt)).isEqualTo("FAILED");
         assertThat(jdbc.queryForObject("SELECT error_code FROM run_attempts WHERE id = ?",
                 String.class, firstAttempt)).isEqualTo("LEASE_EXPIRED");
-        // 还有重试预算：Run 保持 RUNNING、等待下一次可领取，但退避未到点前不可领取
-        assertThat(runStatus(online.runId())).isEqualTo("RUNNING");
+        // 还有重试预算：Run 回到 QUEUED、等待下一次可领取，但保护时限未到点前不可领取
+        assertThat(runStatus(online.runId())).isEqualTo("QUEUED");
         assertThat(count("SELECT COUNT(*) FROM evaluation_runs WHERE id = ?"
                 + " AND active_attempt_id IS NULL AND next_retry_at IS NOT NULL",
                 online.runId())).isEqualTo(1);
@@ -450,7 +450,7 @@ class EvaluationEngineIT extends AbstractOfflineIT {
         assertThat(data(scheduled).path("retryScheduled").asBoolean()).isTrue();
         assertThat(data(scheduled).path("nextRetryAt").isNull()).isFalse();
         assertThat(resultCount(online.runId())).isZero();
-        assertThat(runStatus(online.runId())).isEqualTo("RUNNING");
+        assertThat(runStatus(online.runId())).isEqualTo("QUEUED");
 
         forceRetryDue(online.runId());
         JsonNode second = single(claimAs(workerId("runner"), "RUN:MOCK"));

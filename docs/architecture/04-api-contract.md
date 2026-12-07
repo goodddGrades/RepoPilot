@@ -125,27 +125,25 @@ Body: multipart/form-data；字段 file=<*.jsonl>（filename 仅用于展示与�
 存储通过 `ArtifactStorage` 接口抽象，V1 提供本地文件系统实现（MinIO 接入不改调用方）。
 V1 **不写** `import_records`：整批原子 + 幂等键已保证不重复计数；行级回执留给 TASK-005 的 `OFFLINE_RUNS`。
 
-## 实验与运行（TASK-004/005；评测批次接口 TASK-007）
+## 实验与运行（TASK-004/005；重评接口 V3）
 
 | 方法与路径 | 请求 | 响应data |
 | --- | --- | --- |
 | POST /experiments | name,description?,mode,datasetVersionId,evaluationPlanVersionId,config,targets[{targetKey,displayName,agentVersionId?,repeatCount}] | Experiment详情，DRAFT |
 | GET /experiments；GET /experiments/{id} | mode?,status?,分页 | 页 / 含targets与计数详情 |
-| POST /experiments/{id}/start | 无正文；校验版本、预算及批次状态 | {id,status}，202 |
+| POST /experiments/{id}/start | 无正文；校验版本与预算 | {id,status}，202 |
 | POST /experiments/{id}/cancel | reason? | {id,status}，202；数据库立即终态，进程停止尽力完成 |
-| GET /experiments/{id}/runs | targetId?,caseKey?,status?,taskOutcome?,分页 | Run列表 |
-| GET /runs/{id} | 详情 | Run、acceptedAttemptId、输出、Job摘要、缺失标记 |
+| GET /experiments/{id}/runs | targetId?,caseKey?,status?,taskOutcome?,evalRound?,分页 | Run列表 |
+| GET /runs/{id} | 详情 | Run、acceptedAttemptId、输出、evaluationRounds（每轮的算子结论与结论来源） |
 | GET /runs/{id}/attempts | 执行尝试 | 页，含状态、耗时、脱敏错误，不回传leaseToken |
-| GET /runs/{id}/evaluation-jobs | batchId?；不传时返回全部批次的分组摘要 | 按批次分组的 Job、尝试、最终Result |
-| POST /experiments/{id}/evaluation-batches | planVersionId,triggerType,parentBatchId?,runIds? 或 filter?；创建后202 | EvaluationBatch |
-| GET /experiments/{id}/evaluation-batches | status?,分页 | 批次页，含batchNo、triggerType、计数 |
-| GET /evaluation-batches/{id} | 详情 | 批次、固定方案版本、选择范围、Job计数与状态 |
-| GET /evaluation-batches/{id}/runs | page,pageSize | 页；该批次固定登记的 Run 列表，只读 |
-| POST /evaluation-batches/{id}/cancel | reason? | {id,status}，202 |
+| GET /runs/{id}/evaluation-rounds | 无 | 该 Run 的历次轮次摘要（evalRound、planVersionId、结论计数） |
+| POST /experiments/{id}/reevaluations | planVersionId?, runIds；202 | {experimentId, evalRound, runCount, planVersionId, sampleRunIds?, createdAt} |
 
-实验启动时自动创建 `triggerType=INITIAL` 的批次，并由它产生首批 Job。重评必须通过 `POST /experiments/{id}/evaluation-batches` 新建批次：后端只允许已封口的 Run 进入选择范围，复用原 accepted Attempt 与 Trace，**禁止触发新的 Agent 执行**。同一 Run 可在多个批次出现；同一批次内 `(runId, planItemId)` 唯一。批次创建后其 planVersionId 与 selection 不可修改。
+实验启动后每条 Run 就是一个可领任务，执行与评测在**同一次 Worker 调用**里完成，不预先创建任何 Job，也没有批次要先建。重评通过 `POST /experiments/{id}/reevaluations` 在**原 Run 上开新一轮**：后端只允许已封口的 Run 进入范围，复用原 accepted Attempt 与 Trace，**禁止触发新的 Agent 执行**；同一条 UPDATE 里 `eval_round + 1`，实验从 COMPLETED/PARTIAL_FAILED 重新打开为 RUNNING（`reopenForReevaluation`），新一轮结束后再次聚合。历史轮次的结论保留不动，报告默认展示最新轮并可切回旧轮。
 
-`runIds` 或 `filter` 在创建时一次性解析为具体 Run 列表，写入 `evaluation_batch_runs`；后续查询批次范围只读这张登记表，不再重新执行过滤条件。`selection_json` 只保存"当初为什么选这些 Run"的依据与排除原因，不是范围真相。批次创建事务同时写批次行、Run 登记行与 `expectedJobCount`；三者任一写入失败则整批回滚。Job 只能针对已登记的 Run 创建，跨实验的 Run 由复合外键拒绝。
+**为什么重评必须重新打开实验**：领取侧按实验状态过滤，实验停在 COMPLETED 时新轮次的 Run 虽然已是 `EVALUATING`，却会被整批过滤掉——表现是"API 返回 202、库里状态对、Worker 永远领不到"。
+
+`runIds` 在请求时一次性落到这些 Run 上，不保存"选择依据"这类第二份真相：范围就是被改动的那些 Run 行本身。
 
 Experiment创建时只建立草稿与Targets；开始事务固定expectedRunCount、预算快照与对象不可变配置。在线生成全部Run；离线冻结已导入Run清单并禁止后续导入，缺失槽位记录为报告缺失。大实验生成可分批，但V1上限10000个Run，TASK-004先用单事务完整生成并验证上限；不能在部分Run生成时开始执行。
 

@@ -175,10 +175,13 @@ repopilot:
     heartbeat-interval: 15s
     max-tasks-limit: 10
     max-attempts-per-run: 2
-    # 评测 Job 的尝试预算与 Run 分开：算子是短任务，多给一次重试的成本远低于重跑 Agent
-    max-attempts-per-job: 3
-    retry-backoff-first: 5s
-    retry-backoff-second: 15s
+    # 3 档延迟重试：与 broker 上 3 个 TTL 等待队列一一对应（5s/30s/120s）。
+    # 改这里必须同时改 RabbitTopology.RETRY_TIERS 的 TTL —— 两者不一致的表现是
+    # "数据库以为还在窗口内、broker 已经把消息吐回主队列了"，或者反过来白等。
+    retry-tiers: 5s,30s,120s
+    # 保护余量：数据库记的"不许补发"时间 = 档位时长 + 这个余量。
+    # 它覆盖"TTL 到期 + 重新投递 + 被 Worker 领走"这段跨时钟的抖动。
+    retry-guard-margin: 30s
     task-deadline: 10m
     scan-interval: 2s
     scan-interval-ms: 2000

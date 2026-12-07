@@ -671,7 +671,9 @@ public class WorkService {
                     // 同正文重放：回执里的重试信息以 Run 当前状态为准，不能凭空返回 false
                     EvaluationRun replayRun = runStore.lockRun(attempt.getRunId()).orElse(null);
                     Instant next = replayRun == null ? null : replayRun.getNextRetryAt();
-                    return new Outcome(attempt.getStatus().name(), next != null, next);
+                    return new Outcome(attempt.getStatus().name(), next != null, next,
+                            next == null ? 0
+                                    : props.retryTier(attempt.getAttemptNo()));
                 }
                 throw stale("Attempt 已结束（" + attempt.getStatus() + "），不能再提交失败: " + attemptId);
             }
@@ -693,11 +695,16 @@ public class WorkService {
                     : props.maxAttemptsPerRun();
             boolean retry = hint && attempt.getAttemptNo() < budget;
             if (retry) {
-                Instant nextRetryAt = now.plus(backoff(attempt.getAttemptNo()));
+                // 3 档延迟重试：档位时长由配置给出（5s/30s/120s），
+                // 数据库记的是"档位时长 + 30s 余量"——窗口内归 MQ 的 TTL 队列倒计时，
+                // 窗口外才轮到数据库巡逻补发。两套机制的时间线因此首尾相接、不重叠。
+                int tier = props.retryTier(attempt.getAttemptNo());
+                Instant nextRetryAt = now.plus(props.retryTierDelay(attempt.getAttemptNo()))
+                        .plus(props.retryGuardMargin());
                 if (runStore.releaseForRetry(live.run().getId(), attemptId, nextRetryAt, now) != 1) {
                     throw stale("Run 状态已变化，无法安排重试: " + live.run().getId());
                 }
-                return new Outcome(attemptStatus.name(), true, nextRetryAt);
+                return new Outcome(attemptStatus.name(), true, nextRetryAt, tier);
             }
 
             if (evaluateOnly && live.run().getEvalRound() != null && live.run().getEvalRound() > 1) {
@@ -708,14 +715,14 @@ public class WorkService {
                 }
                 log.warn("Run {} 第 {} 轮重评失败（{}），历史轮次结论保留",
                         live.run().getId(), live.run().getEvalRound(), errorCode);
-                return new Outcome(attemptStatus.name(), false, null);
+                return new Outcome(attemptStatus.name(), false, null, 0);
             }
 
             RunStatus runStatus = isTimeout(errorCode) ? RunStatus.TIMED_OUT : RunStatus.FAILED;
             if (runStore.markTerminal(live.run().getId(), attemptId, runStatus, now) != 1) {
                 throw stale("Run 状态已变化，无法写入终态: " + live.run().getId());
             }
-            return new Outcome(attemptStatus.name(), false, null);
+            return new Outcome(attemptStatus.name(), false, null, 0);
         });
 
         if (outcome != null && !outcome.retryScheduled()) {
@@ -723,13 +730,21 @@ public class WorkService {
             aggregation.onRunTerminal(runIdOf(attemptId),
                     runStore.requireRun(runIdOf(attemptId)).getExperimentId());
         }
+        // 回执里带上档位与投递键：Worker 据此把这条唤醒重投到对应的 TTL 等待队列。
+        // 让服务端算档位而不是让 Worker 自己数——档位与"还有几次重试预算"绑定，
+        // 那份配置在 Java 侧（repopilot.worker.retry-tiers），复制到 Worker 就成了第二份真相。
+        String retryRoutingKey = outcome != null && outcome.retryScheduled()
+                ? com.repopilot.common.reliability.messaging.RabbitTopology
+                        .retryTier(outcome.retryTier()).routingKey()
+                : null;
         return new WorkerDtos.FailResult(attemptId,
                 outcome == null ? AttemptStatus.FAILED.name() : outcome.status(),
                 runIdOf(attemptId), outcome != null && outcome.retryScheduled(),
-                outcome == null ? null : outcome.nextRetryAt());
+                outcome == null ? null : outcome.nextRetryAt(),
+                outcome == null ? 0 : outcome.retryTier(), retryRoutingKey);
     }
 
-    private record Outcome(String status, boolean retryScheduled, Instant nextRetryAt) {
+    private record Outcome(String status, boolean retryScheduled, Instant nextRetryAt, int retryTier) {
     }
 
     // ------------------------------------------------------------------ Artifact
@@ -798,14 +813,18 @@ public class WorkService {
     public MaintenanceResult maintain() {
         Instant now = Instant.now();
         int promotedPending = runStore.promotePending(now);
-        int promotedRetries = runStore.promoteRetries(now);
         int reaped = reapExpired(now);
         int redispatched = redispatchOrphans(now);
-        return new MaintenanceResult(promotedPending, promotedRetries, reaped, redispatched);
+        return new MaintenanceResult(promotedPending, reaped, redispatched);
     }
 
-    public record MaintenanceResult(int promotedPending, int promotedRetries, int reaped,
-                                    int redispatched) {
+    /**
+     * 一轮巡检的结果。
+     *
+     * <p>V3 去掉了 {@code promotedRetries}：可重试失败现在直接在失败事务里把 Run
+     * 写回 QUEUED 并带上保护时限，不存在"到点后还要改一次状态"这一步。
+     */
+    public record MaintenanceResult(int promotedPending, int reaped, int redispatched) {
     }
 
     /**
@@ -927,7 +946,10 @@ public class WorkService {
         boolean retry = attempt.getAttemptNo() < budget
                 && run.getStatus() == RunStatus.RUNNING;
         if (retry) {
-            runStore.releaseForRetry(run.getId(), attemptId, now.plus(backoff(attempt.getAttemptNo())), now);
+            // 被回收的 Attempt 意味着 Worker 已经不在了：本次不会有人把消息投进 TTL 队列，
+            // 所以这里**不**留延迟窗口，直接把 Run 交回可领取状态 + 一个"已经到点"的
+            // 保护时限。巡逻因此可以立刻补发，恢复延迟不再多等一个档位。
+            runStore.releaseForRetry(run.getId(), attemptId, now, now);
         } else if (evaluateOnly && run.getEvalRound() != null && run.getEvalRound() > 1) {
             runStore.restoreCompleted(run.getId(), now);
             log.warn("Run {} 第 {} 轮重评因租约过期被回收，历史轮次结论保留",
@@ -1073,14 +1095,6 @@ public class WorkService {
         node.put("retryableHint", Boolean.TRUE.equals(request.retryableHint()));
         node.set("usage", request.usage());
         return Sha256.ofUtf8(CanonicalJson.canonicalize(node));
-    }
-
-    private Duration backoff(int attemptNo) {
-        Duration base = attemptNo <= 1 ? props.retryBackoffFirst() : props.retryBackoffSecond();
-        // 抖动最多 20%：避免多个 Run 在同一秒重试，把瞬时故障放大成尖峰
-        long jitter = java.util.concurrent.ThreadLocalRandom.current()
-                .nextLong(Math.max(1, base.toMillis() / 5));
-        return base.plusMillis(jitter);
     }
 
     private static boolean isTimeout(String errorCode) {

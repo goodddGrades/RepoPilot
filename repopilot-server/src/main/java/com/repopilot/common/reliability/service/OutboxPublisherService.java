@@ -121,7 +121,14 @@ public class OutboxPublisherService {
     /** 发布一条（事务外，纯网络 IO）。异常一律收敛成可重试结果。 */
     private PublishOutcome publish(Claim claim) {
         try {
-            return publisher.publish(claim.eventType(), claim.envelope());
+            // 路由键 ≠ 事件名：事件名是契约（{@code run.ready}），
+            // 路由键是拓扑（V3 统一为 {@code task.ready}，让 TTL 队列的死信能回流主队列）。
+            // 直接拿 eventType 当路由键会让消息被 broker 退回——发布器把退回当失败，
+            // 不会静默丢，但那一整类事件会永远停在 PENDING。
+            return publisher.publish(
+                    com.repopilot.common.reliability.messaging.RabbitTopology
+                            .routingKeyFor(claim.eventType()),
+                    claim.envelope());
         } catch (RuntimeException ex) {
             log.warn("发布事件 {} 异常，安排重试: {}", claim.eventId(), ex.getMessage());
             return PublishOutcome.failed("发布异常: " + ex.getMessage());

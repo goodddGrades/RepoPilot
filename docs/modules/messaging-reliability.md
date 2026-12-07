@@ -1,7 +1,7 @@
 # 消息可靠性运维手册（TASK-011 / TASK-013）
 
 面向**跑这套系统的人**：发布链路卡住了怎么办、积压怎么看、能不能手动补发。
-设计约束见 [`../architecture/06-reliability-design.md`](../architecture/06-reliability-design.md) 第 64-72 行。
+设计约束见 [`../architecture/06-reliability-design.md`](../architecture/06-reliability-design.md) 的「重试」与「Outbox 与 MQ」两节。
 
 ## 0. 三句话版本
 
@@ -12,15 +12,17 @@
    重复**没有业务效果**。
 3. **不要用"消息发成功了"判断 Agent 跑成功了。** 发布成功只表示"消费者被唤醒了"；
    Agent 是否成功由 `evaluation_runs` 的终态和 Attempt 回执决定。
-4. **TASK-013 起，Worker 真的通过 RabbitMQ 消费了。** V2 把退避从 broker 搬进数据库
-   （`next_retry_at`，5s/30s/120s），broker 侧只剩两层拓扑：
-   业务队列 + DLX/DLQ。契约错误直接进 DLQ（`repopilot.events.dlq`），不无限重投。
+4. **TASK-013 起，Worker 真的通过 RabbitMQ 消费了。** V3 的结构是
+   **主任务队列 + 3 档原生 TTL 等待队列 + DLX/DLQ**：
+   `repopilot.tasks` / `repopilot.retry.wait.5s|30s|120s` / `repopilot.events.dlq`。
+   等待由 broker 的 TTL 完成（到期自己回流主队列），数据库的 `next_retry_at`
+   退居**保护时限**，只救断电与丢包。契约错误直接进 DLQ，不无限重投。
    死信用 `GET/POST /internal/v1/messaging/dead-letters` 查询与受控重放。
 
 ## 1. 链路全貌
 
 ```
-业务事务（实验提交 / Run 封口 / 评测 Job 创建）
+业务事务（实验提交 / Run 封口 / 重评开轮）
   └─ 同事务写 outbox_events（PENDING）        ← 状态变了但通知写失败 = 不可能
         │
 OutboxScheduler（每 1s）                      ← 数据库扫描是恢复通道
@@ -28,6 +30,8 @@ OutboxScheduler（每 1s）                      ← 数据库扫描是恢复通
         │                                    ← 事务在这里就结束了
         ├─ 网络 IO（不持锁，逐条串行 confirm）
         │    RabbitEventPublisher：PERSISTENT + mandatory + publisher confirm
+        │    routing key = RabbitTopology.routingKeyFor(eventType)
+        │    （run.ready → task.ready：事件名不等于投递键）
         │    单长连接 + 单 confirm 通道（懒创建、断线重建、publish 同步化）
         │    共享通道是安全的：confirm 与 return 的回调都在 publish 返回前处理完
         │
@@ -37,27 +41,32 @@ OutboxScheduler（每 1s）                      ← 数据库扫描是恢复通
              超上限  → FAILED，等人工
 
 消费者（Python Worker，prefetch=1）
-  └─ 解析信封 → 校验版本 → 把 (kind, id) 塞进本地有界队列 → ACK
+  └─ 解析信封 → 校验版本 → 把 runId 塞进本地有界队列 → ACK
        （队列满则不 ACK，靠 prefetch=1 形成背压）
             └─ 执行线程 → POST /internal/v1/work/claim-one   ← 按 ID 抢占
                   └─ 409 表示已被别人领走 / 状态未就绪 → 直接丢弃
+            └─ 干完活 → POST /internal/v1/run-attempts/{id}/complete
+                 （Agent 输出 + Trace + 规则/Judge 得分与结论，一次交回）
 ```
 
-**退避由数据库表达，不在 broker 里**（V2）：
+**等待归 broker，兜底归数据库**（V3）：
 
 ```
 任务失败（Worker 调 /fail）
-  └─ 写 next_retry_at = now + backoff   ← 唯一的重试时钟
+  └─ 后端在同一条 UPDATE 里：status='QUEUED'、清 active_attempt_id、
+     next_retry_at = now + 档位时长 + 30s  ← **保护时限**，不是重试时刻
         │
-WorkService.maintain()（每轮巡逻）
-  ├─ 退避到点的记录 → 重新写 *_ready 事件（走 Outbox，与首次投递同一条路径）
-  └─ 孤儿记录（无 active_attempt_id 且 updated_at < now-30s）→ 同样重投
+        ├─ 路径 A（正常）：Worker 按回执里的 retryRoutingKey 把持久化消息
+        │                 投到 retry.wait.<档位>，TTL 到期 broker 自己回流主队列
+        │
+        └─ 路径 B（断电 / MQ 丢包）：RunMaintenanceScheduler 巡逻，
+                          next_retry_at 到期后补写一条 run.ready
 ```
 
-消息只是"该干活了"的唤醒信号。它丢了、被 ACK 掉、甚至进了 DLQ，
-任务本身都还在数据库里，靠上面这条链路自愈。
-broker 侧的 TTL 退避队列已在 V2 删除，清理步骤见
-`deploy/RUNBOOK-retire-retry-topology.md`。
+消息只是"该干活了"的唤醒信号。路径 A 丢了、被 ACK 掉、甚至进了 DLQ，
+任务本身都还在数据库里，路径 B 会在保护时限到期后接管。
+V1 的四层退避拓扑（重试交换机 + 再发布交换机 + 再发布队列）已在 V2 删除，
+清理步骤见 `deploy/RUNBOOK-retire-retry-topology.md`。
 
 **领取与回写都是短事务，中间那次网络往返在事务外。** 这是 `06-reliability-design.md`
 "不持锁跨网络"的直接落地：否则一条 5 秒的慢消息会把整行锁住 5 秒，期间所有发布器卡在这行上。
@@ -80,7 +89,7 @@ Worker 有两条通道能触发执行，**两者并存是有意的**：
 因此**同一任务只会被一个 Worker 领到一次**；另一条通道这一轮领到 409，什么也不做。
 换句话说，重复的是**唤醒**，不是**执行**。
 
-**ACK 时机**：本地队列**已接下这个 (kind, id)** 之后才 ACK。
+**ACK 时机**：本地队列**已接下这个 runId** 之后才 ACK。
 ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执行完"：
 
 - 本地队列满 → 不 ACK，靠 `prefetch=1` 形成背压；消费者不会在"本地排队"期间占着服务端租约；
@@ -90,13 +99,13 @@ ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执
 
 消息不是任务：真正的执行由 `claim-one` + 租约决定，ACK 从不代表"已经跑过"。
 
-**长任务不占用消费者**：`on_wakeup` 只把 `(kind, id)` 放进本地有界队列就返回。
+**长任务不占用消费者**：`on_wakeup` 只把 `runId` 放进本地有界队列就返回。
 真正的 Agent Run 由 `runtime` 里**唯一的 `worker-exec` 线程**串行执行，
 回调里只有"解析 + 校验 + 入队 + ACK"四件短事（几百微秒）。
 因此 `prefetch=1` 也不会让一个跑十分钟的任务把连接堵住。
 
 **唤醒用有界队列 + 兜底信号**（V2 改法）：
-能点名任务的事件（`run.ready` / `evaluation.ready`）把 `(kind, id)` 放进
+能点名任务的事件（只剩 `run.ready`：V3 一题一任务，评测不再单独有事件）把 `runId` 放进
 长度上限 `WORKER_TASK_QUEUE_SIZE`（默认 256）的本地 deque；
 入队成功才 ACK，队列满就不 ACK——**背压交给 broker，而不是在本地无限堆内存**。
 
@@ -142,7 +151,7 @@ ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执
 | `repopilot.consumer.failed` | 消费失败的消息数（Counter） | 增长 → 消费者侧有系统性问题 |
 | `repopilot.consumer.dead_lettered` | 进入死信队列的消息数（Counter） | **增长即需人工介入** |
 | `repopilot.consumer.duplicate` | 重复投递的消息数（Counter） | **V2 起恒为 0**：重复由 `claim-one` 吸收，消费者不再有"识别重复"这个动作。保留该名字是为了与上报协议字段对齐，不应用于告警 |
-| `repopilot.consumer.deferred` | 可重试失败但已 ACK 的消息数（Counter） | 增长 → 后端一度不可用；任务靠数据库退避自愈，无需人工 |
+| `repopilot.consumer.deferred` | 可重试失败但已 ACK 的消息数（Counter） | 增长 → 后端一度不可用；任务走 3 档延迟队列重试，保护时限过后由数据库兜底 |
 | `repopilot.consumer.held` | 因本地队列满而故意不确认的消息数（Counter） | 增长 → Worker 消费能力不足或 `WORKER_TASK_QUEUE_SIZE` 太小 |
 | `repopilot.consumer.rejected` | 拒绝动作本身失败的消息数（Counter） | >0 → 连接不稳定，消息由 broker 重投 |
 | `repopilot.consumer.dlq.depth` | 死信队列**当前存量** | >0 → 有死信待排查 |
@@ -153,8 +162,7 @@ ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执
 | `repopilot.consumer.delivery.latency.max.seconds` | 消息端到端**最坏**延迟 | 与均值并存：均值会掩盖卡住的那一条 |
 
 延迟口径在 V2 变了：原来量的是"发布确认 → 消费者登记 Inbox"，
-Inbox 删除后改用 `run_attempts.started_at` / `evaluation_job_attempts.started_at` 的
-最早值。这更贴近真正要回答的问题——消息发出去之后，过了多久才有人开始干这件事。
+Inbox 删除后改用 `run_attempts.started_at` 的最早值。这更贴近真正要回答的问题——消息发出去之后，过了多久才有人开始干这件事。
 负值（Attempt 早于发布确认，只可能出现在时钟回拨或数据被手工改动时）直接过滤，不参与统计。
 
 消费者侧的计数不变量是 `delivered == acked + dead_lettered + reject_failed + held`。
@@ -243,20 +251,32 @@ SELECT id, event_type, aggregate_id, retry_count, created_at
 | `pending` 不增长但 Run 一直 `QUEUED` | Worker 没在领取 | 与消息无关：查 Worker 是否在跑、`/internal/v1/work/claim-one` 是否 401 |
 | `retry_count` 接近 `max-attempts`（默认 8） | 路由问题 | 多半是 **exchange 没绑 queue**：mandatory 退回会被当成失败。确认队列绑定后再重发 |
 | 日志刷"发布确认被 fencing 拒绝" | 租约过短或发布太慢 | 调大 `app.repopilot.outbox.lease-seconds`（默认 30）。这是**告警不是错误**：说明 fencing 正在正确工作 |
-| 某个 Run 反复 409 `NOT_CLAIMABLE` | 别人正在跑，或退避没到点 | 正常现象。持续超过一个退避周期（120s）再查 `active_attempt_id` 是否卡住 |
+| 某个 Run 反复 409 `NOT_CLAIMABLE` | 别人正在跑，或还在保护时限内 | 正常现象。持续超过最长档位加余量（120s + 30s）再查 `active_attempt_id` 与 `next_retry_at` 是否卡住 |
 
 ### 4.3 队列绑定
 
-路由键就是 `eventType`（`run.ready` / `evaluation.ready` / `run.finished` / `experiment.finished`）。
-交换机需要为每种类型绑至少一个队列，否则 mandatory 退回、事件永远发不出去：
+**V3 起路由键不再等于 `eventType`**。发布器用
+`RabbitTopology.routingKeyFor(eventType)` 拿投递键，主队列只绑 `task.ready`：
+
+| 事件名（信封） | 投递键（binding） | 目标队列 |
+| --- | --- | --- |
+| `run.ready` | `task.ready` | `repopilot.tasks` |
+| `run.finished` | `run.finished` | `repopilot.experiment.finished` |
+| `experiment.finished` | `experiment.finished` | `repopilot.experiment.finished` |
+
+交换机需要为每个投递键绑至少一个队列，否则 mandatory 退回、事件永远发不出去：
 
 ```bash
 # 列出当前绑定
 rabbitmqctl list_bindings source_name destination_name routing_key
 
-# 示例：绑定 run.ready
-rabbitmqctl bind_queue repopilot.run source_name=repopilot.events routing_key=run.ready
+# 示例：绑定投递键 task.ready（注意不是 run.ready）
+rabbitmqctl bind_queue repopilot.tasks source_name=repopilot.events routing_key=task.ready
 ```
+
+**为什么不能图省事按事件名绑**：TTL 等待队列到期时
+`x-dead-letter-routing-key` 只能写死一个字符串，无法表达"沿用原事件类型"。
+主队列若按事件名绑定，3 个档位就得为每种事件类型各绑一次键。
 
 ## 5. 隔离与人工介入
 
@@ -285,15 +305,16 @@ rabbitmqctl bind_queue repopilot.run source_name=repopilot.events routing_key=ru
 放回队尾，"取一条→放回→再取一条"会绕回队首重复读到同一条）。
 
 **可重试的失败不进 DLQ**：后端暂时不可用、依赖抖动这类是"过一会儿再试就好"，
-消费者直接 ACK 并计入 `deferred`。退避交给数据库的 `next_retry_at`——
-重投由 `WorkService.maintain()` 在退避到点时重新写事件，与首次投递走同一条路径。
+消费者先投递一条持久化消息到对应的 `retry.wait.<档位>`，确认后再 ACK 原消息，
+并计入 `deferred`。TTL 到期后 broker 自己把它送回主队列；
+数据库的 `next_retry_at` 是**保护时限**，只在这条快路径失效时才由巡逻接管。
 把可重试失败也塞进 DLQ，会让"需要人管"的信噪比迅速归零。
 
 **DLQ 里能看到什么**：`x-death`（broker 记录的死信原因：哪个队列、因为什么、几次）、
 原始信封（逐字节保留，便于还原是哪一条），以及消费者写入的
 `x-last-error` / `x-first-failed-at`。
 `x-death` 存在是"可追溯"的前提——没有它就无法知道一条死信是怎么死的。
-（V1 的 `x-retry-tier` 已随三档退避拓扑一起消失。）
+（`x-retry-tier` 在 V3 又有了：Worker 投延迟队列时写入，TTL 到期回流后被 broker 原样保留，下一次失败据此进下一档。DLQ 摘要也读它，所以 V1 时期的老消息同样能显示。）
 
 ### 5.2 人工重新投递
 
@@ -496,23 +517,32 @@ V1 还有第三列 `inbox_events`，它能把"消费成功"和另外两种区分
 （有记录 = 消费到了）。Inbox 删除后这一列没了，于是连"消费成功"也只能靠
 业务表反推——这正是为什么消费侧指标比发布侧更依赖上报。
 
-## 10. 重试拓扑退役（四层 → 两层，V2）
+## 10. 重试拓扑退役（V1 四层 → V3）
 
-V2 删除了 broker 侧的整套退避拓扑（重试交换机 + 3 个 TTL 等待队列 +
-再发布交换机 + 再发布队列），退避改由数据库 `next_retry_at` 表达。
-理由见 `docs/architecture/05-event-contract.md` 的「V2 实际拓扑（两层）」。
+V1 的四层退避拓扑（重试交换机 + 3 个 TTL 等待队列 + 再发布交换机 + 再发布队列）
+在 V2 被整段删除，V3 又装回其中**唯一有价值的一层**：队列级 TTL + 死信回流。
+所以现在 broker 上**同时存在**两套长得很像的等待队列：
 
-**代码删除后 broker 上的实体仍然存在**——声明器故意不自动删除，
+```
+repopilot.retry.wait.t1 / t2 / t3        ← V1 命名，待清理
+repopilot.retry.wait.5s / 30s / 120s     ← V3 在用，动不得
+```
+
+删错一组的后果不是"少一个队列"，而是**所有失败任务的重试永久失效**，
+而 `--phase purge` 的退出码仍然是 0。工具的 `RETIRED_QUEUES` 与
+`KEPT_QUEUES` 在导入期校验不相交，交集非空直接报错退出。
+
+**代码删除后 broker 上的 V1 实体仍然存在**——声明器故意不自动删除，
 因为自动删除会连带丢掉队列里尚未处理的消息。清理走专用工具：
 
 ```bash
 # 1. 只看现状（只读，不改任何实体）
 python tools/retire_retry_topology.py --verify-only
 
-# 2. 把残留消息投回业务交换机（从信封 eventType 恢复 routing key）
+# 2. 把残留消息投回业务交换机（从信封 eventType 恢复**投递键**）
 python tools/retire_retry_topology.py --phase drain
 
-# 3. 校验残留队列已排空、保留拓扑仍在
+# 3. 校验残留队列已排空、保留拓扑仍在（含 3 个 V3 档位）
 python tools/retire_retry_topology.py --phase verify
 
 # 4. 确认无误后删除残留实体（**对仍有消息的队列会拒绝删除**）
@@ -527,8 +557,17 @@ python tools/retire_retry_topology.py --phase purge
 去重不靠它——重投出去的消息照样走 `claim-one`，抢不到就没有副作用。
 
 **解不出 `eventType` 的消息不猜**：工具会原样放回并中止。
-猜一个 routing key 会把评测消息投进执行队列——消息不丢，
+猜一个投递键会把消息投给错误的队列——消息不丢，
 但被错误的消费者处理，且从日志上看不出来。
+
+**`run.ready` 必须映射成 `task.ready` 再投**：V3 的事件名与投递键不是一回事，
+原样用 `eventType` 当 routing key 会匹配不到任何绑定、被 broker 退回，
+表现为"消息救回来了却一直失败"。`evaluation.ready` 则是**已知的无处可投**——
+该事件类型随评测 Job 模型删除，工具会明确报出这一点，交人工处置。
+
+V2 遗留的两个空队列（`repopilot.run.ready` / `repopilot.evaluation.ready`）
+也属于清理对象，但**不在工具范围内**：`evaluation.ready` 消息重投只会变成死信，
+工具无法在不丢消息的前提下处理它。手工步骤见 runbook §4.2。
 
 完整的运维步骤、`rabbitmqctl` 兜底命令与排障对照表见
 `deploy/RUNBOOK-retire-retry-topology.md`。
@@ -539,10 +578,10 @@ python tools/retire_retry_topology.py --phase purge
 | --- | --- |
 | **告警接入** | Micrometer 指标已注册（含 TASK-013-E 补齐的消费侧、延迟、积压、租约超时、清理结果），但**未接告警平台**；§3 的阈值是建议值 |
 | **DLQ 的独立保留策略** | DLQ 消息在 broker 里，**不受 `RetentionService` 管辖**（它只管数据库表）。DLQ 积压需要人工或独立策略处理。当前只提供 `repopilot.consumer.dlq.depth` 指标供告警，不自动清理 |
-| **退避档位不对外暴露** | 5s/30s/120s 现在是数据库里的 `next_retry_at` 计算规则（`WorkService` 内的退避表），**改它不影响 broker**，但会改变"一条任务最坏多久后重试"的运维预期。调小意味着更频繁地撞上还不可用的依赖，调大意味着故障恢复后要等更久 |
+| **退避档位必须与 broker 拓扑一致** | 5s/30s/120s 是**队列级** `x-message-ttl`（声明期参数，改不了就得重建队列），`WorkerProperties` 启动时逐档比对 `RabbitTopology.RETRY_TIERS`，不一致直接构造失败。数据库的 `next_retry_at` 由同一份档位算出（档位 + 30s 余量），所以"改配置不改拓扑"这条路被堵死了 |
 | **清理任务的调度器** | `RetentionService` 依赖 Spring 定时器，**单实例语义**。多副本部署会重复执行（幂等所以不会出错，但没有 leader 选举） |
 | **跨机房/多集群** | 未验证。DLX 与业务交换机在同一 vhost，跨集群需要 federation 或镜像，语义要重新验证 |
-| **消费统计的上报可靠性** | Worker 主动上报，**不保证送达**。上报失败的增量会在下一轮重报（宁可后端多计一次，也不让"处理了多少"对不上账），但 Worker 进程被杀时未上报的增量会丢失——所以后端计数是**下界**，不是精确值。精确对账要看 `run_attempts` / `evaluation_job_attempts` 的实际行数 |
+| **消费统计的上报可靠性** | Worker 主动上报，**不保证送达**。上报失败的增量会在下一轮重报（宁可后端多计一次，也不让"处理了多少"对不上账），但 Worker 进程被杀时未上报的增量会丢失——所以后端计数是**下界**，不是精确值。精确对账要看 `run_attempts` 的实际行数 |
 | **端到端延迟的样本窗口** | 延迟指标只统计**最近 100 条已发布事件**。窗口之外的慢消息不计入。这是为了避免全表 JOIN 在大库上变贵，代价是"很久以前卡住的那条"不会出现在延迟指标里 |
 | **单执行线程（不并发跑多个 Run）** | 执行线程只有一个，Agent Run 串行执行。这是刻意的：并发执行会改变 `WORKER_MAX_TASKS`、心跳与租约的语义，CLI 本身也吃资源。消息再多也只是合并唤醒，不会并行开跑；要横向扩容请加 Worker 实例 |
 | **纯消息模式的唤醒窗口** | `WORKER_AUTOSTART=false` 时没有轮询兜底：ACK 之后、执行之前进程被强杀，这次唤醒不会重放（任务仍是 QUEUED，但没人触发）。生产部署保持 `WORKER_AUTOSTART=true` 即可消除该窗口 |

@@ -278,11 +278,16 @@ components:
             换 ID 会让同一条业务事实被当成两次通知，触发两次副作用。
         eventType:
           type: string
-          enum: [run.ready, evaluation.ready, run.finished, experiment.finished]
+          enum: [run.ready, run.finished, experiment.finished]
+          description: |
+            `evaluation.ready` 在 V3 退役：一题一任务之后评测不再有独立唤醒链。
+            注意**事件名 ≠ 投递键**：`run.ready` 的消息实际以 `task.ready` 投进
+            `repopilot.tasks`（TTL 等待队列到期时 broker 只能改写 routing key，
+            改不了这个字段）。
         occurredAt: { type: string, format: date-time }
         aggregateType:
           type: string
-          enum: [RUN, EVALUATION_JOB, EXPERIMENT]
+          enum: [RUN, EXPERIMENT]
         aggregateId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
         correlationId:
           allOf: [{ $ref: './openapi-common.yaml#/components/schemas/Ulid' }]
@@ -292,11 +297,10 @@ components:
           description: |
             **只放 ID，不放正文。** 每个 `eventType` 的 payload 由 Schema 用 if/then
             绑定必填字段（`run.ready`/`run.finished` → `runId`；
-            `evaluation.ready` → `jobId`；`experiment.finished` → `experimentId`），
+            `experiment.finished` → `experimentId`），
             且不允许额外字段。多塞一个字段就是破坏"通知不含正文"这条边界。
           properties:
             runId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
-            jobId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
             experimentId: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
           additionalProperties: false
 

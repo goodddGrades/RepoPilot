@@ -152,7 +152,7 @@ class ClaimByIdIT extends AbstractExecutionIT {
         assertThat(fail(task.path("attemptId").asText(), task.path("leaseToken").asText(),
                 "MODEL_UNAVAILABLE", true).getStatusCode().value()).isEqualTo(200);
 
-        // 造出"除预算外全部条件都满足"的状态：RUNNING + 无活跃 Attempt + 退避已到点，
+        // 造出"除预算外全部条件都满足"的状态：QUEUED + 无活跃 Attempt + 保护时限已到点，
         // 并把 attempt_count 推到预算上限。
         //
         // 这一步是**关键**：如果只把 next_retry_at 清成 NULL，用例会因为
@@ -160,7 +160,7 @@ class ClaimByIdIT extends AbstractExecutionIT {
         int maxAttempts = props.maxAttemptsPerRun();
         jdbc.update("""
                 UPDATE evaluation_runs
-                   SET attempt_count = ?, active_attempt_id = NULL, status = 'RUNNING',
+                   SET attempt_count = ?, active_attempt_id = NULL, status = 'QUEUED',
                        next_retry_at = DATE_SUB(NOW(3), INTERVAL 1 SECOND)
                  WHERE id = ?
                 """, maxAttempts, runId);
@@ -180,7 +180,7 @@ class ClaimByIdIT extends AbstractExecutionIT {
         assertThat(affected)
                 .as("预算耗尽时 claimById 必须影响 0 行——否则失败侧算错一次就会无限重试")
                 .isZero();
-        assertThat(runStatus(runId)).isEqualTo("RUNNING");
+        assertThat(runStatus(runId)).isEqualTo("QUEUED");
     }
 
     @Test

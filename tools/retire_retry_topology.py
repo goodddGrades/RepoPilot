@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V1 重试拓扑的受控退役工具（四层拓扑 → 两层拓扑）。
+"""V1 重试拓扑的受控退役工具（四层拓扑 → 现在的拓扑）。
 
 **为什么需要这个工具**
 --------------------------------------------------------------------------------
@@ -12,9 +12,19 @@ V1 在 broker 侧维护了一套四层拓扑来实现指数退避：
                      └─（TTL 到期死信）repopilot.events.republish
                           └─ repopilot.retry.republish [等消费者重投]
 
-V2 把以上**全部删除**，退避改由数据库 ``next_retry_at`` 表达
-（理由见 ``RabbitTopology`` 与 ``repopilot-worker/app/consumer.py`` 的说明）。
-代码删掉之后，broker 上这些实体**仍然存在**——声明器不会删除它们，
+V2 把以上**全部删除**，退避改由数据库 ``next_retry_at`` 表达。
+V3 又把「队列级 TTL + 死信回流」装了回去，但**只装回有价值的那一层**：
+
+    repopilot.retry.wait.5s / .30s / .120s
+      └─（TTL 到期死信，x-dead-letter-routing-key 写死）repopilot.tasks
+
+也就是说 V3 的 3 个等待队列是**在用**的，不在本工具的删除范围内。
+本工具要清理的始终只有 V1 那一套：重试交换机 + t1/t2/t3 + 再发布交换机
++ 再发布队列——它们的名字与 V3 的 ``wait.5s/30s/120s`` 完全不同，
+``KEPT_QUEUES`` 与 ``RETIRED_QUEUES`` 的交集在导入时就会硬失败（见 ``_assert_disjoint``），
+避免"退役把生产在用的延迟队列一起删了"这种不可逆事故。
+
+代码删掉之后，broker 上这些 V1 实体**仍然存在**——声明器不会删除它们，
 因为自动删除会连带丢掉队列里尚未处理的消息。
 
 **退役的核心原则：先保全，再校验，最后清理**
@@ -22,7 +32,8 @@ V2 把以上**全部删除**，退避改由数据库 ``next_retry_at`` 表达
 与 V1 的迁移工具相同，本工具**强制**按三阶段执行，每步都有前置条件：
 
 1. **drain（保全）**：把残留队列里的消息逐条取出，从消息体的
-   ``eventType`` 字段恢复业务 routing key，重新发布到 ``repopilot.events``；
+   ``eventType`` 字段恢复**投递键**（过 ``EVENT_ROUTES``），
+   重新发布到 ``repopilot.events``；
    **确认成功后才 ACK**。任一条失败就**停止并放回**，绝不丢在原地。
 2. **verify（校验）**：确认所有残留队列深度为 0。
 3. **purge（清理）**：只有前两阶段都通过，才删除队列与交换机。
@@ -33,11 +44,25 @@ V2 把以上**全部删除**，退避改由数据库 ``next_retry_at`` 表达
 --------------------------------------------------------------------------------
 V1 的 topic 版本会把原 routing key 写进 ``x-original-routing-key`` 头，
 但更早的 headers 版本（``repopilot.events.retry``）没有这个头。
-从头恢复会漏掉那批消息，而**猜**一个 routing key 会把评测消息投进执行队列
+从头恢复会漏掉那批消息，而**猜**一个 routing key 会把消息投给错误的队列
 （消息不丢，但被错误的消费者处理，且看不出错）。
 
 信封的 ``eventType`` 字段是唯一的权威来源，且永远存在。
-取不到时才拒绝该条并报错，交人工判断——不猜。
+
+**V3 起 eventType 不等于投递键**
+--------------------------------------------------------------------------------
+``run.ready`` 是**事件名**（写进信封、是契约的一部分），
+V3 的**投递键**是 ``task.ready``（拓扑的一部分）。两者分开是 TTL 死信回流
+逼出来的：``x-dead-letter-routing-key`` 只能写死一个字符串，
+若主队列按事件名绑定，3 个档位就得为每种事件类型各绑一次键。
+
+所以 drain 必须走 ``EVENT_ROUTES`` 这张映射表，原样 ``eventType`` 投出去
+会让消息在主队列上**匹配不到任何绑定**、被 broker 退回（mandatory），
+表现为"消息救回来了却一直失败"。
+
+取不到 ``eventType`` 时才拒绝该条并报错，交人工判断——不猜。
+``evaluation.ready`` 是特例：该事件类型随评测 Job 模型一起在 V3 删除，
+残留的这类消息**没有目标队列**，重投出去只会变成死信，只能人工处置。
 
 **幂等性**：重复执行安全。残留实体已不存在时 drain 与 purge 都会跳过；
 ``--verify-only`` 只报告不修改。
@@ -73,13 +98,20 @@ PASSWORD = os.environ.get("RABBIT_PASSWORD", "repopilot_dev_pwd")
 # 生产通常不用默认 vhost；测试也靠它做隔离。
 VHOST = os.environ.get("RABBIT_VHOST", "/")
 
-# 保留下来的两层拓扑（必须与 RabbitTopology / repopilot-worker/app/consumer.py 一致）
+# 保留的拓扑（必须与 RabbitTopology / repopilot-worker/app/consumer.py 一致）。
 EVENTS_EXCHANGE = "repopilot.events"
 DLX_EXCHANGE = "repopilot.events.dlx"
 KEPT_QUEUES = [
-    "repopilot.run.ready",
-    "repopilot.evaluation.ready",
+    # 主任务队列：V3 起一题一任务，执行与评测在同一个 Worker 调用里完成，
+    # 所以 V1/V2 的 repopilot.run.ready 与 repopilot.evaluation.ready
+    # 两个队列合并成了这一个。
+    "repopilot.tasks",
     "repopilot.experiment.finished",
+    # V3 的 3 档延迟重试等待队列：**在用**，不是待退役实体。
+    # 只列出队列名，不列 t1/t2/t3 —— 那是 V1 的另一套命名。
+    "repopilot.retry.wait.5s",
+    "repopilot.retry.wait.30s",
+    "repopilot.retry.wait.120s",
     "repopilot.events.dlq",
 ]
 
@@ -99,9 +131,41 @@ RETIRED_EXCHANGES = [
     "repopilot.events.retry",       # 更早的 headers 版本
 ]
 
-# 信封 eventType 与业务 routing key 一一对应，不需要映射表：
-# 契约里 routing key 就是 eventType（见 docs/architecture/05-event-contract.md）。
-KNOWN_EVENT_TYPES = {"run.ready", "run.finished", "evaluation.ready", "experiment.finished"}
+
+def _assert_disjoint() -> None:
+    """待删除集合与保留集合不能相交。
+
+    这不是形式主义：``RETIRED_QUEUES`` 里只要混进一个在用队列名，
+    ``--phase purge`` 就会把它连同积压消息一起删掉，而退出码是 0。
+    V3 恰好有两套长得很像的等待队列（V1 的 ``wait.t1`` 与 V3 的 ``wait.5s``），
+    光靠人眼看名字是最不可靠的一环——所以让导入期直接炸。
+    """
+    clash = sorted(set(RETIRED_QUEUES) & set(KEPT_QUEUES))
+    if clash:
+        raise RuntimeError(
+            f"退役名单与保留名单冲突：{clash}。"
+            "出现在两边的队列会在 purge 阶段被删除，但它是生产在用的——请修正常量再运行。")
+
+
+_assert_disjoint()
+
+# 信封 eventType → **投递键**。
+#
+# V3 起两者不再相等：run.ready 是事件名，task.ready 才是投递键
+# （见 RabbitTopology.routingKeyFor）。表里没有的事件类型一律不猜。
+EVENT_ROUTES = {
+    "run.ready": "task.ready",
+    "run.finished": "run.finished",
+    "experiment.finished": "experiment.finished",
+}
+
+# 契约里**曾经存在、现已删除**的事件类型。
+# 单独列出来是为了让报错说清楚"这不是格式问题，是这个功能没了"——
+# 只报"未知 eventType"会让人以为是消息损坏，然后反复重跑本工具。
+RETIRED_EVENT_TYPES = {
+    "evaluation.ready": "evaluation.ready 随评测 Job 模型在 V3 删除（评测并入 Run），"
+                        "没有目标队列；重投出去只会变成死信",
+}
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -173,13 +237,14 @@ def exchange_exists(name: str) -> bool:
 
 
 def routing_key_of(body: bytes) -> tuple[str | None, str]:
-    """从消息体恢复业务 routing key。
+    """从消息体恢复**投递键**。
 
     返回 ``(routing_key_or_None, 说明)``。
 
     刻意**不看** ``x-original-routing-key`` 头：V1 更早的 headers 版本
     从来没写过这个头，靠它会让那批消息永远排不出来。
-    ``eventType`` 是信封里的必填字段，是唯一权威来源。
+    ``eventType`` 是信封里的必填字段，是唯一权威来源；
+    但它是**事件名**，不是投递键，必须过 ``EVENT_ROUTES``（V3 起两者不同）。
     """
     try:
         envelope = json.loads(body.decode("utf-8"))
@@ -190,9 +255,15 @@ def routing_key_of(body: bytes) -> tuple[str | None, str]:
     event_type = envelope.get("eventType")
     if not event_type or not isinstance(event_type, str):
         return None, "信封缺少 eventType，无法判定目标队列"
-    if event_type not in KNOWN_EVENT_TYPES:
+    if event_type in RETIRED_EVENT_TYPES:
+        return None, RETIRED_EVENT_TYPES[event_type]
+    routing_key = EVENT_ROUTES.get(event_type)
+    if routing_key is None:
         return None, f"未知 eventType={event_type!r}，不猜目标队列"
-    return event_type, f"由 eventType 恢复 routing key={event_type}"
+    if routing_key == event_type:
+        return routing_key, f"由 eventType 恢复投递键={routing_key}"
+    return routing_key, (f"由 eventType={event_type} 恢复投递键={routing_key}"
+                         "（V3 起事件名与投递键不同）")
 
 
 def redeliver_one(channel: Any, queue: str) -> str:
@@ -426,7 +497,7 @@ def phase_purge(assume_yes: bool) -> int:
 
     log(f"\npurge 完成：删除 {len(removed_queues)} 个队列、"
         f"{len(removed_exchanges)} 个交换机。")
-    log("现在 broker 上只剩两层拓扑：业务队列 + DLX/DLQ。")
+    log("broker 上现在只剩 V3 拓扑：主任务队列 + 3 档 TTL 等待队列 + 留档队列 + DLX/DLQ。")
     return EXIT_OK
 
 

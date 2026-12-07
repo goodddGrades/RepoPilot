@@ -214,9 +214,8 @@ public interface EvaluationRunMapper {
               LEFT JOIN agent_versions av ON av.id = t.agent_version_id
              WHERE e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
-               AND (r.status = 'QUEUED'
-                    OR (r.status = 'EVALUATING')
-                    OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
+               AND r.status IN ('QUEUED', 'EVALUATING')
+               AND (r.next_retry_at IS NULL OR r.next_retry_at &lt;= #{now})
                AND (r.sealed_at IS NOT NULL OR av.runner_type IN
                <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>)
              ORDER BY r.created_at ASC, r.id ASC
@@ -244,9 +243,8 @@ public interface EvaluationRunMapper {
              WHERE r.id = #{id}
                AND e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
-               AND (r.status = 'QUEUED'
-                    OR (r.status = 'EVALUATING')
-                    OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
+               AND r.status IN ('QUEUED', 'EVALUATING')
+               AND (r.next_retry_at IS NULL OR r.next_retry_at &lt;= #{now})
                AND (r.sealed_at IS NOT NULL OR av.runner_type IN
                <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>)
                FOR UPDATE OF r SKIP LOCKED
@@ -267,21 +265,6 @@ public interface EvaluationRunMapper {
                AND e.status IN ('QUEUED', 'RUNNING')
             """)
     int promotePending(@Param("updatedAt") Instant updatedAt);
-
-    /** 可重试的 Run 到点后重新可领取（保持 RUNNING，只清空 next_retry_at 前的可见性）。 */
-    @Update("""
-            UPDATE evaluation_runs r
-              JOIN experiments e ON e.id = r.experiment_id
-               SET r.status = 'QUEUED',
-                   r.next_retry_at = NULL,
-                   r.updated_at = #{updatedAt}
-             WHERE r.status = 'RUNNING'
-               AND r.active_attempt_id IS NULL
-               AND r.next_retry_at IS NOT NULL
-               AND r.next_retry_at <= #{now}
-               AND e.status IN ('QUEUED', 'RUNNING')
-            """)
-    int promoteRetries(@Param("now") Instant now, @Param("updatedAt") Instant updatedAt);
 
     /**
      * 状态推进为 RUNNING 并挂上 active Attempt。
@@ -342,9 +325,8 @@ public interface EvaluationRunMapper {
                AND e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
                AND r.attempt_count &lt; #{maxAttempts}
-               AND (r.status = 'QUEUED'
-                    OR (r.status = 'EVALUATING')
-                    OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at &lt;= #{now}))
+               AND r.status IN ('QUEUED', 'EVALUATING')
+               AND (r.next_retry_at IS NULL OR r.next_retry_at &lt;= #{now})
                AND (r.sealed_at IS NOT NULL OR av.runner_type IN
                <foreach collection="runnerTypes" item="rt" open="(" separator="," close=")">#{rt}</foreach>)
             </script>
@@ -361,9 +343,18 @@ public interface EvaluationRunMapper {
     /**
      * 巡逻重投的候选：**可执行但长时间没人领**的 Run。
      *
-     * <p>{@code updated_at < staleBefore} 是节流阀：每重投一次就把 {@code updated_at}
-     * 推到当前（见 {@link #touch}），于是同一个任务最多每 N 秒被重投一次，
-     * 不会形成"投递—抢不到—立刻再投"的空转。
+     * <p><b>这段 WHERE 就是"MQ 延迟窗口 vs 数据库兜底"的边界本身</b>，
+     * 两条分支互斥、覆盖互补：
+     * <ul>
+     *   <li>{@code next_retry_at IS NULL AND updated_at < staleBefore}：从来没有
+     *       延迟窗口（首次派发丢失、Worker 能力不匹配被 409 丢弃、MQ 丢包）。
+     *       用"多久没动过"节流，避免每轮扫描都重发。</li>
+     *   <li>{@code next_retry_at IS NOT NULL AND next_retry_at <= now}：走延迟重试的
+     *       任务，窗口（档位时长 + 30 秒余量）已经过期。<b>窗口内这一支恒为假</b>，
+     *       巡逻因此绝不会和 TTL 队列抢着派发同一个任务。</li>
+     * </ul>
+     * 都写成 {@code <= now} 而不是 {@code < now}：窗口"正好到点"就该可以接管，
+     * 否则会在毫秒边界上白等一个扫描周期。
      */
     @Select("""
             SELECT r.id
@@ -371,10 +362,9 @@ public interface EvaluationRunMapper {
               JOIN experiments e ON e.id = r.experiment_id
              WHERE e.status IN ('QUEUED', 'RUNNING')
                AND r.active_attempt_id IS NULL
-               AND (r.status = 'QUEUED'
-                    OR r.status = 'EVALUATING'
-                    OR (r.status = 'RUNNING' AND r.next_retry_at IS NOT NULL AND r.next_retry_at <= #{now}))
-               AND r.updated_at < #{staleBefore}
+               AND r.status IN ('QUEUED', 'EVALUATING')
+               AND ((r.next_retry_at IS NULL AND r.updated_at < #{staleBefore})
+                    OR (r.next_retry_at IS NOT NULL AND r.next_retry_at <= #{now}))
              ORDER BY r.updated_at ASC
              LIMIT #{limit}
             """)
@@ -463,10 +453,23 @@ public interface EvaluationRunMapper {
                      @Param("status") RunStatus status,
                      @Param("now") Instant now);
 
-    /** 可重试失败：Run 保持 RUNNING，清空 active Attempt 并写下次可领取时间。 */
+    /**
+     * 可重试失败：Run 回到 {@code QUEUED}，清空 active Attempt，写"最早可领取时间"。
+     *
+     * <p><b>为什么回到 {@code QUEUED} 而不是留在 {@code RUNNING}</b>：V3 把
+     * {@code RUNNING} 定义成"此刻确实有一个 Attempt 在跑"。等待重试期间没有任何
+     * Attempt 在跑，把它留在 RUNNING 会让"实验还有没有在途工作"这件事读不出来，
+     * 也让巡逻必须多认一种状态。
+     *
+     * <p>{@code next_retry_at} 在这里的语义被划死为<b>延迟窗口的保护时限</b>
+     * （档位时长 + 30 秒余量）：窗口内由 MQ 的 TTL 队列倒计时负责，数据库巡逻
+     * <b>不许</b>插手补发；窗口过了还没人领，巡逻才接管（见
+     * {@code listRedispatchCandidates}）。两套机制因此不会重复派发。
+     */
     @Update("""
             UPDATE evaluation_runs
-               SET active_attempt_id = NULL,
+               SET status = 'QUEUED',
+                   active_attempt_id = NULL,
                    next_retry_at = #{nextRetryAt},
                    updated_at = #{now}
              WHERE id = #{id}

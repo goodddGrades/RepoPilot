@@ -80,7 +80,7 @@ def drain(queue: str) -> int:
         conn.close()
 
 
-def publish(body: bytes, routing_key: str = "evaluation.ready",
+def publish(body: bytes, routing_key: str = "task.ready",
             exchange: str = EXCHANGE) -> None:
     conn = connection()
     try:
@@ -90,16 +90,22 @@ def publish(body: bytes, routing_key: str = "evaluation.ready",
 
 
 def envelope_bytes(event_id: str = "01M5BZZZZZZZZZZZZZZZZZZZZZ",
-                   routing_key: str = "evaluation.ready") -> bytes:
+                   run_id: str = "01M5BZZZZZZZZZZZZZZZZZZZZZ") -> bytes:
+    """V3 信封：一题一任务，``eventType`` 永远是事件名 ``run.ready``。
+
+    投递键是另一件事（``task.ready``）：TTL 到期回流时 broker 只能改写
+    routing key，改不了信封里的字段。所以测试造信封时不能拿 routing key
+    当 eventType——那会造出一条"事件名不存在"的契约错误消息。
+    """
     return json.dumps({
         "schemaVersion": 1,
         "eventId": event_id,
-        "eventType": routing_key,
-        "aggregateId": "01M5BZZZZZZZZZZZZZZZZZZZZZ",
-        "aggregateType": "EVALUATION_JOB",
+        "eventType": "run.ready",
+        "aggregateId": run_id,
+        "aggregateType": "RUN",
         "occurredAt": "2026-10-20T02:00:00Z",
-        "correlationId": "01M5BZZZZZZZZZZZZZZZZZZZ",
-        "payload": {"jobId": "01M5BZZZZZZZZZZZZZZZZZZZ"},
+        "correlationId": run_id,
+        "payload": {"runId": run_id},
     }).encode()
 
 
@@ -117,13 +123,13 @@ def settings(queue: str) -> Settings:
 @pytest.fixture()
 def queue() -> str:
     """每次用例前排空两个队列，避免跨用例污染。"""
-    for name in ("repopilot.evaluation.ready", DLQ):
+    for name in ("repopilot.tasks", DLQ):
         try:
             drain(name)
         except Exception:  # noqa: BLE001 - 队列可能还不存在
             pass
-    yield "repopilot.evaluation.ready"
-    for name in ("repopilot.evaluation.ready", DLQ):
+    yield "repopilot.tasks"
+    for name in ("repopilot.tasks", DLQ):
         try:
             drain(name)
         except Exception:  # noqa: BLE001
@@ -230,7 +236,7 @@ def test_contract_violation_reaches_dead_letter_queue(queue: str):
     assert first["deadLettered"] == 1
 
     # 场景 2：合法 JSON 但缺必填字段
-    publish(json.dumps({"schemaVersion": 1, "eventType": "evaluation.ready"}).encode())
+    publish(json.dumps({"schemaVersion": 1, "eventType": "run.ready"}).encode())
     time.sleep(0.4)
     second = consumer.drain_once()
     assert second["deadLettered"] == 1
@@ -272,7 +278,7 @@ def test_unknown_schema_version_goes_to_dead_letter_not_infinite_retry(queue: st
     body = json.dumps({
         "schemaVersion": 99,
         "eventId": "01M5BZZZZZZZZZZZZZZZZZZZZZ",
-        "eventType": "evaluation.ready",
+        "eventType": "run.ready",
         "aggregateId": "01M5BZZZZZZZZZZZZZZZZZZZ",
     }).encode()
     publish(body)
@@ -300,18 +306,26 @@ def test_valid_messages_never_reach_dead_letter_queue(queue: str):
 def test_only_bound_routing_key_is_delivered(queue: str):
     """只有绑定了 binding 的 routing key 才会进这个队列。
 
-    验证的是"交换机按 binding 分发"：往一个没绑定的key 发消息，
-    它不会出现在这个队列里。这是 TASK-013-A 修的核心问题——
-    exchange 传空字符串时，broker 把 routing key 当队列名去找。
-    """
-    publish(envelope_bytes(routing_key="run.ready"), routing_key="run.ready")
-    time.sleep(0.6)
+    V3 之后这条断言的意义变了、而且更重要：**事件名不再是投递键**。
+    信封里的 ``eventType`` 是 ``run.ready``（契约的一部分），
+    但主队列只绑 ``task.ready``（拓扑的一部分）。若有人图省事拿事件名当
+    投递键，消息会在交换机上匹配不到任何 binding，被 broker **静默丢弃**——
+    表现是"后端说已发布、队列是空的、任务一直没人做"。
 
-    assert queue_depth(queue) == 0, \
-        "run.ready 不绑定到 evaluation 队列，不应出现在这里"
-    # 它应该出现在自己的队列里
-    assert queue_depth("repopilot.run.ready") >= 1
-    drain("repopilot.run.ready")
+    所以这里正反各验一次：未绑定的键投不进去，绑定的键投得进去。
+    """
+    publish(envelope_bytes(), routing_key="run.ready")
+    time.sleep(0.6)
+    assert queue_depth(queue) == 0, (
+        "事件名 run.ready 没有绑定：V3 的投递键是 task.ready，"
+        "拿事件名当投递键会让消息被 broker 静默丢弃"
+    )
+
+    publish(envelope_bytes(), routing_key="task.ready")
+    time.sleep(0.6)
+    assert queue_depth(queue) >= 1, "绑定了的投递键必须真的进入主队列"
+
+    drain("repopilot.tasks")
 
 
 # ----------------------------------------------------------------- 失败结局（V2）
@@ -415,7 +429,7 @@ def test_replayed_dead_letter_keeps_original_event_id(queue: str):
         channel.confirm_delivery()
         # 重放走**业务交换机**而不是直投队列：这样 Inbox 去重、
         # 信封版本校验、消费者幂等全部照常执行
-        channel.basic_publish(EXCHANGE, "evaluation.ready", body=body,
+        channel.basic_publish(EXCHANGE, "task.ready", body=body,
                               properties=pika.BasicProperties(content_type="application/json",
                                                               delivery_mode=2),
                               mandatory=True)

@@ -64,12 +64,16 @@ def date_time(value):
 
 # 关联表以业务键作复合主键：它没有独立生命周期，ULID 代理键只会多一份索引。
 # 其余业务表一律 ULID 单列主键。
-ASSOCIATION_PK = {'evaluation_batch_runs': ['batch_id', 'run_id']}
+#
+# V3 删掉 evaluation_batch_runs（批次表）之后，当前没有关联表了。
+# 保留这个集合而不是删掉分支：将来再出现"只表达多对多关系"的表时，
+# 需要在这里显式登记，而不是让 ULID 主键规则被静默绕过。
+ASSOCIATION_PK: dict[str, list[str]] = {}
 
 def main():
     global checks
     tables = load('docs/contracts/database-schema.json')['tables']
-    check(len(tables)==28, 'table count')
+    check(len(tables)==23, 'table count')
     for name,t in tables.items():
         columns = {c['name']:c for c in t['columns']}
         check(len(columns)==len(t['columns']), 'duplicate column: '+name)
@@ -110,26 +114,41 @@ def main():
             words=set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*',re.sub(r"'[^']*'",'',expression)))
             check(words <= set(columns)|{'IS','NULL','NOT','OR','AND','IN'}, 'CHECK references: '+name+' '+expression)
 
-    # 批次语义必须在数据库层闭合：Run 集合固定、且批次与 Run 同实验
-    batch_runs = tables['evaluation_batch_runs']
-    check([c['name'] for c in batch_runs['columns']]==['batch_id','run_id','experiment_id','created_at'], 'batch_runs columns')
-    for fk in batch_runs['foreign_keys']:
-        check('experiment_id' in fk['columns'] and 'experiment_id' in fk['references_columns'],
-              'batch_runs same experiment: '+str(fk['columns']))
-    check(any(f['columns']==['batch_id','run_id'] and f['references_table']=='evaluation_batch_runs'
-              for f in tables['evaluation_jobs']['foreign_keys']), 'job must reference batch run set')
-    check(['id','experiment_id'] in tables['evaluation_batches']['unique_keys'], 'batch composite key')
-    check(['id','experiment_id'] in tables['evaluation_runs']['unique_keys'], 'run composite key')
-    check(any(f['columns']==['parent_batch_id','experiment_id'] and f['references_table']=='evaluation_batches'
-              for f in tables['evaluation_batches']['foreign_keys']), 'parent batch must stay in experiment')
-    # 每个实验最多一个 INITIAL 批次必须由数据库保证：生成列 + 唯一键，而不是应用层先查后插
-    batches = tables['evaluation_batches']
-    bcols = {c['name']:c for c in batches['columns']}
-    check('initial_experiment_id' in bcols, 'initial batch generated column')
-    check(bool(bcols['initial_experiment_id'].get('generated_expression')), 'initial batch expression')
-    check("INITIAL" in bcols['initial_experiment_id']['generated_expression'], 'initial batch expression mentions INITIAL')
-    check(bcols['initial_experiment_id']['nullable'], 'initial batch column must allow NULL for non-INITIAL rows')
-    check(['initial_experiment_id'] in batches['unique_keys'], 'initial batch unique key')
+    # 轮次语义必须在数据库层闭合（V3 换掉了"批次"那套约束）
+    #
+    # 结论的唯一键是 (run, 方案项, 轮次)。缺一列都会造成"重评覆盖历史"
+    # 或"同一轮里同一个方案项存了两份"，而这两种损坏在页面上都表现为"数据看着正常"。
+    results = tables['evaluation_results']
+    check(['run_id', 'evaluation_plan_item_id', 'eval_round'] in results['unique_keys'],
+          'eval result unique key must be (run, plan item, round)')
+    rcols = {c['name']: c for c in results['columns']}
+    check(not rcols['evaluation_plan_item_id']['nullable'], 'eval result plan item must be NOT NULL')
+    check(not rcols['eval_round']['nullable'], 'eval result round must be NOT NULL')
+    check('eval_round >= 1' in results['checks'], 'eval result round must be >= 1')
+
+    runs = tables['evaluation_runs']
+    runcols = {c['name']: c for c in runs['columns']}
+    check('eval_round' in runcols, 'run must carry the current round')
+    check(not runcols['eval_round']['nullable'], 'run round must be NOT NULL')
+    check('eval_round >= 1' in runs['checks'], 'run round must be >= 1')
+    check(not runcols['evaluation_plan_version_id']['nullable'],
+          'run must freeze the plan version (V3：重评只换结论，不换"这题当时怎么跑的")')
+
+    # Run 的 (id, experiment_id) 复合键是"跨实验串数据"的数据库层防线：
+    # 删掉物理外键之后，只有它还能保证一个 Run 不会被挂到别的实验下。
+    check(['id', 'experiment_id'] in runs['unique_keys'], 'run composite key')
+
+    # 结论表**刻意不带 experiment_id**：归属只通过 run_id 表达。
+    # 多存一份实验 ID 就多一个可能与 Run 不一致的冗余字段，
+    # 而"结论属于哪个实验"永远应当由 Run 回答。
+    check('experiment_id' not in rcols, 'eval result must not duplicate experiment_id')
+    check(not rcols['run_id']['nullable'], 'eval result run must be NOT NULL')
+
+    # V3 删除的四张表一个都不能留在字典里：留着会让"表已删"与"字典说有"同时成立
+    for gone in ('evaluation_jobs', 'evaluation_job_attempts',
+                 'evaluation_batches', 'evaluation_batch_runs'):
+        check(gone not in tables, 'V3 removed table must be gone: ' + gone)
+
     for name,t in tables.items():
         for c in t['columns']:
             if c.get('generated_expression'):

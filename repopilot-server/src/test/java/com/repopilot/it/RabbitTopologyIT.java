@@ -85,40 +85,44 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
     }
 
     @Test
-    @DisplayName("A2 业务队列都带死信交换机：否则 reject 的消息会被静默丢弃")
+    @DisplayName("A2 任务与留档队列都带死信交换机：否则 reject 的消息会被静默丢弃")
     void businessQueuesDeadLetter() {
-        // V2 只剩两层拓扑，断言因此变得简单而严格：
+        // 拓扑分两类，断言必须分开，否则会把"正常重试"当成"死信"：
         //
-        // * 业务队列（run.ready / experiment.finished）
-        //   的 DLX 指向 repopilot.events.dlx——消费失败且不可重试时 reject 进 DLQ。
-        // * 死信队列自己不带 DLX（它是终点）。
+        // * 任务队列 / 留档队列：DLX 指向 repopilot.events.dlx
+        //   —— 消费失败且不可重试时 reject 进 DLQ。
+        // * 3 个 TTL 等待队列：DLX 指向 **业务交换机** + 固定 routing key task.ready
+        //   —— 那是"正常重试的回流通道"，不是死信。指向 DLX 会让每一次正常重试
+        //   都变成死信，DLQ 立刻被重试消息淹没。
         //
-        // V1 还有 3 个退避等待队列（DLX→再发布交换机）与 1 个再发布队列，
-        // 那些断言随拓扑一起删除了——留着会要求一个不存在的 DLX，
-        // 让"测试全绿"变成"测试在验证历史"。
-        // V3 又少了一个：evaluation.ready 不再是独立事件类型，
-        // 评测与执行是同一条唤醒链，因此业务队列从 3 个变成 2 个。
+        // 死信队列自己不带 DLX（它是终点）。
         List<String> declared = declarer.declare();
 
-        List<String> businessQueues = declared.stream()
-                .filter(s -> s.startsWith("queue repopilot."))
+        List<String> taskQueues = declared.stream()
+                .filter(s -> s.startsWith("queue " + RabbitTopology.RUN_QUEUE))
                 .filter(s -> !s.contains(RabbitTopology.DEAD_LETTER_QUEUE))
                 .toList();
-        assertThat(businessQueues)
-                .as("业务队列必须存在，否则本用例等于什么都没验证")
-                .isNotEmpty();
-        assertThat(businessQueues)
-                .as("每个业务队列都必须配 DLX，否则 basic_reject 会静默丢消息")
-                .allMatch(s -> s.contains("dlx->" + RabbitTopology.DLX_EXCHANGE));
+        assertThat(taskQueues).as("任务队列必须存在，否则本用例等于什么都没验证").hasSize(1);
+        assertThat(taskQueues.get(0))
+                .as("任务队列必须配 DLX，否则 basic_reject 会静默丢消息")
+                .contains("dlx->" + RabbitTopology.DLX_EXCHANGE);
+
+        List<String> retryQueues = declared.stream()
+                .filter(s -> s.startsWith("queue repopilot.retry.wait."))
+                .toList();
+        assertThat(retryQueues).as("3 档延迟队列必须都声明出来").hasSize(3);
+        assertThat(retryQueues)
+                .as("TTL 队列的死信目标是业务交换机，且回流键必须是 task.ready")
+                .allMatch(s -> s.contains("dlx->" + RabbitTopology.EVENTS_EXCHANGE)
+                        && s.contains("dlrk->" + RabbitTopology.RK_TASK_READY));
     }
 
     @Test
-    @DisplayName("A2b 只声明两层拓扑：V1 的重试交换机与等待队列一个都不该出现")
-    void noRetryTopologyIsDeclared() {
-        // 反向断言。这条比"断言存在"更重要：
-        // 如果声明器里还留着 retry 队列，重启就会把它们重新创建出来，
-        // 于是运维刚清理干净的 broker 又长回 V1 的形状，
-        // 而所有人都以为退役已经完成。
+    @DisplayName("A2b 3 档延迟拓扑齐全：每档一个 TTL 队列，V1 的 republish 二传手一个都不该出现")
+    void retryTopologyIsDeclared() {
+        // 反向断言同样重要：如果声明器里还留着 V1 的 retry 交换机 / republish 交换机
+        // 与再发布队列，重启就会把它们重新创建出来，于是运维刚清理干净的 broker
+        // 又长回 V1 的形状，而所有人都以为退役已经完成。
         List<String> declared = declarer.declare();
 
         assertThat(declared)
@@ -126,9 +130,24 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
                 .noneMatch(s -> s.startsWith("exchange ")
                         && (s.contains("retry") || s.contains("republish")));
         assertThat(declared)
-                .as("V1 的等待队列与再发布队列不该再被声明")
+                .as("V1 的等待队列命名（wait.tN）与再发布队列不该再被声明")
                 .noneMatch(s -> s.startsWith("queue ")
                         && (s.contains("wait.t") || s.contains("retry.republish")));
+
+        // 3 档必须一一对应 RabbitTopology 的定义：档位、队列名、投递键、TTL 全对上。
+        for (RabbitTopology.RetryTier tier : RabbitTopology.RETRY_TIERS) {
+            assertThat(declared)
+                    .as("第 %s 档的等待队列必须已声明", tier.tier())
+                    .anyMatch(s -> s.startsWith("queue " + tier.queue()
+                            + " (durable,quorum,ttl=" + tier.ttlMillis()));
+            assertThat(declared)
+                    .as("第 %s 档的投递键必须绑定到业务交换机", tier.tier())
+                    .contains("bind " + tier.queue() + " <- " + RabbitTopology.EVENTS_EXCHANGE
+                            + " [" + tier.routingKey() + "]");
+        }
+        assertThat(RabbitTopology.RETRY_TIERS).extracting(RabbitTopology.RetryTier::ttlText)
+                .as("档位时长是写给运维与文档看的承诺值")
+                .containsExactly("5s", "30s", "120s");
     }
 
     @Test
@@ -138,13 +157,18 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
         // 死信 routing key，死信沿用原 key 到达 DLX 后匹配不到队列、被丢弃。
         //
         // 断言用 containsExactlyInAnyOrder 而不是 contains：DLQ 是**全量**绑定，
-        // 多绑一个 key 就意味着多一条会进来的死信路径。V3 删掉 evaluation.ready 之后，
-        // 这里再多一个 key 反而是 bug（那说明还有第二条评测唤醒链）。
+        // 多绑一个 key 就意味着多一条会进来的死信路径。
+        //
+        // V3 的键分成两组：
+        //   * task.ready —— 任务队列的死信**沿用投递键**（不是事件名 run.ready），
+        //     这是 AMQP 的硬约束：reject 路径无法改写 routing key；
+        //   * retry.* —— TTL 队列里被拒的毒消息同样要留证。
         assertThat(RabbitTopology.DEAD_LETTER_KEYS)
-                .containsExactlyInAnyOrder(RabbitTopology.RK_RUN_READY,
-                        RabbitTopology.RK_RUN_FINISHED, RabbitTopology.RK_EXPERIMENT_FINISHED);
+                .containsExactlyInAnyOrder(RabbitTopology.RK_TASK_READY,
+                        RabbitTopology.RK_RUN_FINISHED, RabbitTopology.RK_EXPERIMENT_FINISHED,
+                        "retry.5s", "retry.30s", "retry.120s");
         assertThat(RabbitTopology.DEAD_LETTER_KEYS)
-                .as("V3 起评测不再单独唤醒：一题一任务，只有 run.* 这两条链")
+                .as("V3 起评测不再单独唤醒：一题一任务，不存在 evaluation.ready")
                 .doesNotContain("evaluation.ready");
         assertThat(RabbitTopology.DEAD_LETTER_KEYS)
                 .as("DLQ 不能用通配符：新增事件类型时应由声明处强制决定")
@@ -169,7 +193,10 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
         outbox.insert(event);
 
         assertThat(eventPublisher.available()).as("真实 broker 必须可达").isTrue();
-        PublishOutcome outcome = eventPublisher.publish("run.ready", envelope(event));
+        // 投递键用映射后的值（task.ready），不是事件名（run.ready）：
+        // 主队列只绑投递键，直接发事件名会被 broker 退回。
+        PublishOutcome outcome = eventPublisher.publish(
+                RabbitTopology.routingKeyFor(RabbitTopology.RK_RUN_READY), envelope(event));
         assertThat(outcome.routed())
                 .as("必须路由到 repopilot.events 交换机并命中队列，实际: %s", outcome.detail())
                 .isTrue();
@@ -500,7 +527,7 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
         assertThat(summary.retryTier()).as("没有 x-retry-tier 头时按 0 处理").isZero();
         assertThat(summary.routingKey())
                 .as("routing key 必须能读到：运维要知道这条死信原本要去哪")
-                .isEqualTo("run.ready");
+                .isEqualTo(RabbitTopology.RK_TASK_READY);
     }
 
     @Test
@@ -615,7 +642,7 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
         com.rabbitmq.client.Channel channel = newChannel();
         channel.confirmSelect();
         channel.basicPublish(RabbitTopology.DLX_EXCHANGE,
-                RabbitTopology.RK_RUN_READY, true, null,
+                RabbitTopology.RK_TASK_READY, true, null,
                 body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         channel.waitForConfirms(5000);
     }
@@ -625,7 +652,7 @@ class RabbitTopologyIT extends AbstractDatabaseIT {
         com.rabbitmq.client.Channel channel = newChannel();
         channel.confirmSelect();
         channel.basicPublish(RabbitTopology.DLX_EXCHANGE,
-                RabbitTopology.RK_RUN_READY, true, null,
+                RabbitTopology.RK_TASK_READY, true, null,
                 body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         channel.waitForConfirms(5000);
         return eventId;

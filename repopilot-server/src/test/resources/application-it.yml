@@ -34,8 +34,9 @@ repopilot:
     scheduler-enabled: false
     lease: 60s
     max-attempts-per-run: 2
-    retry-backoff-first: 1s
-    retry-backoff-second: 1s
+    # 档位**不覆盖**：broker 上 3 个等待队列的 TTL 是拓扑常量（5s/30s/120s），
+    # 数据库的保护时限必须与之一致，否则"窗口内不补发"这条不变量在测试里就不成立。
+    # 代价是一个用例真的要等 5 秒；换来的是测的是生产拓扑，而不是测一份测试专用参数。
     task-deadline: 5m
   import:
     # 用例显式调用 resume 驱动导入：异步自动处理会让"处理到一半"无法稳定构造

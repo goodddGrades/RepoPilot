@@ -244,8 +244,8 @@ def resolve_target(envelope: dict[str, Any]) -> tuple[str | None, str | None]:
     把它当成契约错误拒进死信反而是错的：它是**历史上合法**的事件，
     只是现在的系统里已经没有对应的任务。
 
-    为什么不用路由键推断 kind：``run.ready`` 与 ``run.finished`` 共用同一个
-    执行队列，路由键能区分事件但对应同一个 kind；而队列名（``repopilot.run.ready``）
+    为什么不用路由键推断 kind：投递键 ``task.ready`` 是**拓扑**概念
+    （3 档延迟队列到期后也回流到同一个键），而队列名（``repopilot.tasks``）
     与 kind（``RUN``）不是同一个概念，混用迟早会漂移。
     """
     event_type = envelope.get("eventType")
@@ -384,12 +384,18 @@ class RabbitConsumer:
             # prefetch=1：未处理的消息留在 broker，进程崩溃后自动回到队列。
             # prefetch 拉高只会让消息在客户端排队，断连时一起丢失。
             channel.basic_qos(prefetch_count=self.settings.rabbitmq_prefetch)
-            # **不再开 confirm_delivery()**：本消费者只 ACK/reject，不发布任何消息。
-            # V1 开它是因为要在回调里把失败消息重发到重试交换机，
-            # 而 mandatory=True 的投递只有在 confirm 模式下才会报 UnroutableError
-            # （否则无 binding 的消息会被 broker 静默丢弃，而原件已被 ACK）。
-            # 退避拓扑删除后发布动作消失，confirm 通道也不再需要——
-            # 少一个"未决 confirm 可能串到下一条消息"的失败模式。
+            # **本 channel 不开 confirm_delivery()**：消费侧只 ACK/reject。
+            #
+            # V3 之后 Worker 确实会发布消息（把可重试失败投进 TTL 等待队列），
+            # 但那是 :mod:`app.retry_publisher` 用**独立连接**做的，不复用这条消费
+            # channel。理由：confirm 是 channel 级状态，在消费 channel 上开它会让
+            # "未决 confirm"与"未决 ACK"混在同一个 select 循环里，而消费侧
+            # 一旦阻塞等 confirm 就可能卡住整个 prefetch 窗口。
+            #
+            # 历史上 V1 在这里开过 confirm，是因为它要在回调里把失败消息重发到
+            # 重试交换机，且 mandatory=True 的投递只有 confirm 模式才会抛
+            # UnroutableError（否则无 binding 的消息会被 broker 静默丢弃，
+            # 而原件已被 ACK）。那条路径已经挪到独立 publisher 里去了。
             channel.basic_consume(
                 queue=self.settings.rabbitmq_queue,
                 on_message_callback=self._on_message,

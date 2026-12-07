@@ -44,12 +44,12 @@ TASK-004 开始采用短事务数据库领取：选择可执行 Run、创建 Att
 
 ## 数据流
 
-在线：发布配置 → 实验锁定版本 → 生成 Run → Worker 执行 → 接受输出和轨迹封口 → 创建 INITIAL 评测批次 → 生成 Job → 算子结果 → 批次/Run/Experiment 聚合。
+在线：发布配置 → 实验锁定版本 → 生成 Run → Worker 领取一条 Run → 执行 Agent 并采集 Trace → **当场**跑规则/单测 → 有 Judge 紧接评分 → 一次回执交回输出、Trace 与全部结论 → 同事务落库 → Run/Experiment 聚合。
 
-离线：先有已发布样本 → 创建 OFFLINE 实验 → 导入历史 Run 和事件 → 冻结导入清单 → 创建 INITIAL 评测批次 → 生成同一类 Job → 结果与报告。只有历史执行记录但没有样本时，先把任务输入导成草稿数据集、发布，再绑定历史记录。
+离线：先有已发布样本 → 创建 OFFLINE 实验 → 导入历史 Run 和事件 → 冻结导入清单 → 同一台 Worker 走同一个引擎只跑算子（`phase=EVALUATE_ONLY`） → 结果与报告。离线路径**不经过 Worker MQ 队列**，导入事务直接落库。只有历史执行记录但没有样本时，先把任务输入导成草稿数据集、发布，再绑定历史记录。
 
-重评：选择已封口 Run 与新的已发布方案版本 → 创建新批次（复用 Trace，不执行 Agent） → 新 Job/Result → 与原批次并列对比。
+重评：选择已封口 Run 与新的已发布方案版本 → **在原 Run 上开新一轮**（复用 Trace，不执行 Agent，`eval_round + 1`） → 新一轮结论 → 与历史轮次并列对比。
 
 ## 运维可见性
 
-至少记录 requestId、experimentId、runId、attemptId、jobId；日志不输出完整输入、密钥或 Judge 原始敏感文本。监控领取延迟、租约过期、重试、待执行数量、导入错误、算子超时和成本缺失率。所有配置默认本地/受控内网。
+至少记录 requestId、experimentId、runId、attemptId、evalRound；日志不输出完整输入、密钥或 Judge 原始敏感文本。监控领取延迟、租约过期、重试档位、待执行数量、导入错误、算子超时和成本缺失率。所有配置默认本地/受控内网。

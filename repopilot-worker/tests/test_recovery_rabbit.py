@@ -41,7 +41,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 EXCHANGE = "repopilot.events"
-RUN_QUEUE = "repopilot.run.ready"
+RUN_QUEUE = "repopilot.tasks"
 
 
 def connection() -> Any:

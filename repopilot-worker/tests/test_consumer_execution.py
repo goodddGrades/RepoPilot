@@ -45,6 +45,12 @@ broker_required = pytest.mark.skipif(
 EVENT_ID_A = "01M5C0000000000000000000AA"
 EVENT_ID_B = "01M5C0000000000000000000BB"
 
+# V3 拓扑：一个任务队列，投递键固定 task.ready（事件名仍是 run.ready）。
+# 常量放在这里而不是文件末尾：``publish`` 把 TASK_ROUTING_KEY 用作默认参数，
+# 而 Python 在**定义**时就求值默认参数——放后面会直接 NameError。
+QUEUE = "repopilot.tasks"
+TASK_ROUTING_KEY = "task.ready"
+DLQ = "repopilot.events.dlq"
 
 # ---------------------------------------------------------------- 测试替身
 
@@ -196,7 +202,7 @@ def queue_depth(queue: str) -> int:
         conn.close()
 
 
-def publish(body: bytes, routing_key: str = "evaluation.ready") -> None:
+def publish(body: bytes, routing_key: str = TASK_ROUTING_KEY) -> None:
     conn = connection()
     try:
         conn.channel().basic_publish("repopilot.events", routing_key, body=body)
@@ -204,21 +210,23 @@ def publish(body: bytes, routing_key: str = "evaluation.ready") -> None:
         conn.close()
 
 
-def envelope_bytes(event_id: str, routing_key: str = "evaluation.ready") -> bytes:
+def envelope_bytes(event_id: str, run_id: str = "01M5C0000000000000000000CC") -> bytes:
+    """V3 的任务信封：一题一任务，唤醒点名的对象是 Run。
+
+    ``eventType`` 是事件名（契约的一部分），``routing_key`` 是投递键
+    （拓扑的一部分）——两者在 V3 之后不再是同一个字符串，
+    信封里写的必须永远是前者。
+    """
     return json.dumps({
         "schemaVersion": 1,
         "eventId": event_id,
-        "eventType": routing_key,
-        "aggregateId": "01M5C0000000000000000000CC",
-        "aggregateType": "EVALUATION_JOB",
+        "eventType": "run.ready",
+        "aggregateId": run_id,
+        "aggregateType": "RUN",
         "occurredAt": "2026-10-20T02:00:00Z",
-        "correlationId": "01M5C0000000000000000000DD",
-        "payload": {"jobId": "01M5C0000000000000000000CC"},
+        "correlationId": run_id,
+        "payload": {"runId": run_id},
     }).encode()
-
-
-QUEUE = "repopilot.evaluation.ready"
-DLQ = "repopilot.events.dlq"
 
 
 @pytest.fixture()
@@ -304,8 +312,15 @@ def test_retryable_failure_is_acked_while_run_executes(
         broker_runtime: WorkerRuntime) -> None:
     """Run 执行期间，后来的消息若处理失败，仍要离开队列并计入 deferred。
 
-    V2 的语义变化：不再"投到 retry.wait.t1 等 TTL"，而是直接 ACK——
-    退避由数据库 next_retry_at 与 WorkService.maintain() 负责。
+    **消费者侧从不 nack 重试**（V2 起确立，V3 沿用）：
+    处理失败就直接 ACK，退避由数据库 ``retry_not_before`` 与
+    ``WorkService.maintain()`` 负责。
+
+    V3 新增的 3 档 TTL 延迟队列**不在这条路径上**：那是 Worker 在
+    ``/fail`` 拿到回执后由 :mod:`app.retry_publisher` 主动投的一条新消息，
+    与"这条唤醒消息怎么处置"是两件事。把两者混在一起会让消费循环
+    变成退避调度器，而它现在只负责"叫醒执行线程"。
+
     这里要证明的是"执行线程忙不是丢消息的理由"：
     消息要么被处理、要么被 ACK 后交给数据库，绝不能挂在 unacked 上。
     """

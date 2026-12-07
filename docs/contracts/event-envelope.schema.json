@@ -25,7 +25,6 @@
     "eventType": {
       "enum": [
         "run.ready",
-        "evaluation.ready",
         "run.finished",
         "experiment.finished"
       ]
@@ -37,7 +36,6 @@
     "aggregateType": {
       "enum": [
         "RUN",
-        "EVALUATION_JOB",
         "EXPERIMENT"
       ]
     },
@@ -75,35 +73,6 @@
             ],
             "properties": {
               "runId": {
-                "type": "string",
-                "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "eventType": {
-            "const": "evaluation.ready"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "aggregateType": {
-            "const": "EVALUATION_JOB"
-          },
-          "payload": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "jobId"
-            ],
-            "properties": {
-              "jobId": {
                 "type": "string",
                 "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
               }

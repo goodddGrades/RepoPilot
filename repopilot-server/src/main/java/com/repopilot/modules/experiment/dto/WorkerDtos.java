@@ -213,11 +213,24 @@ public final class WorkerDtos {
                               JsonNode usage) {
     }
 
+    /**
+     * 失败回执。
+     *
+     * <p>{@code retryTier} 与 {@code retryRoutingKey} 只在 {@code retryScheduled=true}
+     * 时有意义：Worker 拿这个键把唤醒重投到对应的 TTL 等待队列
+     * （{@code retry.5s / retry.30s / retry.120s}），到期由 broker 自动吐回主队列。
+     *
+     * <p>为什么档位由服务端给：档位与"还剩几次重试预算"是同一份配置
+     * （{@code repopilot.worker.retry-tiers}）。让 Worker 自己数，就会出现
+     * Java 改配置、Python 仍按旧表投递的第二份真相。
+     */
     public record FailResult(String attemptId,
                              String status,
                              String runId,
                              boolean retryScheduled,
-                             Instant nextRetryAt) {
+                             Instant nextRetryAt,
+                             int retryTier,
+                             String retryRoutingKey) {
     }
 
     public record ArtifactView(String id,

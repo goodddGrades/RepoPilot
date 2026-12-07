@@ -28,15 +28,16 @@ info:
        与 `experiments.status` 无关。实验 `COMPLETED` 只说明平台把该跑的跑完了，
        不说明质量达标。
 
-    ## 关于批次
+    ## 关于轮次
 
-    报告与比较都以**评测批次**为单位。不指定 `batchId` 时：
-    - `batchScope=INITIAL`（默认）：固定取初始批次。默认取初始而不是"最新"，
-      是为了让前后两次查看看到同一个分母——否则重评之后报告会悄悄换掉基数。
-    - `batchScope=LATEST`：取**最新创建**的批次，包含 RUNNING / FAILED，
-      **不回退**到上一个成功批次。批次失败本身是需要被看见的事实。
+    报告以**评测轮次**为单位（V3 去掉了批次与 Job 两个概念）。不指定 `evalRound` 时
+    取该实验的**最新轮**；显式传 `evalRound=N` 可以回看历史轮。
 
-    同一 Run 在不同批次的结果分别展示，不混进同一个分母。
+    为什么默认最新轮：重评的意义就是"用新标准重新判一次"，报告默认应当反映最新判断。
+    但历史轮**不会被覆盖**，所以"上次为什么通过"永远查得到。
+    切到历史轮时响应里 `evalRound` 会如实回填，前端据此提示"正在看历史轮次"。
+
+    同一 Run 在不同轮次的结论各自独立，不混进同一个分母。
 
     ## 关于标注视图
 
@@ -67,21 +68,14 @@ paths:
           in: path
           required: true
           schema: { type: string }
-        - name: batchId
-          in: query
-          required: false
-          description: 显式指定批次；不传则按 `batchScope` 解析
-          schema: { type: string }
-        - name: batchScope
+        - name: evalRound
           in: query
           required: false
           description: |
-            `INITIAL`（默认，取初始批次）或 `LATEST`（取最新创建的批次，含 RUNNING/FAILED）。
-            其他取值返回 400，不静默降级。
-          schema:
-            type: string
-            enum: [INITIAL, LATEST]
-            default: INITIAL
+            指定评测轮次；不传取该实验的最新轮。
+            轮次不存在返回 400（不静默回落到最新轮——那会让"我明明选了第 1 轮"
+            变成"看到的是第 2 轮"而毫无提示）。
+          schema: { type: integer, minimum: 1 }
         - name: baselineTargetKey
           in: query
           required: false
@@ -113,7 +107,7 @@ paths:
                     properties:
                       data: { $ref: '#/components/schemas/ExperimentReport' }
         '400':
-          description: batchScope / annotationView 取值非法，或候选 Target 不属于该实验
+          description: evalRound / annotationView 取值非法，或候选 Target 不属于该实验
           content:
             application/json:
               schema: { $ref: './openapi-common.yaml#/components/schemas/ErrorResponse' }
@@ -143,11 +137,10 @@ components:
     ReportHeader:
       type: object
       description: |
-        实验与批次上下文。前端必须原样展示，不允许自己推断——
-        尤其 `batchStatus`：批次是 RUNNING 就得显示 RUNNING。
-      required: [experimentId, experimentStatus, expectedRunCount, batchId, batchNo,
-                 batchScope, batchStatus, triggerType, planVersionId, gateConfigured,
-                 annotationView]
+        实验与轮次上下文。前端必须原样展示，不允许自己推断——
+        尤其 `evalRound`：报告是第几轮就得显示第几轮，页面不能拿"最新轮"冒充。
+      required: [experimentId, experimentStatus, expectedRunCount, evalRound,
+                 planVersionId, gateConfigured, annotationView]
       properties:
         experimentId: { type: string }
         experimentName: { type: string }
@@ -156,14 +149,10 @@ components:
           type: integer
           format: int64
           description: 创建实验时写下的应有槽位总数；覆盖率与完成率的分母来源
-        batchId: { type: string }
-        batchNo: { type: integer }
-        batchScope:
-          type: string
-          enum: [INITIAL, LATEST]
-          description: 实际使用的批次范围
-        batchStatus: { type: string }
-        triggerType: { type: string }
+        evalRound:
+          type: integer
+          minimum: 1
+          description: 本报告实际使用的轮次（未指定时是当前最新轮）
         planVersionId: { type: string }
         planVersion: { type: integer }
         gateRuleVersion:

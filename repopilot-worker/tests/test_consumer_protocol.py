@@ -32,7 +32,7 @@ def make_settings(**overrides: Any) -> Settings:
         "rabbitmq_port": 5672,
         "rabbitmq_user": "repopilot",
         "rabbitmq_password": "secret",
-        "rabbitmq_queue": "repopilot.run.ready",
+        "rabbitmq_queue": "repopilot.tasks",
     }
     base.update(overrides)
     return Settings(**base)

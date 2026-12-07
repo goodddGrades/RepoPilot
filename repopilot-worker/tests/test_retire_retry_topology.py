@@ -13,6 +13,12 @@ TASK-013 第一版就是 19 个替身用例全绿、真实 broker 上分档完�
 测试策略：**造出真实的 V1 四层拓扑**（重试交换机 + 3 个 TTL 等待队列 +
 再发布交换机 + 再发布队列），灌入真实消息，然后跑退役工具，
 逐条核对消息去了哪里、哪些实体被删、哪些必须保留。
+
+**V3 之后这个测试多了一层要害**：V3 把 3 档 TTL 等待队列装回来了
+（``repopilot.retry.wait.5s/30s/120s``），与 V1 的 ``wait.t1/t2/t3`` 只差一个后缀。
+退役工具如果把它们当同类删掉，线上所有失败任务的重试就永久失效，
+而 ``--phase purge`` 的退出码还是 0。所以这里既验证"V1 的被删"，
+也验证"V3 的一个不少"，后者才是回归的真正防线。
 """
 
 from __future__ import annotations
@@ -47,9 +53,19 @@ pytestmark = pytest.mark.skipif(
 
 EVENTS_EXCHANGE = "repopilot.events"
 DLX = "repopilot.events.dlx"
-RUN_QUEUE = "repopilot.run.ready"
-EVAL_QUEUE = "repopilot.evaluation.ready"
+# V3：执行队列与评测队列合并成一个主任务队列，投递键是 task.ready（不是事件名）
+RUN_QUEUE = "repopilot.tasks"
+TASK_ROUTING_KEY = "task.ready"
+EXPERIMENT_QUEUE = "repopilot.experiment.finished"
 DLQ = "repopilot.events.dlq"
+
+# V3 的 3 档延迟重试队列：**在用**，任何阶段都不许被删。
+# 与 V1 的 wait.t1/t2/t3 是两套命名，混淆的代价是重试永久失效。
+V3_WAIT_QUEUES = {
+    "repopilot.retry.wait.5s": ("retry.5s", 5_000),
+    "repopilot.retry.wait.30s": ("retry.30s", 30_000),
+    "repopilot.retry.wait.120s": ("retry.120s", 120_000),
+}
 
 # V1 待退役实体。**故意硬编码而不 import 工具模块**：
 # 工具的常量必须与 broker 上的真实名字一致，从工具自身 import 就成了自证。
@@ -141,26 +157,43 @@ def _delete_exchange(name: str) -> None:
             pass
 
 
-def _declare_two_layer_topology() -> None:
-    """声明 V2 保留下来的两层拓扑（业务交换机 + DLX/DLQ + 3 个业务队列）。"""
+def _declare_v3_topology() -> None:
+    """声明 V3 拓扑：业务交换机 + DLX/DLQ + 主任务队列 + 3 档 TTL 等待队列。
+
+    参数必须与 ``RabbitTopologyDeclarer`` 逐字一致（``x-message-ttl`` 是声明期参数，
+    写错一个数字就会 PRECONDITION_FAILED 并关掉整个 channel）。
+    这里刻意不 import Java 常量——那是另一种自证：
+    测试要独立说出"运维现场应该长什么样"。
+    """
     conn = _conn()
     try:
         channel = conn.channel()
         channel.exchange_declare(DLX, "topic", durable=True)
         channel.exchange_declare(EVENTS_EXCHANGE, "topic", durable=True)
         channel.queue_declare(DLQ, durable=True, arguments={"x-queue-type": "quorum"})
-        for key in ("run.ready", "run.finished", "evaluation.ready", "experiment.finished"):
+        for key in (TASK_ROUTING_KEY, "run.finished", "experiment.finished",
+                    "retry.5s", "retry.30s", "retry.120s"):
             channel.queue_bind(DLQ, DLX, key)
         biz_args = {"x-queue-type": "quorum", "x-dead-letter-exchange": DLX}
         bindings = {
-            RUN_QUEUE: ["run.ready", "run.finished"],
-            EVAL_QUEUE: ["evaluation.ready"],
-            "repopilot.experiment.finished": ["experiment.finished"],
+            RUN_QUEUE: [TASK_ROUTING_KEY],
+            EXPERIMENT_QUEUE: ["run.finished", "experiment.finished"],
         }
         for queue, keys in bindings.items():
             channel.queue_declare(queue, durable=True, arguments=biz_args)
             for key in keys:
                 channel.queue_bind(queue, EVENTS_EXCHANGE, key)
+        # 3 档 TTL 等待队列：死信目标是**业务交换机**（不是 DLX），
+        # 到期后按写死的 task.ready 回到主队列。指向 DLX 会让每次正常重试
+        # 都变成"死信"，DLQ 立刻被正常重试淹没。
+        for queue, (routing_key, ttl) in V3_WAIT_QUEUES.items():
+            channel.queue_declare(
+                queue, durable=True,
+                arguments={"x-queue-type": "quorum",
+                           "x-message-ttl": ttl,
+                           "x-dead-letter-exchange": EVENTS_EXCHANGE,
+                           "x-dead-letter-routing-key": TASK_ROUTING_KEY})
+            channel.queue_bind(queue, EVENTS_EXCHANGE, routing_key)
     finally:
         conn.close()
 
@@ -201,16 +234,20 @@ def _publish(exchange: str, routing_key: str, body: bytes) -> None:
         conn.close()
 
 
-def _envelope(event_id: str, event_type: str = "evaluation.ready") -> bytes:
+def _envelope(event_id: str, event_type: str = "run.ready") -> bytes:
+    """V3 信封：``run.ready`` + ``aggregateType=RUN`` + ``payload.runId``。
+
+    刻意保留 V1 时代的 ``eventType``（这是退役工具要读的唯一权威字段）。
+    """
     return json.dumps({
         "schemaVersion": 1,
         "eventId": event_id,
         "eventType": event_type,
         "aggregateId": "01M5BZZZZZZZZZZZZZZZZZZZZZ",
-        "aggregateType": "EVALUATION_JOB",
+        "aggregateType": "RUN",
         "occurredAt": "2026-10-20T02:00:00Z",
         "correlationId": "01M5BZZZZZZZZZZZZZZZZZZZ",
-        "payload": {"jobId": "01M5BZZZZZZZZZZZZZZZZZZZ"},
+        "payload": {"runId": "01M5BZZZZZZZZZZZZZZZZZZZ"},
     }).encode()
 
 
@@ -232,14 +269,14 @@ def _run_tool(*args: str, stdin_text: str | None = None) -> subprocess.Completed
 
 @pytest.fixture()
 def v1_broker():
-    """每个用例前：清场 → 声明两层拓扑 → 声明 V1 残留拓扑 → 排空业务队列。"""
+    """每个用例前：清场 → 声明 V3 拓扑 → 声明 V1 残留拓扑 → 排空业务队列。"""
     for queue in V1_WAIT_QUEUES + [V1_REPUBLISH_QUEUE]:
         _delete_queue(queue)
     for exchange in (V1_RETRY_EXCHANGE, V1_REPUBLISH_EXCHANGE, "repopilot.events.retry"):
         _delete_exchange(exchange)
-    _declare_two_layer_topology()
+    _declare_v3_topology()
     _declare_v1_topology()
-    for queue in (RUN_QUEUE, EVAL_QUEUE, DLQ):
+    for queue in (RUN_QUEUE, EXPERIMENT_QUEUE, DLQ, *V3_WAIT_QUEUES):
         _drain(queue)
     yield
     # 收尾：把 V1 残留清掉，避免污染后续用例与真实部署
@@ -247,7 +284,7 @@ def v1_broker():
         _delete_queue(queue)
     for exchange in (V1_RETRY_EXCHANGE, V1_REPUBLISH_EXCHANGE):
         _delete_exchange(exchange)
-    for queue in (RUN_QUEUE, EVAL_QUEUE, DLQ):
+    for queue in (RUN_QUEUE, EXPERIMENT_QUEUE, DLQ, *V3_WAIT_QUEUES):
         _drain(queue)
 
 
@@ -272,38 +309,66 @@ def test_report_lists_v1_entities_as_pending_retirement(v1_broker: None) -> None
 
 
 def test_drain_redelivers_by_event_type_and_acks(v1_broker: None) -> None:
-    """核心用例：残留消息按信封 eventType 回到正确的业务队列。
+    """核心用例：残留消息按信封 eventType 回到正确的队列，用的是**投递键**。
 
     走 republish 队列这条快路径（不经过 TTL 等待），
-    验证的是"取出 → 从 eventType 恢复 routing key → 投回业务交换机 → ACK"。
+    验证的是"取出 → 从 eventType 恢复投递键 → 投回业务交换机 → ACK"。
+
+    V3 的要害在最后一环：信封里写的是 ``run.ready``（事件名），
+    但投出去必须用 ``task.ready``（投递键）。原样把 ``run.ready`` 投出去会
+    匹配不到任何绑定、被 broker 退回——消息救回来了却一直失败。
     """
     event_id = "01M5RETIRE0000000000000001"
     _publish(V1_REPUBLISH_EXCHANGE, "retry.republish",
-             _envelope(event_id, "evaluation.ready"))
+             _envelope(event_id, "run.ready"))
     assert _depth(V1_REPUBLISH_QUEUE) == 1
 
     result = _run_tool("--phase", "drain", "--yes")
     assert result.returncode == 0, result.stderr
 
-    # 消息回到了 evaluation 队列，而不是 run 队列
-    assert _depth(EVAL_QUEUE) == 1, "应按 eventType=evaluation.ready 进评测队列"
-    assert _depth(RUN_QUEUE) == 0, "绝不能把评测消息投进执行队列"
+    # 消息回到了主任务队列
+    assert _depth(RUN_QUEUE) == 1, "应按 eventType=run.ready 映射到 task.ready 进主队列"
     assert _depth(V1_REPUBLISH_QUEUE) == 0, "drain 成功后源队列必须为空"
+    # 绝不能误落进 TTL 等待队列——那会让它白等 5 秒再回流，看起来"重试无故延迟"
+    for wait_queue in V3_WAIT_QUEUES:
+        assert _depth(wait_queue) == 0, f"重投不该落进 {wait_queue}"
 
-    # 逐字核对内容与标记头
+    # 逐字核对：投递键已改写、信封原样保留、留痕头存在
     conn = _conn()
     try:
         channel = conn.channel()
-        method, props, body = channel.basic_get(queue=EVAL_QUEUE, auto_ack=False)
+        method, props, body = channel.basic_get(queue=RUN_QUEUE, auto_ack=False)
         assert method is not None
+        assert method.routing_key == TASK_ROUTING_KEY, \
+            f"投递键必须是 {TASK_ROUTING_KEY}（事件名与投递键在 V3 起不同）"
         envelope = json.loads(body.decode())
         assert envelope["eventId"] == event_id
+        assert envelope["eventType"] == "run.ready", "信封必须逐字节保留（事件名不改写）"
         headers = props.headers or {}
         assert headers.get("x-retired-from-queue") == V1_REPUBLISH_QUEUE, \
             "必须留痕：这条消息是被退役工具救回来的"
         channel.basic_ack(method.delivery_tag)
     finally:
         conn.close()
+
+
+def test_drain_refuses_retired_event_type(v1_broker: None) -> None:
+    """``evaluation.ready`` 随评测 Job 模型在 V3 删除，无处投递 → 人工处置。
+
+    这条用例防的是"报错信息把人带偏"：只说"未知 eventType"会让人以为
+    消息损坏，然后反复重跑本工具（每次都停在同一条上）。
+    """
+    _publish(V1_REPUBLISH_EXCHANGE, "retry.republish",
+             _envelope("01M5RETIRE0000000000000009", "evaluation.ready"))
+
+    result = _run_tool("--phase", "drain", "--yes")
+    assert result.returncode == 1, "没有目标队列时必须失败退出"
+    assert "evaluation.ready" in result.stderr
+    assert "V3" in result.stderr, "报错要说清是功能删除，不是消息损坏"
+
+    # 消息被放回、没被删，也没被猜着投进任何一个队列
+    assert _depth(V1_REPUBLISH_QUEUE) == 1
+    assert _depth(RUN_QUEUE) == 0
 
 
 def test_drain_refuses_to_guess_when_event_type_missing(v1_broker: None) -> None:
@@ -343,7 +408,7 @@ def test_drain_handles_ttl_spillover_over_multiple_rounds(v1_broker: None) -> No
     result = _run_tool("--phase", "drain", "--yes")
     assert result.returncode == 0, result.stderr
 
-    assert _depth(RUN_QUEUE) == 1, "应按 eventType=run.ready 进执行队列"
+    assert _depth(RUN_QUEUE) == 1, "应按 eventType=run.ready 映射到 task.ready 进主队列"
     assert _depth(V1_REPUBLISH_QUEUE) == 0
     assert _depth("repopilot.retry.wait.t1") == 0
 
@@ -373,13 +438,13 @@ def test_verify_fails_while_queue_still_holds_messages(v1_broker: None) -> None:
 
 
 def test_verify_passes_after_drain_and_checks_kept_topology(v1_broker: None) -> None:
-    """排空后 verify 通过，并且顺带确认保留拓扑（业务队列 + DLX）都在。"""
+    """排空后 verify 通过，并且顺带确认保留拓扑（V3 队列 + DLX）都在。"""
     result = _run_tool("--phase", "verify")
     assert result.returncode == 0, result.stderr
     assert DLX in result.stdout
     assert EVENTS_EXCHANGE in result.stdout
-    for queue in (RUN_QUEUE, EVAL_QUEUE, DLQ):
-        assert queue in result.stdout
+    for queue in (RUN_QUEUE, EXPERIMENT_QUEUE, DLQ, *V3_WAIT_QUEUES):
+        assert queue in result.stdout, f"保留队列 {queue} 必须出现在报告里"
 
 
 # --------------------------------------------------------------------- purge
@@ -401,8 +466,13 @@ def test_purge_refuses_non_empty_queue(v1_broker: None) -> None:
     assert _exchange_exists(V1_RETRY_EXCHANGE), "交换机也不能先删"
 
 
-def test_purge_removes_v1_entities_but_keeps_two_layer_topology(v1_broker: None) -> None:
-    """排空后 purge 干净删除 V1 实体，V2 需要的实体一个都不能少。"""
+def test_purge_removes_v1_entities_but_keeps_v3_topology(v1_broker: None) -> None:
+    """排空后 purge 干净删除 V1 实体，V3 需要的实体一个都不能少。
+
+    **``repopilot.retry.wait.5s/30s/120s`` 是本用例最重要的断言对象**：
+    它们与 V1 的 ``wait.t1/t2/t3`` 只差一个后缀，被一起删掉的话
+    线上所有失败任务的重试会永久失效，而 purge 的退出码仍然是 0。
+    """
     result = _run_tool("--phase", "purge", "--yes")
     assert result.returncode == 0, result.stderr
 
@@ -414,7 +484,7 @@ def test_purge_removes_v1_entities_but_keeps_two_layer_topology(v1_broker: None)
     # 保留的实体必须还在——删错的代价比不删更大
     assert _exchange_exists(EVENTS_EXCHANGE)
     assert _exchange_exists(DLX)
-    for queue in (RUN_QUEUE, EVAL_QUEUE, DLQ):
+    for queue in (RUN_QUEUE, EXPERIMENT_QUEUE, DLQ, *V3_WAIT_QUEUES):
         assert _depth(queue) >= 0, f"保留队列 {queue} 不能被删"
 
 
@@ -462,12 +532,29 @@ def test_worker_source_has_no_v1_retry_topology_references() -> None:
 
 
 def test_java_topology_has_no_v1_retry_constants() -> None:
-    """Java 拓扑常量类里不能残留 V1 实体名。"""
+    """Java 拓扑常量类里不能残留 V1 实体名。
+
+    **V3 之后这条断言的边界变了**：V3 重新引入了 3 档 TTL 等待队列，
+    所以不能再靠"出现过 retry 这个词"来判红——那会把 ``RETRY_TIERS``、
+    ``retryRoutingKeys()`` 一起误伤（V3 初版就是这么红的）。
+    要守的是更具体的东西：V1 那套「重试交换机 + 再发布交换机 + 再发布队列
+    + t1/t2/t3」的**实体名**一个都不能回来。它们与 V3 的
+    ``repopilot.retry.wait.5s/30s/120s`` 是两套完全不同的拓扑，
+    混在一起会让运维搞不清该清理哪一组、也让"退役已完成"变成一句空话。
+    """
     source = JAVA_TOPOLOGY.read_text(encoding="utf-8")
     for forbidden in ("RETRY_EXCHANGE", "REPUBLISH_EXCHANGE", "REPUBLISH_QUEUE",
-                      "RK_REPUBLISH", "RETRY_BACKOFF_MILLIS", "retryQueueName",
-                      "retryRoutingKey", "isValidRetryTier"):
+                      "RK_REPUBLISH", "RETRY_BACKOFF_MILLIS",
+                      # V1 的实体名字面量：类名/方法名可以改，实体名必须钉死
+                      "repopilot.events.retry",
+                      "repopilot.retry.republish",
+                      "repopilot.retry.wait.t1"):
         assert forbidden not in source, f"RabbitTopology 不应再声明 {forbidden}"
-    # 保留下来的两层拓扑必须还在
+    # 业务交换机与 DLX 必须还在（V3 仍是这两个）
     assert "repopilot.events" in source
     assert "repopilot.events.dlx" in source
+    # V3 的延迟重试拓扑必须真的在：少一个档位就等于少一次重试机会，
+    # 而这种缺失在外表上只表现为"某些任务重试没发生"
+    for required in ("repopilot.tasks", "repopilot.retry.wait.5s",
+                     "repopilot.retry.wait.30s", "repopilot.retry.wait.120s"):
+        assert required in source, f"V3 拓扑缺少 {required}"

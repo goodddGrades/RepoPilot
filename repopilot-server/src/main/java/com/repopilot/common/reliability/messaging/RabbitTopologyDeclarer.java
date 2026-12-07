@@ -141,22 +141,29 @@ public class RabbitTopologyDeclarer {
                 }
             }
 
-            // 6) 退避不在 broker 侧做（V2）
+            // 6) 3 档延迟重试队列（V3）
             //
-            // V1 曾在这里声明 3 个「带 x-message-ttl 的等待队列」+ 重试交换机 +
-            // 再发布交换机 + 再发布队列，靠 TTL 到期死信来实现指数退避。
-            // V2 全部删除，理由写在 RabbitTopology 的类注释里，核心是两条：
-            //   * 任务的重试权威在数据库 next_retry_at，broker 里再放一套 TTL 时钟
-            //     会让「下次什么时候重试」有两个互相独立的答案；
-            //   * 消息只是唤醒信号，丢了只是慢一个扫描周期
-            //     （WorkService.maintain() 会重新发 *_ready），不值得为它维护四层拓扑。
+            // 每个队列三个参数缺一不可：
+            //   x-message-ttl              —— 这一档等多久；
+            //   x-dead-letter-exchange     —— 到期后回到业务交换机（不是 DLX！）；
+            //   x-dead-letter-routing-key  —— 到期后改写为 task.ready，命中主队列。
             //
-            // **队列与交换机不会被自动删除**：broker 上 V1 留下的
-            // repopilot.events.retry.v2 / .republish 与 3 个 retry.wait.tN 队列
-            // 会继续存在。它们的消费者已不再订阅、也没有生产者，
-            // 是纯粹的静态残留。清理动作走运维手册（见 deploy/ 下的回滚 runbook），
-            // 不在这里做「启动时自动删队列」——自动删除会连带丢掉队列里
-            // 尚未处理的历史消息，把一个可逆的清理变成不可逆的数据丢失。
+            // 这三条就是"零转发"的全部实现：消息到期由 broker 自己送回主队列，
+            // 没有 republish 交换机、没有再发布队列、也不需要消费者改键重投。
+            //
+            // 注意 x-dead-letter-exchange 必须指向**业务交换机**而不是 DLX：
+            // 指向 DLX 会让每一次正常重试都变成"死信"，DLQ 立刻被正常重试淹没。
+            for (RabbitTopology.RetryTier tier : RabbitTopology.RETRY_TIERS) {
+                Map<String, Object> waitArgs = Map.of(
+                        "x-queue-type", "quorum",
+                        "x-message-ttl", tier.ttlMillis(),
+                        "x-dead-letter-exchange", RabbitTopology.EVENTS_EXCHANGE,
+                        "x-dead-letter-routing-key", RabbitTopology.RK_TASK_READY);
+                declareBusinessQueue(channel, tier.queue(), waitArgs, declared);
+                channel.queueBind(tier.queue(), RabbitTopology.EVENTS_EXCHANGE, tier.routingKey());
+                declared.add("bind " + tier.queue() + " <- " + RabbitTopology.EVENTS_EXCHANGE
+                        + " [" + tier.routingKey() + "]");
+            }
         } catch (Exception ex) {
             throw new IllegalStateException("声明 RabbitMQ 拓扑失败: " + describe(ex), ex);
         }
@@ -213,7 +220,25 @@ public class RabbitTopologyDeclarer {
         } catch (RuntimeException first) {
             throw first;
         }
-        declared.add("queue " + queue + " (durable,quorum,dlx->" + RabbitTopology.DLX_EXCHANGE + ")");
+        // 描述文本从**实际参数**拼出来，不是写死的字符串：
+        // 3 个 TTL 队列的死信目标是业务交换机（TTL 到期回流主队列），
+        // 而任务队列的死信目标是 DLX。写死一句 "dlx->DLX" 会让日志与测试
+        // 都以为 TTL 队列也在往死信队列里倒正常重试的消息。
+        StringBuilder label = new StringBuilder("queue ").append(queue)
+                .append(" (durable,quorum");
+        Object ttl = expectedArgs.get("x-message-ttl");
+        if (ttl != null) {
+            label.append(",ttl=").append(ttl);
+        }
+        Object dlx = expectedArgs.get("x-dead-letter-exchange");
+        if (dlx != null) {
+            label.append(",dlx->").append(dlx);
+        }
+        Object dlrk = expectedArgs.get("x-dead-letter-routing-key");
+        if (dlrk != null) {
+            label.append(",dlrk->").append(dlrk);
+        }
+        declared.add(label.append(')').toString());
     }
 
     /**
@@ -279,18 +304,18 @@ public class RabbitTopologyDeclarer {
     /**
      * 队列 → 该队列关心的 routing key 列表。
      *
-     * <p>用 {@code run.ready} 与 {@code run.finished} 两个<b>精确</b>键而不是
-     * {@code run.*}：topic 的 {@code *} 只匹配<b>一个</b>词，
-     * 加 {@code run.#} 又会把未来的 {@code run.something.else} 一起吞进来。
-     * 精确键让"新事件类型默认不消费"成为默认行为——新增事件时必须
-     * 有意识地决定谁消费它，而不是被通配符静默吸走。
+     * <p>主任务队列绑 {@code task.ready}（投递键，不是事件名）：
+     * Outbox 直发的 {@code run.ready} 事件经
+     * {@link RabbitTopology#routingKeyFor(String)} 映射成这个键，
+     * 3 个 TTL 队列到期后的死信回流也改写为这个键。
+     * 只用<b>精确</b>键而不是 {@code task.*}：topic 的 {@code *} 只匹配一个词，
+     * 而 {@code task.#} 会把将来所有 {@code task.something} 一起吞进来。
      */
     private Map<String, List<String>> queueBindings() {
         Map<String, List<String>> bindings = new LinkedHashMap<>();
-        bindings.put(RabbitTopology.RUN_QUEUE,
-                List.of(RabbitTopology.RK_RUN_READY, RabbitTopology.RK_RUN_FINISHED));
+        bindings.put(RabbitTopology.RUN_QUEUE, List.of(RabbitTopology.RK_TASK_READY));
         bindings.put(RabbitTopology.EXPERIMENT_QUEUE,
-                List.of(RabbitTopology.RK_EXPERIMENT_FINISHED));
+                List.of(RabbitTopology.RK_EXPERIMENT_FINISHED, RabbitTopology.RK_RUN_FINISHED));
         return bindings;
     }
 }

@@ -88,14 +88,16 @@ public class RunStore {
         return runMapper.promotePending(now);
     }
 
-    /** 单个 Run 的 PENDING → QUEUED：按 ID 抢占发现"只是还没推进"时先推进再抢。 */
+    /**
+     * 单个 Run 的 PENDING → QUEUED：按 ID 抢占发现"只是还没推进"时先推进再抢。
+     */
     public int promotePendingById(String runId, Instant now) {
         return runMapper.promotePendingById(runId, now);
     }
 
-    public int promoteRetries(Instant now) {
-        return runMapper.promoteRetries(now, now);
-    }
+    // V3 删掉了 promoteRetries：可重试失败现在直接把 Run 写回 QUEUED 并带上
+    // 保护时限 next_retry_at，领取侧按该时限过滤，不再需要"到点后改状态"这一步。
+    // 少一个后台动作，就少一处"两个线程同时推进同一行"的窗口。
 
     /**
      * 创建 Attempt 并占用 Run。

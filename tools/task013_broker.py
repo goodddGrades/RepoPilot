@@ -44,6 +44,23 @@ REPUBLISH_QUEUE = "repopilot.retry.republish"
 WAIT_QUEUES = ["repopilot.retry.wait.t1", "repopilot.retry.wait.t2",
                "repopilot.retry.wait.t3"]
 
+# ---- V3 拓扑：`declare-topology` 只声明这一套 ----
+#
+# 一题一任务之后执行队列与评测队列合并成 ``repopilot.tasks``，
+# 而且投递键是 ``task.ready``（不是事件名 ``run.ready``）。
+# 两个名字必须分开的原因见 ``RabbitTopology.RK_TASK_READY``：
+# TTL 等待队列的 ``x-dead-letter-routing-key`` 只能写死一个字符串。
+TASK_QUEUE = "repopilot.tasks"
+TASK_ROUTING_KEY = "task.ready"
+EXPERIMENT_QUEUE = "repopilot.experiment.finished"
+# 队列名 → (投递键, x-message-ttl 毫秒)。TTL 必须与 RabbitTopology.RETRY_TIERS 一致，
+# 否则 Java 侧启动时会因为 inequivalent arg 'x-message-ttl' 把队列删掉重建。
+RETRY_WAIT_QUEUES = {
+    "repopilot.retry.wait.5s": ("retry.5s", 5_000),
+    "repopilot.retry.wait.30s": ("retry.30s", 30_000),
+    "repopilot.retry.wait.120s": ("retry.120s", 120_000),
+}
+
 # ⚠️  以下 V1 重试拓扑常量只服务于**历史演示脚本** tools/demo-task-013.sh。
 #
 # `declare-topology` 已经不再声明它们（V2 只声明两层拓扑）；
@@ -239,17 +256,24 @@ def cmd_bindings_of(args: list[str]) -> int:
 
 
 def cmd_declare_topology(_: list[str]) -> int:
-    """按 V2 的两层拓扑声明全部实体（幂等）。
+    """按 V3 拓扑声明全部实体（幂等）。
 
     与 Java 侧 RabbitTopologyDeclarer 同一套参数。
     参数不一致时先删除再重建——x-dead-letter-exchange 是声明期参数，
     queue_declare 无法事后修改，参数冲突会 PRECONDITION_FAILED 并关掉 channel。
 
-    **V2 只声明业务交换机 + DLX/DLQ + 3 个业务队列**：重试交换机、
-    再发布交换机、3 个 TTL 等待队列与再发布队列全部退役
-    （退避改由数据库 next_retry_at 表达）。
-    残留实体的清理走 ``tools/retire_retry_topology.py``，
-    **不在这里顺手删**——自动删除会连带丢掉队列里尚未处理的历史消息。
+    **V3 声明业务交换机 + DLX/DLQ + 主任务队列 + 留档队列 + 3 档 TTL 等待队列。**
+    一题一任务之后执行队列与评测队列合并成 ``repopilot.tasks``，
+    投递键是 ``task.ready``（不是事件名 ``run.ready``）：TTL 等待队列到期时
+    ``x-dead-letter-routing-key`` 只能写死一个字符串，主队列若按事件名绑定，
+    3 个档位就得为每种事件类型各绑一次键。
+    V1 的残留实体（重试交换机 / 再发布交换机 / wait.t1~t3 / 再发布队列）
+    走 ``tools/retire_retry_topology.py`` 清理，**不在这里顺手删**——
+    自动删除会连带丢掉队列里尚未处理的历史消息。
+
+    死信队列绑的 6 个键里包含 ``retry.5s/30s/120s``：AMQP 的 reject 路径
+    无法改写死信 routing key，死信必然沿用原 key 到达 DLX，
+    漏绑的后果是死信被 DLX 收到却匹配不到队列、被 broker 直接丢弃。
     """
     conn = connect()
     try:
@@ -257,23 +281,33 @@ def cmd_declare_topology(_: list[str]) -> int:
         _declare(channel, DLX, "topic")
         _declare(channel, EVENTS_EXCHANGE, "topic")
 
-        # 死信队列：只绑四个业务键
+        # 死信队列：必须覆盖全部业务投递键（含 3 个延迟档位）
         _declare_queue(channel, DLQ, {"x-queue-type": "quorum"})
-        for key in ("run.ready", "run.finished", "evaluation.ready",
-                    "experiment.finished"):
+        for key in (TASK_ROUTING_KEY, "run.finished", "experiment.finished",
+                    "retry.5s", "retry.30s", "retry.120s"):
             channel.queue_bind(queue=DLQ, exchange=DLX, routing_key=key)
 
         # 业务队列：配 DLX，让 basic_reject(requeue=false) 的消息有去处
         biz_args = {"x-queue-type": "quorum", "x-dead-letter-exchange": DLX}
-        _declare_queue(channel, RUN_QUEUE, biz_args)
-        _declare_queue(channel, EVAL_QUEUE, biz_args)
-        _declare_queue(channel, "repopilot.experiment.finished", biz_args)
-        for key in ("run.ready", "run.finished"):
-            channel.queue_bind(queue=RUN_QUEUE, exchange=EVENTS_EXCHANGE, routing_key=key)
-        channel.queue_bind(queue=EVAL_QUEUE, exchange=EVENTS_EXCHANGE,
-                           routing_key="evaluation.ready")
-        channel.queue_bind(queue="repopilot.experiment.finished",
-                           exchange=EVENTS_EXCHANGE, routing_key="experiment.finished")
+        _declare_queue(channel, TASK_QUEUE, biz_args)
+        _declare_queue(channel, EXPERIMENT_QUEUE, biz_args)
+        channel.queue_bind(queue=TASK_QUEUE, exchange=EVENTS_EXCHANGE,
+                           routing_key=TASK_ROUTING_KEY)
+        for key in ("run.finished", "experiment.finished"):
+            channel.queue_bind(queue=EXPERIMENT_QUEUE,
+                               exchange=EVENTS_EXCHANGE, routing_key=key)
+
+        # 3 档 TTL 等待队列：死信目标是**业务交换机**（不是 DLX），
+        # 到期后按写死的 task.ready 回到主队列。
+        for name, (routing_key, ttl) in RETRY_WAIT_QUEUES.items():
+            _declare_queue(channel, name, {
+                "x-queue-type": "quorum",
+                "x-message-ttl": ttl,
+                "x-dead-letter-exchange": EVENTS_EXCHANGE,
+                "x-dead-letter-routing-key": TASK_ROUTING_KEY,
+            })
+            channel.queue_bind(queue=name, exchange=EVENTS_EXCHANGE,
+                               routing_key=routing_key)
 
         out("ok")
     finally:

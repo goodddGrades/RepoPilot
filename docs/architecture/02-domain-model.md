@@ -6,18 +6,17 @@
 flowchart TD
   D["DatasetVersion"] --> C["DatasetCase"]
   X["Experiment"] --> T["ExperimentTarget"]
-  X --> B["EvaluationBatch"]
   T --> R["EvaluationRun"]
   C --> R
   R --> A["RunAttempt"]
   R --> E["TraceEvent / Artifact"]
-  P["PlanVersion / Item"] --> B
-  B --> BR["EvaluationBatchRun（批次固定 Run 集合）"]
-  R --> BR
-  BR --> J["EvaluationJob"]
-  J --> JA["JobAttempt"]
-  J --> V["EvaluationResult"]
+  P["PlanVersion / Item"] -.冻结快照.-> R
+  R --> V["EvaluationResult（run × planItem × evalRound）"]
 ```
+
+V1/V2 图里那三层（`EvaluationBatch` → `EvaluationBatchRun` → `EvaluationJob` → `JobAttempt`）
+在 V10 迁移里整块删除。评测不再是"另一拨 Worker 抢的另一类任务"，
+而是 Run 封口后**同一个 Worker 当场做完**的一段工作，结论直接挂在 Run 上。
 
 ## 核心定义
 
@@ -27,49 +26,53 @@ flowchart TD
 - Experiment 固定数据集与方案版本，以及 1~N 个 Target。发布版本可被归档但仍可读取，历史实验继续使用快照。
 - Run 是一次逻辑观察单位，身份为 `(experiment_target_id, dataset_case_id, repeat_index)`。repeat_index 从 1 开始，不是重试次数。
 - RunAttempt 是一次基础设施执行尝试。失败重试增加 Attempt，不增加实验重复样本。成功执行后锁定 accepted_attempt_id，后续算子只读取这个 Attempt 的数据。
-- EvaluationBatch 是一次评测批次的身份：固定 `(experiment, planVersion, Run 选择范围)`，可基于历史 Run 重新评测。Run 选择范围在建批次时解析成 `evaluation_batch_runs` 的确定行集合，之后只读；`selection_json` 只保留"当初的选择依据与排除原因"。同一 Run 允许出现在多个批次，历史批次与其结果不可覆盖。
-- EvaluationJob 对应批次内一个 Run×PlanItem，且该 Run 必须已登记在本批次；EvaluationJobAttempt 保存算子尝试；EvaluationResult 每 Job 一份最终结论。结果版本由所属批次承载，**不额外引入 `result.version` 自增列**，避免出现两套版本真相。
+- Run 在封口时**冻结** `evaluation_plan_version_id`。这一轮用哪些算子由这个快照决定，事后改实验配置不会让历史结论无法解释。
+- EvaluationResult 是一份算子结论，定位键是 `(run_id, evaluation_plan_item_id, eval_round)`。`eval_round` 首次为 1，每次重评 `+1`。**没有 `result.version` 自增列**——轮次就是版本，两套版本真相是排查噩梦。
+- 结论刻意**不带 `experiment_id`**：Run 已经唯一属于一个实验，多存一列只会多一个可能写错且看不出来的地方。
 
 ## 数据库与服务层约束分工
 
+**V8 起整库没有物理外键**（47 条被逐条 DROP），所以下表的"数据库"一列几乎没有外键可写。
+引用完整性改由「前缀/唯一索引 + 服务层同事务校验 + 集成测试」三件套保证；
+`SchemaDictionaryIT.noPhysicalForeignKeyShouldRemain` 反向盯着"一条都别回来"。
+
 | 规则 | 数据库 | 服务层 |
 | --- | --- | --- |
-| ID、父记录存在、版本号/slot 唯一 | 主外键、UNIQUE | 输入格式校验 |
-| repeat_index≥1、score∈[0,1]、计数非负 | CHECK | 明确业务错误码 |
-| Run 的 Target 与 Experiment 一致 | 复合外键 | 创建时也校验 |
-| Run 的 Case 属于实验数据集版本 | 普通外键不足以表达 | 在同一事务校验，禁止跨数据集引用 |
-| 在线 Target 必须有已发布 AgentVersion | agent_version_id 可空 | ONLINE 模式强制校验 |
+| ID、版本号/slot 唯一 | UNIQUE / 主键 | 输入格式校验 |
+| repeat_index≥1、score∈[0,1]、计数非负、`eval_round >= 1` | CHECK | 明确业务错误码 |
+| Run 的 Target 与 Experiment 一致 | Target 上有 `experiment_id` 前缀索引 | 创建时在同一事务校验 |
+| Run 的 Case 属于实验数据集版本 | `(dataset_version_id, case_key)` 唯一索引 | 在同一事务校验，禁止跨数据集引用 |
+| 在线 Target 必须有已发布 AgentVersion | agent_version_id 可空 | ONLINE 模式强制校验；离线 Run 为 NULL |
 | 发布版本内容不可修改 | 不用触发器实现业务版本管理 | 更新时锁父版本，校验状态；所有子项写入走同一规则 |
-| Trace/Job 的 Attempt 属于当前 Run/Job | 复合外键 | 校验当前租约与状态 |
-| Job 的算子项必须属于该批次的方案版本 | 复合外键：`(batch_id, plan_version_id)` 指向批次、`(plan_version_id, item_id)` 指向方案项 | 创建时校验方案版本已发布 |
-| 批次固定了哪些 Run | `evaluation_batch_runs` 主键 `(batch_id, run_id)`，且 Job 的 `(batch_id, run_id)` 指向它 | 建批次时解析选择条件并同事务写入，之后拒绝增删 |
-| 批次与 Run 属于同一 Experiment | 关联表的 `experiment_id` 快照列同时参与两条复合外键 | 创建前再校验并以明确错误码返回 |
-| 父批次与子批次同实验 | 复合外键 `(parent_batch_id, experiment_id)` | 同上 |
-| 同一 Run 在同一批次同一算子项只能有一个 Job | UNIQUE `(batch_id, run_id, plan_item_id)` | 返回资源冲突，不静默复用 |
-| 重复 API/回调与内容冲突 | 唯一键、摘要字段 | 同键同摘要复用；同键异摘要返回 409 |
+| Attempt 属于当前 Run | `run_attempts(run_id, attempt_no)` 唯一 | 校验当前租约、代次与状态 |
+| 结论的算子项属于本轮方案版本 | `(evaluation_plan_version_id, evaluation_plan_item_id)` 前缀索引 | 落库前校验方案版本已发布且属于该 Run 的快照 |
+| 同一轮同一算子项只能有一份结论 | UNIQUE `(run_id, evaluation_plan_item_id, eval_round)` | 返回资源冲突，不静默覆盖 |
+| 父记录存在 | 无外键 | 写入前查询；`DeadlockRetry` 兜住并发下的瞬时不一致 |
+| 重复 API/回调与内容冲突 | 唯一键、`completion_hash` 摘要字段 | 同键同摘要复用；同键异摘要返回 409 |
 
 Java 是唯一业务写入入口。发布时与编辑时都锁定同一个版本行，避免“先检查草稿、随后并发发布”的竞态。归档只改生命周期状态，不改版本内容。
 
-## 评测批次与重评
+## 评测轮次与重评
 
-评测与 Agent 执行是两个可独立重放的过程。**重新评测不得重新执行 Agent**：Agent 已产生的 Run、accepted Attempt 与封口 Trace 保持不变，只新增评测批次。
+评测与 Agent 执行是两个可独立重放的过程。**重新评测不得重新执行 Agent**：
+Agent 已产生的 Run、accepted Attempt 与封口 Trace 保持不变，只把 `eval_round` 加一。
 
-| 触发类型 | 创建时机 | Run 选择范围 |
-| --- | --- | --- |
-| INITIAL | 实验开始时由后端创建，默认批次 | 实验内全部槽位 |
-| REEVALUATION | 负责人升级 Judge / 规则算子或方案后主动重评 | 显式 runIds 或按 status/target/时间过滤，写入 selection_json |
-| MANUAL | 补评、返工或修复个别 Job | 显式 runIds |
+```
+第 1 轮   Run 封口 → 同一个 Worker 跑算子 → evaluation_results(eval_round=1)
+第 2 轮   重评：COMPLETED → EVALUATING，eval_round 1→2，实验重新打开
+          → Worker 领到 phase=EVALUATE_ONLY（不跑 Agent）→ evaluation_results(eval_round=2)
+          第 1 轮的结论一行都不动
+```
 
 规则：
 
-1. 批次固定一个**已发布** EvaluationPlanVersion；重评使用新版本时创建新批次，`parent_batch_id` 指向被重评批次（必须同实验），便于对比"同一批 Run 在两版算子下的结果"。
-2. `batch_no` 在实验内递增；历史批次只读，不修改其方案版本、Run 集合或已产生的 Job/Result。批次的 Run 集合落库为 `evaluation_batch_runs` 的确定行，不是查询时动态过滤。
-3. 同一 Run 在不同批次可以再次评测；同一批次内同一 Run×方案项最多一个 Job。Job 重试仍只增加 JobAttempt，不新建 Job。
-4. 批次状态不反向改变 Experiment.status。Experiment.status 只描述执行管道与初始批次；重评失败不应把历史实验改写成 PARTIAL_FAILED。每个批次有独立的 PENDING/RUNNING/COMPLETED/PARTIAL_FAILED/FAILED/CANCELLED，即使初始批次早已完成，新批次仍可 RUNNING 或 FAILED。
-5. 报告与对比的批次**默认值固定**：不传批次参数时返回初始批次；"最新评测"必须显式 `batchScope=LATEST`，其语义是**最新创建**的批次，包含 RUNNING/FAILED，不静默回退到上一个成功批次；指定批次用 `batchId`。响应回显实际使用的 batchId、batchScope 与 batchStatus，禁止"看起来是旧数据、实际是新结果"。
-6. 没有 Run 的批次不允许创建；`expected_job_count` 在创建 Job 前冻结，用于判断批次是否完整。
-7. 在线与离线共用同一批次、Job、Attempt、Result 链路；离线 Run 只是缺少 RunAttempt，不另建评测表。
-8. **每个实验最多一个 INITIAL 批次**，由 `evaluation_batches.initial_experiment_id` 生成列上的唯一键在数据库层保证：并发创建两个初始批次时，后到者拿到重复键错误，而不是靠先查后插。重评与补评一律使用 `REEVALUATION` 或 `MANUAL`。
+1. 重评可以选择新的**已发布** EvaluationPlanVersion。Run 上的 `evaluation_plan_version_id` 随之更新为本轮版本——它描述的是"这一轮用的哪版算子"，而不是"历史上用过哪些"。历史轮次用哪版算子由 `evaluation_results.evaluation_plan_version_id` 自己记着。
+2. 轮次在实验内递增（`eval_round + 1`），由**一条 UPDATE** 同时完成"状态回 EVALUATING / 清 `finished_at` / 轮次加一"，不是三次独立写入。
+3. 重评开轮时实验必须从 `COMPLETED`/`PARTIAL_FAILED` 重新打开为 `RUNNING`（`reopenForReevaluation`）：领取侧按实验状态过滤，实验不打开，整轮 Run 无人可领。
+4. 重评失败**收 `COMPLETED`**，不把 Run 打成 FAILED：Agent 那次是成功的，只是这一轮打分没跑出来。把 Run 打成 FAILED 会让历史轮次的成绩一起失真。
+5. 报告默认展示**最新轮**，可以显式切回旧轮；响应回显实际使用的 `evalRound`，禁止"看起来是旧数据、实际是新结果"。不传参数时返回的轮次由服务端明确决定并回显，客户端不做猜测。
+6. 在线与离线共用同一条链路：离线 Run 只是没有 RunAttempt、`sealed_at` 非空，Worker 领到后走 `phase=EVALUATE_ONLY`。
+7. 人工结论只在**同轮次**覆盖自动结论：换一轮重评不会把上一轮的人工判定带过来，也不会让上一轮的人工判定失效。
 
 ## 在线与离线
 
@@ -98,7 +101,7 @@ V1 不允许游离 Run：每个 EvaluationRun 必须有 `dataset_case_id`。历�
 
 Run.status 表示执行和评测管道的技术状态。task_outcome 表示任务结果，默认 UNKNOWN；由可信 Runner 的明确任务检查或方案声明的 task_outcome 来源算子决定，不使用 HTTP 200、文字流畅程度或“所有可用算子通过”自动推断成功。
 
-Job.status=COMPLETED + Result.verdict=FAIL 是有效质量失败，不是技术错误。人工判断以独立 annotation_records 追加保存，报告可以选择“机器原始值”或“已审核标注覆盖视图”，不覆盖自动结果。
+结论 verdict=FAIL 是有效质量失败，不是技术错误。人工判断以独立 annotation_records 追加保存，报告可以选择“机器原始值”或“已审核标注覆盖视图”，不覆盖自动结果。
 
 ## V1 可复现性边界
 

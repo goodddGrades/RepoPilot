@@ -2,19 +2,44 @@
 
 ## 输入冻结
 
-Run必须封口，Agent/数据集/方案/算子版本均可追溯。Java生成固定评测输入及inputHash；事件通过受限API读取，选acceptedAttempt，禁止把失败重试Trace合并成一次成功调用。同一批次内每个Run×方案项只创建一个Job，重试追加JobAttempt，不覆盖最终Result。
+Run必须封口，Agent/数据集/方案/算子版本均可追溯。Java生成固定评测输入及inputHash；事件通过受限API读取，选acceptedAttempt，禁止把失败重试Trace合并成一次成功调用。同一轮内每个Run×方案项只产出一份结论（UNIQUE `(run_id, evaluation_plan_item_id, eval_round)`），基础设施重试只追加 RunAttempt，不覆盖已有结论。
 
-## 批次与重评
+## 轮次与重评
 
-Job 永远属于一个 EvaluationBatch，不能游离存在。`INITIAL` 批次在实验启动时创建；升级 Judge、规则算子或方案版本后重评，必须新建批次（`REEVALUATION`，`parentBatchId` 指向原批次），而不是复用旧 Job 或复活终态。批次固定一个已发布 PlanVersion，Job 的 `(planVersionId, planItemId)` 与批次的 `(batchId, planVersionId)` 由复合外键共同约束。
+**结论不挂在"批次"或"Job"上，而是挂在 Run 上**：定位键是
+`(run_id, evaluation_plan_item_id, eval_round)`。V1/V2 的
+`evaluation_batches` / `evaluation_batch_runs` / `evaluation_jobs` /
+`evaluation_job_attempts` 四张表在 V10 迁移里整块删除。
 
-批次同时固定**参与本次评测的 Run 集合**：创建批次时把 `runIds` 或过滤条件解析成具体行写入 `evaluation_batch_runs`，Job 的 `(batchId, runId)` 必须指向该表。因此"第二次只重评 20 条失败样本"是一个只含 20 行的批次，而不是一个每次查询都重新过滤的视图。批次与 Run 必须属于同一 Experiment：登记表的 `experimentId` 快照列同时参与两条复合外键，跨实验组合在数据库层无法写入，服务层只负责给出可读错误码。
+一题一任务之后不存在"执行完再排队等评测"这个阶段：Worker 领到一条 Run，
+跑完 Agent 就地跑算子，然后**一次** `complete` 把输出、Trace、
+规则/单测得分与 Judge 结论一起交回，后端在同一事务里落库并聚合。
 
-重评的输入是**已存在的 Run 与其 accepted Attempt / 封口 Trace**：不重新执行 Agent，不新增 RunAttempt，不修改原 Run 的输出与 taskOutcome。新批次产生新的 Job、JobAttempt 与 Result；旧批次的结果保持只读。这样"同一个 Agent 产物、两版 Judge"的差异可以直接对比，也能解释每条分数由哪版算子产生。
+**重评不是新建批次，而是在原 Run 上开新一轮**：
 
-批次是结果版本的载体：不设 `result.version` 自增列，避免"批次版本"与"结果版本"两套真相。查询某 Run 的历史评分时按批次列出，不覆盖。报告接口不传批次参数时固定返回初始批次，"最新评测"必须显式请求；否则同一个 URL 会在重评后返回不同结论。
+| | V1/V2 | V3 |
+| --- | --- | --- |
+| 载体 | 新建 `EvaluationBatch` + 一批 Job | 同一批 Run 的 `eval_round + 1` |
+| 范围 | `evaluation_batch_runs` 登记行 | 请求里的 `runIds` 直接落到 Run 行上 |
+| 方案版本 | 批次固定一个 PlanVersion | Run 的 `evaluation_plan_version_id` 更新为本轮版本，历史轮次各自记着自己那版 |
+| 对比 | 批次对批次 | 轮次对轮次 |
 
-V1按executionOrder串行推进同一Run的算子，不做通用依赖DAG；不同Run并行。前一个Job终态才可领取下一个，技术失败不自动跳过后续取证算子。取消则按状态机结束全部Job。算子不得读取前一个算子的非声明输出，避免隐藏依赖。
+重评的输入是**已存在的 Run 与其 accepted Attempt / 封口 Trace**：不重新执行
+Agent，不新增 RunAttempt，不修改原 Run 的输出与 taskOutcome，Worker 领到的
+`phase` 是 `EVALUATE_ONLY`。上一轮的结论一行都不动，于是
+"同一个 Agent 产物、两版 Judge"的差异可以直接对比，也能解释每条分数由哪版算子产生。
+
+**轮次就是结果版本**：不设 `result.version` 自增列。
+报告接口不传参数时由服务端明确决定返回哪一轮并回显 `evalRound`，
+客户端不做猜测——否则同一个 URL 会在重评后返回不同结论。
+
+**重评开轮必须同时把实验重新打开**（`reopenForReevaluation`）：
+领取侧按实验状态过滤，实验停在 COMPLETED 时新轮次的 Run 会被整批过滤掉，
+表现是"接口返回 202、库里状态正确、Worker 永远领不到"。
+
+V1按executionOrder串行推进同一Run的算子，不做通用依赖DAG；不同Run并行。
+前一个算子终态才可领取下一个，技术失败不自动跳过后续取证算子。
+取消则按状态机结束全部算子。算子不得读取前一个算子的非声明输出，避免隐藏依赖。
 
 ## 最小算子集合
 

@@ -33,7 +33,7 @@
 
 | 后端                           | Worker                      | 前端       | 质量                      |
 | :--------------------------- | :-------------------------- | :------- | :---------------------- |
-| 28 张表 · 9 个模块 · 67 个 REST 端点 | 6 种评测算子 · Mock / CLI Runner | 13 个业务页面 | 661 个测试 · CI 5 个 job 全绿 |
+| 23 张表 · 9 个模块 · 70 个 REST 端点 | 6 种评测算子 · Mock / CLI Runner | 13 个业务页面 | 680 个测试 · CI 5 个 job 全绿 |
 
 ---
 
@@ -71,7 +71,7 @@ RepoPilot 把这件事做成一条流水线：
 | **在线评测**      | Worker 领取任务执行 Agent（Mock / CLI），执行完自动进入评测                                  |
 | **离线评测**      | 导入规范化 JSONL，逐行校验、幂等恢复、缺失槽位单列——**只允许数据入口不同，其余链路完全共用**                       |
 | **评测引擎**      | 规则算子、代码测试、LLM Judge 可插拔；`required` / `optional` 语义分明                       |
-| **评测批次与历史重评** | 批次快照方案版本；重评新建批次，**历史结果只增不改**                                               |
+| **按轮次重评**    | 方案版本在提交时冻结；结论以 `(Run, 方案项, 轮次)` 为键，重评只重新打分、不重跑 Agent，**历史轮次只增不改**，报告可切回旧轮 |
 | **人工标注与失败归因** | `PENDING → CLAIMED → SUBMITTED → REVIEWED / RETURNED` 工作流，人工结论独立存储，不覆盖自动结论 |
 | **版本回归**      | 同实验内两个 Target 按 `(caseId, repeatIndex)` 配对，输出回归/改善/稳定/单侧缺失/技术失败            |
 | **发布门禁**      | 规则随方案版本冻结，结论 `FAIL / INCONCLUSIVE / PASS`，并列出违规 Run 与已满足规则                 |
@@ -101,7 +101,7 @@ flowchart LR
         Eval["Evaluator<br/>规则 · Judge · 测试命令"]
     end
 
-    MySQL[("MySQL 8<br/>28 张表")]
+    MySQL[("MySQL 8<br/>23 张表")]
     Redis[("Redis 7<br/>令牌桶")]
     MQ[("RabbitMQ<br/>通知加速")]
     MinIO[("MinIO<br/>Artifact")]
@@ -123,7 +123,7 @@ flowchart LR
 
 **三个刻意的取舍**
 
-- **模块化单体，不上微服务。** 9 个模块按 `com.repopilot.modules.*` 分包，只能经由 application 层协作，禁止跨模块读别人的表。当前规模下单进程的事务边界比服务边界更有价值——回归对比要 join、门禁要聚合、批次要一致，拆开只会把一致性变成分布式问题。
+- **模块化单体，不上微服务。** 9 个模块按 `com.repopilot.modules.*` 分包，只能经由 application 层协作，禁止跨模块读别人的表。当前规模下单进程的事务边界比服务边界更有价值——回归对比要 join、门禁要聚合、一题的执行与评测要在同一事务里收口，拆开只会把一致性变成分布式问题。
 - **Java 做状态机和一致性，Python 做执行与评测。** Agent 生态在 Python，而领取/租约/幂等/封口这些"不能错"的部分留在强类型、可穷举测试的一侧。两侧只通过 `docs/contracts/` 里的 OpenAPI 与 JSON Schema 通信。
 - **MySQL 作为唯一事实来源，MQ 只是加速器。** 消息丢了不影响正确性：轮询扫描能兜住遗漏。这样 MQ 故障时系统变慢，但不会变错。
 
@@ -145,16 +145,17 @@ flowchart LR
 flowchart TD
     A["提交实验<br/>固定数据集版本 + 方案版本快照"] --> B["展开 Run 槽位<br/>样本 × Target × repeatCount"]
     B --> C{"接入方式"}
-    C -->|在线| D["Worker 领取 → 执行 Agent → 上报轨迹"]
+    C -->|在线| D["Worker 领到 Run<br/>跑 Agent + 采集轨迹"]
     C -->|离线| E["导入 JSONL → 逐行校验 → 落库"]
-    D --> F["封口<br/>只接受唯一有效的 Attempt"]
-    E --> F
-    F --> G["生成评测 Job<br/>每个 Run × 每个算子"]
-    G --> H["Worker 评测<br/>规则 / Judge / 测试命令"]
-    H --> I["算子结论<br/>PASS · FAIL · INDETERMINATE · NOT_APPLICABLE"]
-    I --> J["聚合 Run 与实验的技术状态"]
-    I --> K["配对回归<br/>按 用例 × 重复次数 对齐两个 Target"]
-    K --> L["发布门禁<br/>FAIL / INCONCLUSIVE / PASS"]
+    D --> F["当场按方案项评测<br/>规则 / 测试命令 / LLM Judge"]
+    E --> G["只跑方案项<br/>不重跑 Agent"]
+    F --> H["一次 complete 交回<br/>输出 + 轨迹清单 + 全部结论"]
+    G --> H
+    H --> I["同一事务落库<br/>封口 · 结论 · 触发聚合"]
+    I --> J["算子结论<br/>PASS · FAIL · INDETERMINATE · NOT_APPLICABLE"]
+    J --> K["聚合 Run 与实验的技术状态"]
+    J --> L["配对回归<br/>按 用例 × 重复次数 对齐两个 Target"]
+    L --> M["发布门禁<br/>FAIL / INCONCLUSIVE / PASS"]
 ```
 
 注意两个状态是**分开**的：`Experiment.status` 只说明"平台把该跑的跑完了"，  
@@ -170,11 +171,10 @@ stateDiagram-v2
     PENDING --> QUEUED: 在线 · 待执行
     PENDING --> EVALUATING: 离线 · 导入即评测
     QUEUED --> RUNNING: Worker 领取（带租约）
-    RUNNING --> EVALUATING: 封口成功
-    EVALUATING --> COMPLETED: 必需 Job 全部终态
-    RUNNING --> FAILED: 技术失败
+    RUNNING --> COMPLETED: 一次 complete 落库（封口 + 结论）
+    EVALUATING --> COMPLETED: 纯评测任务落库
+    RUNNING --> FAILED: 技术失败（含纯评测失败）
     RUNNING --> TIMED_OUT: 硬截止
-    EVALUATING --> FAILED: 必需算子失败
     PENDING --> CANCELLED
     QUEUED --> CANCELLED
     RUNNING --> CANCELLED
@@ -229,11 +229,11 @@ sequenceDiagram
     Note over W: 事务已提交，执行发生在锁外
     W->>A: POST /events（逐条 eventId + sequenceNo）
     A->>DB: 唯一约束去重后追加
-    W->>A: POST /complete（封口摘要）
+    W->>A: POST /complete（输出 + 轨迹清单 + 全部方案项结论）
     A->>DB: 校验 token 摘要 + 租约未过期 + active_attempt_id 匹配
     alt 校验通过
-        A->>DB: 写 completion_hash、封口、投递评测 Job
-        A-->>W: 200 已封口
+        A->>DB: 同一事务：写 completion_hash、封口、落结论、触发聚合
+        A-->>W: 200 已收口
     else 租约已被回收
         A-->>W: 409 STALE_ATTEMPT（迟到回调不复活旧 Attempt）
     end
@@ -274,6 +274,9 @@ REPEATABLE READ 下，对**尚不存在**的行加的是间隙锁，而 `event_i
 修法是**在同一事务内把 `markRunning` 前移**：原子性不变（要么全成功要么全回滚），  
 但热点行的锁持有时间从"整批插入"缩短到"一条 UPDATE"。
 
+> V3 合二为一之后，"批次行"整个不存在了——一题一任务，没有批次要更新。
+> 同一类问题最终是**删掉结构**解决的，而不是把锁缩短：删掉的复杂度不会再回来。
+
 | 指标（8 并发 × 60 Run × 40 事件）  | 修复前              | 修复后                            |
 | -------------------------- | ---------------- | ------------------------------ |
 | 事件上传 500 错误                | 每次必现             | **0**                          |
@@ -297,21 +300,63 @@ REPEATABLE READ 下，对**尚不存在**的行加的是间隙锁，而 `event_i
   V1 靠 `inbox(consumer_name, event_id)` 唯一键在消息入口挡重复；但"消息见过"只是
   "副作用没发生"的代理指标，而真正的副作用入口是抢占。挪过去之后，一张表、每条消息一次
   HTTP 往返、以及"登记失败就让唤醒变成待重试"的耦合都消失了。
-- 消费失败只在两种结局之间选：**可重试**（后端抖了）直接 ACK 并交给数据库退避
-  （`next_retry_at`，5s/30s/120s，重投由巡逻任务重新写事件）；**不可重试**（契约错误）
-  `basic_reject(requeue=False)` 进 DLQ。broker 侧不再有 TTL 等待队列，
-  因此不存在"消息在队列里睡着"这种状态。
+- 消费失败只在两种结局之间选：**可重试**（后端抖了）直接 ACK——退避不在消费者里做，
+  由 `/fail` 回执与巡逻接管（见 5.1）；**不可重试**（契约错误）
+  `basic_reject(requeue=False)` 进 DLQ。消费者永远不 `nack(requeue=true)`：
+  那会把消息立刻放回队首，形成"取出→失败→立刻取回"的热循环。
 - 消费成功 ≠ Agent 成功：长执行由数据库 Attempt 承接，不把 MQ 消息挂在未确认状态等模型返回。
 
-### 5.1 队列拓扑：两层，退避在数据库里
+### 5.1 队列拓扑：3 档原生 TTL 延迟重试 + 数据库兜底
 
-业务交换机（`repopilot.events`，topic）+ 每类事件一个业务队列，全部配 DLX 指向
-`repopilot.events.dlx`，死信进 `repopilot.events.dlq`。就这些。
+```
+发布者 ──► repopilot.events（topic）
+              │  task.ready ──────────────► repopilot.tasks（quorum）
+              │  run.finished ────────────► repopilot.experiment.finished
+              │  experiment.finished ─────► （同上，留档无消费者）
+              │
+              │  retry.5s / 30s / 120s
+              ├──► repopilot.retry.wait.5s    x-message-ttl=5s
+              ├──► repopilot.retry.wait.30s   x-message-ttl=30s
+              └──► repopilot.retry.wait.120s  x-message-ttl=120s
+                        │ TTL 到期 → dead-letter 回 repopilot.events
+                        │            routing key 改写为 task.ready
+                        └────────────► repopilot.tasks
+```
 
-退避**不靠 broker**，靠 `evaluation_runs.next_retry_at` / `evaluation_jobs.next_retry_at`：
-同一条记录到点了就由巡逻任务重新写一次 `*_ready` 事件，走与首次投递**完全相同**的路径。
-好处是"现在该不该重试"只有一个答案，且它在业务表里——查库就能看到，
-不会被"消息到底在哪个队列里睡着"这种问题困住。
+三个 TTL 队列的七个参数缺一不可：`x-queue-type=quorum`、`x-message-ttl`、
+`x-dead-letter-exchange=repopilot.events`（**业务交换机，不是 DLX**）、
+`x-dead-letter-routing-key=task.ready`。指错成 DLX 会让每一次正常重试都记成死信，
+DLQ 立刻被重试淹没；不设 dead-letter-routing-key 则消息到期后被 broker 丢弃。
+
+**为什么 3 个固定档位而不是每条消息各自 TTL**：AMQP 的 TTL 是**队列级**参数。
+把不同 TTL 的消息塞进一个队列，先到期的会被后到期的堵在后面（队头阻塞）。
+3 档让同一档里的消息等一样久，互不阻挡。
+
+**为什么不需要 RabbitMQ 延迟插件**：broker 自己的 TTL + 死信足够。
+实测（RabbitMQ 3.13.7 + quorum）TTL 到期回流后 `x-retry-tier` 头**被保留**，
+所以档位能在多次重试之间递增；`x-death` 记录每一跳，可作排障证据。
+
+**两条重试路径，时间线首尾相接**
+
+| 路径 | 触发 | 动作 | 覆盖的故障 |
+| --- | --- | --- | --- |
+| A · 正常 | Worker 报可重试错误 | `/fail` 写 `next_retry_at = 现在 + 档位 + 30s 保护余量`，回执带回 `retryTier` 与 `retryRoutingKey`；Worker 据此把一条新唤醒投进对应等待队列 | Agent 上游抖动、轨迹接口 5xx、Judge 限流 |
+| B · 兜底 | `RunMaintenanceScheduler` 巡逻 | 到点后由巡逻重新写一条 `run.ready`，与首次投递走完全相同的路径 | Worker 投递前崩溃、broker 丢包、整个 broker 挂过一段 |
+
+保护余量（默认 30s）不是保守，而是把两条路径**排开**：MQ 的 TTL 倒计时与服务端时钟
+不可能完全对齐，再多一次投递往返，若数据库把"可派发时间"直接设成档位时长，
+巡逻会在 TTL 即将到期的瞬间抢先补发一条——同一档里出现两条唤醒。
+虽不致命（claim 只有一个能赢），但"到底该谁负责"就没法回答了。
+
+**配置与拓扑必须一致，并且启动期校验。** `repopilot.worker.retry-tiers`
+与 `RabbitTopology.RETRY_TIERS` 是同一份事实的两半：前者算数据库的可派发时间，
+后者是队列的 `x-message-ttl`。两者不一致不会报错，只会让余量失效、巡逻抢跑，
+所以启动时直接硬失败（`WorkerProperties` 构造期校验档数与逐档时长）。
+
+**权威时间点仍然在数据库。** MQ 只是"提前叫醒"：查询 `evaluation_runs.next_retry_at`
+就能回答"这条任务下次什么时候会被重试"，不需要去猜消息躺在哪个队列里。
+这也是 MQ 丢包不会造成永久静默的原因。
+
 
 ### 6. 限流：Redis + Lua 原子令牌桶
 
@@ -342,7 +387,7 @@ REPEATABLE READ 下，对**尚不存在**的行加的是间隙锁，而 `event_i
 字段的唯一来源是一份字典 `docs/contracts/database-schema.json`：改字段先改字典，再生成实体；
 `tools/gen_java_from_dict.py --check` 在 CI 里逐字节比对实体与 Mapper，防止两边漂移。
 
-**没有物理外键**：业务表之间只有逻辑关联（`run_id`、`batch_id`、`experiment_id` 等字段 + 索引），
+**没有物理外键**：业务表之间只有逻辑关联（`run_id`、`plan_item_id`、`experiment_id` 等字段 + 索引），
 引用完整性由应用层在写入入口显式校验（父实体存在、状态允许、跨归属拒绝）。
 去掉外键不是为了省事——InnoDB 在插入子行时会先给被引用行加共享锁，
 高并发下这把锁会参与锁升级，是间歇性死锁的常见源头；
@@ -359,19 +404,20 @@ V8 迁移删掉了 V1~V7 建立的 47 条外键，**关联列上的索引全部�
 
 系统截图来自本机真实运行的完整链路（Mock Runner，输出带 `mock=true` 标记，不是真实模型效果）。
 
-| 实验列表 | 实验详情：批次与 Run |
+| 实验列表 | 实验详情：Run 与评测 |
 | ---- | ------------ |
 | 实验列表 | 实验详情         |
 
-**实验详情**里能看到"历史重评"的样子：初始批次 24 Run / 96 Job，重评批次 6 Run / 30 Job，  
-再一个覆盖可评测 Run 的批次 21 Run / 105 Job——三个批次的方案版本各不相同，历史结果原样保留。
+**实验详情**里能看到"按轮次重评"的样子：首轮 24 个 Run 各自带结论，重评只针对选中的 Run  
+重新打分（`eval_round` +1，不重跑 Agent），历史轮次原样保留；报告默认看最新轮，也可以切回旧轮。
 
 ### Run 执行证据：轨迹回放
 
 ![Run 轨迹](docs/assets/screenshots/03-run-trace.png)
 
 **Run 详情**把"执行"和"评测"放在同一页：顶部是运行元信息（结果、封口时间、Trace 事件数）与轨迹完整性，  
-中间是执行尝试（Worker、租约、硬截止）和可展开的轨迹时间线，底部是按批次分组的评测任务。
+中间是执行尝试（Worker、租约、硬截止）和可展开的轨迹时间线，底部是**评测结论**——按方案项的明细表，
+展开可看 Judge 的审计字段与 evidence；某一轮没产出结论就明确写"没有结论"，不补 0、不补 PASS。
 
 ### 人工标注与失败归因
 
@@ -410,7 +456,7 @@ set -a && source ../.env && set +a          # 注入 MYSQL_* / RABBITMQ_* / REDI
 REPOPILOT_WORKER_TOKEN=local-demo-token ./mvnw spring-boot:run
 ```
 
-首次启动由 Flyway 建 28 张表；健康检查 <http://127.0.0.1:8080/api/health>（真实探测 MySQL / RabbitMQ / Flyway）。
+首次启动由 Flyway 建 23 张表；健康检查 <http://127.0.0.1:8080/api/health>（真实探测 MySQL / RabbitMQ / Flyway）。
 
 > `REPOPILOT_WORKER_TOKEN` 必须显式设置。留空时 `/internal/v1` 全部 401，Worker 领不到任务——  
 > 这是刻意的默认拒绝，不是缺陷。
@@ -456,10 +502,10 @@ BASE=http://127.0.0.1:8080/api/v1 WORKER_TOKEN=local-demo-token bash tools/demo-
 | 脚本                 | 打通的链路                                              |
 | ------------------ | -------------------------------------------------- |
 | `demo-task-003.sh` | Agent / 数据集 / 算子 / 方案版本的创建、发布、归档与 JSONL 导入         |
-| `demo-task-004.sh` | 实验提交 → Run 槽位 → Worker 领取（租约）→ 事件上报 → 封口 → 待评测 Job |
+| `demo-task-004.sh` | 实验提交 → Run 槽位 → Worker 领取（租约）→ 事件上报 → 一次 complete 收口 |
 | `demo-task-005.sh` | 离线导入：逐行回执、幂等恢复、缺失槽位                                |
 | `demo-task-006.sh` | Trace 查询与回放：签名游标分页、Attempt 隔离、证据跳转                 |
-| `demo-task-007.sh` | 评测闭环：领取 → 提交结论 → 状态机收口 → 重评新建批次                    |
+| `demo-task-007.sh` | 评测闭环：领到 Run → 当场出结论 → 收口 → 重评开新一轮（只重新打分）        |
 
 ---
 
@@ -472,7 +518,7 @@ RepoPilot/
 │       ├── java/com/repopilot/
 │       │   ├── common/               # 状态机、幂等、租约、Outbox/Inbox、限流、游标、存储
 │       │   └── modules/              # 9 个业务模块，只能经 application 层协作
-│       └── resources/db/migration/   # Flyway V1~V7，28 张表
+│       └── resources/db/migration/   # Flyway V1~V10，V3 重构后 24 张表
 ├── repopilot-worker/                 # Python · FastAPI：执行 Agent、跑评测算子
 │   ├── app/runner/                   # Mock / CLI Agent Runner
 │   ├── app/evaluator/                # 规则、轨迹、测试命令、LLM Judge
@@ -501,7 +547,7 @@ RepoPilot/
 | 后端集成测试（真实 MySQL / RabbitMQ / Redis） | `./mvnw verify`                     | **266 通过 / 0 失败 / 0 跳过**    |
 | Worker（含真实 Redis / RabbitMQ）        | `pytest -q`                         | **281 passed / 4 skipped**  |
 | 前端类型检查 + 构建                         | `npm run type-check` · `vite build` | **通过**                      |
-| 设计一致性自检                             | `python tools/verify_design.py`     | **PASS · 1295 项检查 / 28 张表** |
+| 设计一致性自检                             | `python tools/verify_design.py`     | **PASS · 1083 项检查 / 23 张表** |
 
 **CI 与本地数字完全一致**（114 / 266 / 281+4），说明本地跑的不是"只有本机能过"的路径。  
 集成测试不使用 H2，必须在真实 MySQL 上跑；`RateLimitIT` 在 CI 里是真实执行而非跳过。

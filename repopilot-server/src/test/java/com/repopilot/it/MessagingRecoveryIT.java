@@ -77,8 +77,9 @@ class MessagingRecoveryIT extends AbstractExecutionIT {
 
         assertThat(jdbc.queryForObject("SELECT status FROM run_attempts WHERE id = ?",
                 String.class, attemptId)).isEqualTo("FAILED");
+        // V3：回收后 Run 回到 QUEUED（不留在 RUNNING —— 已经没有 Attempt 在跑了）
         assertThat(jdbc.queryForObject("SELECT status FROM evaluation_runs WHERE id = ?",
-                String.class, runId)).isEqualTo("RUNNING");
+                String.class, runId)).isEqualTo("QUEUED");
 
         // Run 回到可重试时间后，新 Worker 能重新领到
         jdbc.update("UPDATE evaluation_runs SET next_retry_at = ? WHERE id = ?",

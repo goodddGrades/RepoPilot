@@ -187,11 +187,13 @@ class Settings(BaseSettings):
     rabbitmq_enabled: bool = Field(default=False, validation_alias="WORKER_RABBITMQ_ENABLED")
     # 队列名必须与 Java 侧 RabbitTopology 声明的一致。
     #
-    # V3 起只剩执行队列（run.ready / run.finished 共用它）：评测不再有独立唤醒链，
-    # 一题一任务，领到 Run 的 Worker 一路干到出结论。所以"订阅哪个队列"不再是
-    # "我是执行 Worker 还是评测 Worker"的身份标记。
+    # V3 起只有**一个**任务队列，投递键固定为 ``task.ready``：
+    #   * 评测不再有独立唤醒链（一题一任务，领到 Run 的 Worker 一路干到出结论），
+    #     所以"订阅哪个队列"不再是"我是执行 Worker 还是评测 Worker"的身份标记；
+    #   * 队列名也不再跟着事件类型走。3 档延迟重试的等待队列（retry.wait.*）
+    #     都在 TTL 到期后死信回同一个 ``task.ready``，队列数因此与事件类型解耦。
     rabbitmq_queue: str = Field(
-        default="repopilot.run.ready", validation_alias="WORKER_RABBITMQ_QUEUE")
+        default="repopilot.tasks", validation_alias="WORKER_RABBITMQ_QUEUE")
     rabbitmq_vhost: str = Field(default="/", validation_alias="WORKER_RABBITMQ_VHOST")
     # prefetch=1：未处理的消息留在 broker 而不是客户端，进程崩溃才能自动回队。
     # 调高它会让消息在客户端排队，断连时一起丢失——看起来"已投递"实际永不处理。

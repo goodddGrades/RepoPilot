@@ -60,6 +60,7 @@ from app.evaluator.base import (
     TraceRef,
 )
 from app.evaluator.trace import TraceReader
+from app.retry_publisher import RetryPublisher
 from app.runner.base import Runner, RunnerFailure, RunnerRequest
 from app.runner.mock import build_event_collector
 
@@ -84,12 +85,15 @@ class PollSummary:
 class WorkerPoller:
     def __init__(self, client: WorkerClient, runner: Runner | None, settings: Settings,
                  evaluators: dict[str, Evaluator] | None = None,
-                 trace_reader: TraceReader | None = None) -> None:
+                 trace_reader: TraceReader | None = None,
+                 retry_publisher: RetryPublisher | None = None) -> None:
         self.client = client
         self.runner = runner
         self.settings = settings
         self.evaluators = evaluators if evaluators is not None else {}
         self.trace_reader = trace_reader or TraceReader(client)
+        # 懒连接：不失败就永远不碰 broker，所以"没配 RabbitMQ"的部署照样能跑
+        self.retry_publisher = retry_publisher or RetryPublisher(settings)
 
     # ------------------------------------------------------------------ 单轮
 
@@ -515,13 +519,35 @@ class WorkerPoller:
 
     def _try_fail(self, task: dict[str, Any], code: str, message: str, *, retryable: bool) -> None:
         try:
-            self.client.fail(task["attemptId"], task["leaseToken"], error_code=code,
-                             error_message=message[:1024], retryable_hint=retryable)
+            result = self.client.fail(task["attemptId"], task["leaseToken"], error_code=code,
+                                      error_message=message[:1024], retryable_hint=retryable)
         except WorkerApiError as exc:
             if exc.is_stale:
                 log.warning("失败回执已过期（Attempt 被回收）: %s", task["attemptId"])
                 return
             raise
+        self._schedule_delayed_retry(task, result)
+
+    def _schedule_delayed_retry(self, task: dict[str, Any], result: dict[str, Any]) -> None:
+        """按后端回执把重试投进对应的 TTL 等待队列。
+
+        后端在同一个事务里已经写了 ``retry_not_before``——那是权威时间点。
+        这里投的消息只是**提前叫醒**，所以：
+
+        * 投递失败只记日志（见 :mod:`app.retry_publisher` 的说明），
+          否则"加速器坏了"会被误升级成"任务做不了"；
+        * 后端说重试却**没给投递键**时留一条警告——正确性不受影响
+          （巡逻会补投），但这说明两侧契约漂移了，必须有人看到。
+        """
+        if not result.get("retryScheduled"):
+            return
+        routing_key = result.get("retryRoutingKey")
+        if not routing_key:
+            log.warning("后端安排了重试但未给出投递键（attempt=%s），"
+                        "只能等巡逻补投，请检查两侧契约是否漂移", task.get("attemptId"))
+            return
+        tier = int(result.get("retryTier") or 0)
+        self.retry_publisher.publish(str(task.get("runId") or ""), str(routing_key), tier)
 
 
 def _to_evaluation_input(task: dict[str, Any], payload: dict[str, Any],
