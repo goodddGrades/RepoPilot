@@ -526,6 +526,12 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 Agent 只能读不能写，会稳定产出空补丁且退出码为 0。要让它自己跑测试自测，把
 `WORKER_RUNNER_CLI_ALLOWED_TOOLS` 显式设成 `Read,Write,Edit,Glob,Grep,Bash`。
 
+**codebuddy 装在哪个盘都行，但要连 `vendor` 一起搬**：单个 `codebuddy.exe` 约 185 MB，加上同目录的
+`vendor` 运行时合计约 **236 MB**。官方 `codebuddy.exe install` 会装到 `%LOCALAPPDATA%\codebuddy`
+（系统盘），而且会顺带拉起一个常驻 server——同机跑着 WorkBuddy 时因 49813 被占而直接失败。想放非系统盘
+就手动把 `codebuddy.exe` 和 `vendor/` **放进同一个目录**（`vendor` 是沙箱运行时依赖，分开就起不来），
+再把该目录加进 PATH；登录凭据存在 `~/.codebuddy`，与安装路径无关，搬目录不影响登录态。
+
 **codebuddy 必须先登录一次**：OAuth 只能在交互式 TUI 里完成（直接跑 `codebuddy`，选
 Chinese Site，浏览器授权），`-p` 非交互模式没有 TTY，也没有 `/login` 可用。未登录时 CLI
 的退出码是 **0**、错误只在 stderr，Worker 会明确报 `RUNNER_NOT_AUTHENTICATED`，而不是含糊地
