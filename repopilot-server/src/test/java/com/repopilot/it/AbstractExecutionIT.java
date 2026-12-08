@@ -298,6 +298,25 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
     }
 
     /**
+     * Worker 回拉输出制品（{@code WORKER_UPLOAD_ARTIFACT=true} 时的纯评测依赖）。
+     *
+     * <p>{@code runId} 传 null 表示"不带归属校验"，用来验证它的缺省行为。
+     */
+    protected ResponseEntity<byte[]> downloadWorkerArtifact(String artifactId, String runId) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(WORKER_TOKEN);
+        return downloadWorkerArtifact(artifactId, runId, headers);
+    }
+
+    protected ResponseEntity<byte[]> downloadWorkerArtifact(String artifactId, String runId,
+                                                            HttpHeaders headers) {
+        String path = "/internal/v1/artifacts/" + artifactId
+                + (runId == null || runId.isBlank() ? "" : "?runId=" + runId);
+        return restTemplate.exchange(path, HttpMethod.GET,
+                new HttpEntity<>(headers), byte[].class);
+    }
+
+    /**
      * 标准五个事件（与服务端注册表的必填字段一致）。
      *
      * <p>eventId 与 occurredAt 都由"Worker"生成并在重发时保持不变——服务端把它们都计入

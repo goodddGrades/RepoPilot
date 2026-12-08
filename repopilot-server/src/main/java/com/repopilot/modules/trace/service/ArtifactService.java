@@ -107,7 +107,30 @@ public class ArtifactService {
 
     /** 下载：V1 直接回字节流（本地存储无需签名 URL）。 */
     public ArtifactDtos.Download download(String id) {
+        return downloadOf(require(id));
+    }
+
+    /**
+     * Worker 侧回拉（{@code GET /internal/v1/artifacts/{id}}）。
+     *
+     * <p>存在的理由：{@code WORKER_UPLOAD_ARTIFACT=true} 时完成回调只带 {@code outputArtifactId}，
+     * 之后任何一次 {@code EVALUATE_ONLY}（离线首评、重评、换算子）都要把正文取回来重算——
+     * 代码修复题没有 {@code patch} 就无法评分。没有这个读取口，"上传大输出"与"可重评"互斥。
+     *
+     * <p>{@code runId} 可选但建议带上：对不上就按不存在处理，避免一个 worker 凭证
+     * 能读到任意 Run 的制品。这里返回 404 而不是 403——不泄露"这个 id 存在"。
+     */
+    public ArtifactDtos.Download downloadForWorker(String id, String runId) {
         Artifact artifact = require(id);
+        String expectedRun = blankToNull(runId);
+        if (expectedRun != null && !expectedRun.equals(artifact.getRunId())) {
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Artifact 不属于该 Run: " + id);
+        }
+        return downloadOf(artifact);
+    }
+
+    private ArtifactDtos.Download downloadOf(Artifact artifact) {
+        String id = artifact.getId();
         if (artifact.getStatus() != ArtifactStatus.READY) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Artifact 不可用: " + id);
         }

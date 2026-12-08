@@ -1,0 +1,7 @@
+{
+  "question": "cases/retry_state_machine 下的 leaseflow 是一个带租约的幂等任务状态机。线上出过一次很难查的事故：Worker A 领到任务后进程卡住，租约到期被 Worker B 接手；A 后来醒了，用它手里那个**已经过期**的令牌调 complete，结果把任务写成了 COMPLETED，B 花掉的时间和费用全白费，报告里还看不出异常。另外调用方发现 get() 返回的对象可以被直接改，改完状态机里就真的变了。请修复该目录下 src/leaseflow/machine.py：complete/fail 必须校验写入令牌就是当前租约（否则抛 StaleLeaseError 且不改变任何状态），get() 要返回副本而不是内部对象。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "hard",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["state-machine", "lease", "fencing-token", "concurrency"]
+}

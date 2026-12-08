@@ -344,3 +344,101 @@ def test_missing_routing_key_is_not_guessed(settings: Settings) -> None:
                                     "retryTier": 1})
 
     assert publisher.calls == []
+
+
+# --------------------------------------------------------- 纯评测：输出制品回拉
+
+
+def make_eval_only_task(*, output: Any, artifact_id: str | None) -> dict[str, Any]:
+    """构造一个纯评测任务（离线首评 / 重评）。
+
+    ``output`` 与 ``artifact_id`` 是互斥的两种来源：大输出模式（
+    ``WORKER_UPLOAD_ARTIFACT=true``）下回调只带 id，正文在对象存储里。
+    """
+    task = make_task()
+    # V3 只有 kind=RUN 一种任务；纯评测靠 ``phase`` 分流，不是靠任务类型。
+    task["input"] = {
+        "phase": "EVALUATE_ONLY",
+        "evalRound": 1,
+        "planItems": plan_items("output.non_empty"),
+        "runSnapshot": {
+            "runId": task["runId"],
+            "mode": "ONLINE",
+            "taskOutcome": "SUCCESS",
+            "output": output,
+            "outputArtifactId": artifact_id,
+            "usage": {},
+            "datasetCase": {"caseKey": "case-1", "input": {}},
+            "trace": {"sealed": True, "eventsUrl": "/internal/v1/runs/01/events",
+                      "eventCount": 0, "manifestSha256": manifest_sha256([])},
+        },
+    }
+    return task
+
+
+class ArtifactClient(FakeClient):
+    """记录回拉请求，并按需返回正文或抛错。"""
+
+    def __init__(self, task: dict[str, Any], payload: dict[str, Any] | None = None) -> None:
+        super().__init__(task)
+        self.payload = payload if payload is not None else {"answer": "x"}
+        self.downloads: list[tuple[str, str | None]] = []
+        self.download_error: Exception | None = None
+
+    def get(self, path: str) -> dict[str, Any]:
+        return {"items": [], "hasMore": False}
+
+    def download_output(self, artifact_id: str, run_id: str | None = None) -> dict[str, Any]:
+        self.downloads.append((artifact_id, run_id))
+        if self.download_error:
+            raise self.download_error
+        return self.payload
+
+
+def test_evaluate_only_pulls_output_artifact_when_inline_is_absent(
+        settings: Settings) -> None:
+    """大输出模式：快照里只有 ``outputArtifactId``，必须回拉正文才评得动。
+
+    不回拉的话，``output.non_empty`` 会把一份有效输出判成空——
+    代码修复题更糟：``patch`` 直接"消失"，正确的修复会被算成 0 分。
+    """
+    task = make_eval_only_task(output=None, artifact_id="01ARTIFACT00000000000000A")
+    client = ArtifactClient(task, {"answer": "完整输出"})
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings)
+
+    summary = poller.run_once()
+
+    assert summary.completed == 1
+    assert client.downloads == [("01ARTIFACT00000000000000A", task["runId"])]
+    evaluation = client.completes[0]["evaluations"][0]
+    assert evaluation["verdict"] == "PASS", "回拉之后才算得出 PASS"
+
+
+def test_evaluate_only_prefers_inline_output_and_skips_download(
+        settings: Settings) -> None:
+    """内联输出优先：回调里已经有正文时不该多跑一次下载。"""
+    task = make_eval_only_task(output={"answer": "x"}, artifact_id=None)
+    client = ArtifactClient(task)
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings)
+
+    summary = poller.run_once()
+
+    assert summary.completed == 1
+    assert client.downloads == [], "有内联输出就不该回拉"
+
+
+def test_evaluate_only_download_failure_is_technical_failure(
+        settings: Settings) -> None:
+    """回拉失败必须报技术失败，**不能**退化成"没有输出 → NOT_APPLICABLE"。"""
+    task = make_eval_only_task(output=None, artifact_id="01ARTIFACT00000000000000B")
+    client = ArtifactClient(task)
+    client.download_error = WorkerApiError(503, "SERVICE_UNAVAILABLE", "对象存储暂时不可用")
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings)
+
+    summary = poller.run_once()
+
+    assert summary.completed == 0
+    assert summary.failed == 1
+    failure = client.failures[0]
+    assert failure["error_code"] == "WORKER_API_ERROR"
+    assert failure["retryable_hint"] is True, "存储抖动是可以重试的"

@@ -1,0 +1,7 @@
+{
+  "question": "cases/query_expr 下的 queryexpr 提供一个 Q 表达式过滤器（AND/OR/NOT 组合）。它把「字段不存在 / 字段为 None / 类型不可比」当作未知（UNKNOWN），本意是对齐 SQL 三值逻辑。现在线上结果集明显偏大：~Q(tag=\"spam\") 会把**没有 tag 字段**的记录全部收进来；(Q(a=1)|Q(b=2)) & ~Q(c=3) 也会把根本没有 c 字段的记录判为命中。请修复该目录下 src/queryexpr/expr.py 的组合逻辑，让 UNKNOWN 在 AND/OR/NOT 下按三值逻辑传播（只有整棵树算出 True 才命中）。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "hard",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["expression-tree", "three-valued-logic", "null-handling"]
+}

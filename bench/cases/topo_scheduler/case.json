@@ -1,0 +1,7 @@
+{
+  "question": "cases/topo_scheduler 下的 toposort 把带依赖的任务排成分批执行计划。调度器主人抱怨两件事：一是「并行能力被吃掉了」——4 个互不依赖的任务被排成了 4 批，明明可以一批跑完；菱形依赖 a <- b,c <- d 也被排成了 4 批而不是 3 批。二是「环依赖查不动」——报错只说有环、涉及哪几个任务，却不给环路径，图一大就只能人工找。请修复该目录下 src/toposort/scheduler.py：让每批包含所有依赖已满足的任务，并让 CycleError 带上真实环路径（首尾同一节点，形如 (a, b, c, a)）。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "medium",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["dag", "topological-sort", "batching", "cycle-detection"]
+}

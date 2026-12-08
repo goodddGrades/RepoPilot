@@ -56,3 +56,42 @@ def test_invalid_log_level_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(Exception):
         Settings(_env_file=None)
+
+
+# --------------------------------------------------------- 代码修复样本的仓库配置
+
+
+def test_repo_options_default_to_repo_var_repos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认落在 `<仓库>/var/repos`：题库构建完就能跑，不用先配一堆环境变量。"""
+    for name in ("WORKER_REPO_CACHE_DIR", "WORKER_REPO_EXTRA_ROOTS",
+                 "WORKER_REPO_ALLOW_REMOTE"):
+        monkeypatch.delenv(name, raising=False)
+
+    options = Settings(_env_file=None).repo_options()
+
+    assert options.cache_dir.name == "repos"
+    assert options.cache_dir.parent.name == "var"
+    assert options.allow_remote is False, "默认不许联网 clone：断网环境否则会随机失败"
+    assert options.extra_roots == ()
+
+
+def test_repo_options_parse_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.setenv("WORKER_REPO_CACHE_DIR", str(tmp_path / "repos"))
+    monkeypatch.setenv("WORKER_REPO_EXTRA_ROOTS", f"{tmp_path / 'a'}, {tmp_path / 'b'} ")
+    monkeypatch.setenv("WORKER_REPO_ALLOW_REMOTE", "true")
+    monkeypatch.setenv("WORKER_REPO_GIT_TIMEOUT", "30")
+
+    options = Settings(_env_file=None).repo_options()
+
+    assert options.cache_dir == tmp_path / "repos"
+    # 逗号分隔、两侧空格被忽略；空项不产生"根目录"这种灾难性白名单
+    assert options.extra_roots == (tmp_path / "a", tmp_path / "b")
+    assert options.allow_remote is True
+    assert options.git_timeout == 30.0
+
+
+def test_blank_extra_roots_is_not_an_empty_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """空串不能被解析成 `Path('')`——那等于把当前目录加进白名单。"""
+    monkeypatch.setenv("WORKER_REPO_EXTRA_ROOTS", " , ,")
+
+    assert Settings(_env_file=None).repo_options().extra_roots == ()

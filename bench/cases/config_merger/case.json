@@ -1,0 +1,7 @@
+{
+  "question": "cases/config_merger 下的 cfgmerge 负责把「默认值 <- 环境配置 <- 命令行覆盖」三层合并起来。运维发现一个很怪的现象：一次进程里连着调两次 merge_defaults()，第二次拿到的默认值已经被第一次的调用方改过了（比如 db.pool.max 从 5 变成了 99、app.tags 多出一个元素），重启一次配置就变一次，查不出是谁改的。另外 features 用 list_policy=\"extend\" 合并时顺序反了——覆盖项排在默认项前面。请修复该目录下 src/cfgmerge/merge.py：合并结果必须与传入的 base（以及 DEFAULTS）完全隔离，extend 顺序保持默认项在前。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "hard",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["config", "deep-merge", "aliasing", "copy-semantics"]
+}

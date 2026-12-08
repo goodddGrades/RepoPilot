@@ -1,0 +1,7 @@
+{
+  "question": "cases/semver_range 下的 semverlite 是一个只做版本解析与比较的小库。线上反馈：预发布版本表现不对——1.0.0-rc.1 排序时和 1.0.0 分不出先后，1.2.3-beta 也被 >=1.2.3 判为命中。请修复该目录下 src/semverlite/version.py 的比较与范围判断逻辑，让预发布标签按 SemVer 2.0 的优先级规则参与排序。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "easy",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["semver", "ordering", "boundary"]
+}

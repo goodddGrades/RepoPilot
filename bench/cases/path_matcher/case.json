@@ -1,0 +1,7 @@
+{
+  "question": "cases/path_matcher 下的 pathmatch 是一个 gitignore 风格的路径匹配器，被用来决定「哪些文件要打包」。用户报了两类问题：一是 `**` 的递归匹配不生效——patterns 写 [\"**/*.py\"] 时根目录下的 setup.py 和一个子目录里更深层的 a/b/c.py 都没被匹配到；二是取反规则压不住前面的规则——[\"*.log\", \"!keep.log\"] 里 keep.log 仍然被判为匹配。请修复该目录下 src/pathmatch/matcher.py，让 `**` 能跨任意层、并让最后一条命中的规则决定结果。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "easy",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["glob", "recursive-wildcard", "negation"]
+}

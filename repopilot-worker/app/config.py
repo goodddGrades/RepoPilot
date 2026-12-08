@@ -106,12 +106,30 @@ class Settings(BaseSettings):
     # ---- 真实 Runner（TASK-008）----
     # 本机实际可用的 Coding Agent CLI 名称；未安装时声明 RUN:CLI 会在装配阶段失败。
     runner_cli: str = Field(default="claude", validation_alias="WORKER_RUNNER_CLI")
+    # CLI 形态。auto = 按可执行文件名推断（claude / codebuddy / codex）；
+    # 未知名字按 claude 的 print 模式尝试。显式指定时只接受已知形态，
+    # 拼错直接构造失败，不会静默退回默认值。
+    runner_cli_flavor: str = Field(default="auto", validation_alias="WORKER_RUNNER_CLI_FLAVOR")
     # CLI 允许使用的工具白名单；留空表示不额外限制（仍受 CLI 自身权限模式约束）。
     runner_cli_allowed_tools: str = Field(
         default="", validation_alias="WORKER_RUNNER_CLI_ALLOWED_TOOLS")
     runner_cli_max_turns: int = Field(default=8, validation_alias="WORKER_RUNNER_CLI_MAX_TURNS")
     # 每次 Attempt 的工作目录根；留空表示用系统临时目录，每次 Attempt 独立且用后删除。
     runner_workdir_root: str = Field(default="", validation_alias="WORKER_RUNNER_WORKDIR_ROOT")
+
+    # ---- 代码修复样本：本地仓库解析 ----
+    #
+    # 数据集里的 repoUrl 有两种形态：远程地址（https://…）与**命名本地仓库**
+    # （例如 repopilot-bench），后者相对 repo_cache_dir 解析。命名而不是绝对路径，
+    # 是为了让导出的 JSONL 可以跨机器复用——写死盘符的数据集换台机器就跑不了。
+    repo_cache_dir: str = Field(default="", validation_alias="WORKER_REPO_CACHE_DIR")
+    # 是否允许 clone 远程仓库。默认关闭：本地验证与 CI 都不该依赖外网，
+    # 而一个"必须联网才能评测"的 Worker 在断网环境下会表现为随机失败。
+    repo_allow_remote: bool = Field(default=False, validation_alias="WORKER_REPO_ALLOW_REMOTE")
+    # 额外的本地仓库根（逗号分隔）。默认只允许 repo_cache_dir 之内，
+    # 避免数据集里的一个路径就把 Worker 变成任意目录读取器。
+    repo_extra_roots: str = Field(default="", validation_alias="WORKER_REPO_EXTRA_ROOTS")
+    repo_git_timeout: float = Field(default=120.0, validation_alias="WORKER_REPO_GIT_TIMEOUT")
 
     # ---- Judge（TASK-008）----
     # Judge 用的 CLI。Judge 与被测 Agent 分开配置：这里只影响 EVAL:judge.rubric。
@@ -167,6 +185,27 @@ class Settings(BaseSettings):
     def capabilities(self) -> list[str]:
         """能力字符串列表；空串被忽略。"""
         return [item.strip() for item in self.capabilities_raw.split(",") if item.strip()]
+
+    def repo_options(self):
+        """本地仓库解析策略（见 :mod:`app.git_workspace`）。
+
+        默认值是"仓库根下的 ``var/repos``"，与 ``tools/bench/build_repo.py``
+        的构建位置一致：题库构建完就能直接跑，不用先配一堆环境变量。
+        """
+        from pathlib import Path
+
+        from app.git_workspace import RepoOptions
+
+        raw = (self.repo_cache_dir or "").strip()
+        cache_dir = (Path(raw).expanduser() if raw
+                     else Path(__file__).resolve().parents[2] / "var" / "repos")
+        extra = tuple(Path(item.strip()).expanduser()
+                      for item in (self.repo_extra_roots or "").split(",")
+                      if item.strip())
+        return RepoOptions(cache_dir=cache_dir,
+                           allow_remote=bool(self.repo_allow_remote),
+                           extra_roots=extra,
+                           git_timeout=float(self.repo_git_timeout))
 
     # ---- 基础设施登记项（V1 不建立连接，供后续任务使用）----
     mysql_host: str = Field(default="127.0.0.1", validation_alias="MYSQL_HOST")

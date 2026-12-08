@@ -558,6 +558,47 @@ paths:
         '409':
           $ref: '#/components/responses/StaleAttempt'
 
+  /internal/v1/artifacts/{id}:
+    get:
+      operationId: downloadArtifactAsWorker
+      summary: 回拉已上传的 Run 产物
+      description: |
+        `WORKER_UPLOAD_ARTIFACT=true` 时完成回调只带 `outputArtifactId`，正文留在对象存储里。
+
+        之后任何一次纯评测（`phase=EVALUATE_ONLY`：离线首评、重评、换算子）都要把正文取回来
+        才能算——代码修复题靠 `output.patch` 评分，取不到正文就只能误判成"Agent 没改代码"。
+        没有这个读取口，"上传大输出"与"能重评"是互斥的，只能二选一。
+
+        返回原始字节（不是 JSON 信封）：这是文件正文，包一层 base64 只会让 Worker 多解码一次。
+        `runId` 对不上按 404 处理（不泄露该 id 是否存在）。
+      security:
+        - WorkerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
+        - name: runId
+          in: query
+          required: false
+          description: 归属校验；给了就必须与该 Artifact 的 runId 一致
+          schema: { $ref: './openapi-common.yaml#/components/schemas/Ulid' }
+      responses:
+        '200':
+          description: 产物内容
+          headers:
+            X-Content-Sha256:
+              description: 与服务端登记的 sha256 一致；不一致时服务端 409 而非返回内容
+              schema: { type: string }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '404':
+          description: 不存在，或 `runId` 与该 Artifact 的归属不一致（`RESOURCE_NOT_FOUND`）
+          content:
+            application/json:
+              schema: { $ref: './openapi-common.yaml#/components/schemas/Error' }
+
 components:
   securitySchemes:
     WorkerBearer:

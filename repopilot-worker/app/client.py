@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -214,6 +215,48 @@ class WorkerClient:
             raise WorkerApiError(exc.code, envelope.get("code", "HTTP_ERROR"),
                                  envelope.get("message", raw[:200])) from exc
         return payload.get("data") or {}
+
+    def download_artifact(self, artifact_id: str, run_id: str | None = None) -> bytes:
+        """回拉已上传的输出制品（``GET /internal/v1/artifacts/{id}``）。
+
+        存在的理由：``WORKER_UPLOAD_ARTIFACT=true`` 时，完成回调只带 ``outputArtifactId``，
+        ``output`` 正文留在对象存储里。之后任何一次 ``EVALUATE_ONLY``（离线首评、重评、
+        换算子重算）都要拿这份正文才能算——尤其代码修复题，没有 ``patch`` 就无从评分。
+        没有这个读取口，"上传大输出"与"能重评"是互斥的，只能二选一。
+        """
+        query = f"?runId={urllib.parse.quote(run_id)}" if run_id else ""
+        request = urllib.request.Request(
+            self.base_url + f"/internal/v1/artifacts/{urllib.parse.quote(artifact_id)}{query}",
+            method="GET",
+            headers={"Accept": "*/*", "Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                envelope = json.loads(raw)
+            except json.JSONDecodeError:
+                envelope = {}
+            raise WorkerApiError(exc.code, envelope.get("code", "HTTP_ERROR"),
+                                 envelope.get("message", raw[:200])) from exc
+
+    def download_output(self, artifact_id: str, run_id: str | None = None) -> dict[str, Any]:
+        """回拉输出制品并解析成 JSON 对象。
+
+        内容不是 JSON 对象时抛 :class:`WorkerApiError`（200 + 稳定错误码）：
+        这是一条"制品坏了"的确定结论，不该让调用方按网络抖动去重试。
+        """
+        blob = self.download_artifact(artifact_id, run_id)
+        try:
+            parsed = json.loads(blob.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WorkerApiError(200, "ARTIFACT_NOT_JSON",
+                                 f"输出制品 {artifact_id} 不是合法 JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise WorkerApiError(200, "ARTIFACT_NOT_OBJECT",
+                                 f"输出制品 {artifact_id} 不是 JSON 对象")
+        return parsed
 
 
 def event_payload(event: Any) -> dict[str, Any]:

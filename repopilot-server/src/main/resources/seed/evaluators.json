@@ -102,14 +102,17 @@
       "key": "test.command",
       "version": 1,
       "displayName": "测试命令",
-      "description": "只运行可信测试白名单中的命令；超时属于技术错误，测试断言失败是 COMPLETED + FAIL。",
+      "description": "只运行可信测试白名单中的命令；超时属于技术错误，测试断言失败是 COMPLETED + FAIL。commandKey=pytest.repo 用于代码修复题：应用 output.patch → 还原 expected.testPaths → 合入 expected.testPatch → 跑 pytest（0=PASS，1/2=FAIL）。",
       "type": "TEST",
       "implementationRef": "builtin://evaluators/test.command",
       "inputSchema": {
         "type": "object",
         "required": ["commandKey"],
         "properties": {
-          "commandKey": {"type": "string", "description": "白名单中的命令标识，不接受任意 shell"},
+          "commandKey": {
+            "type": "string",
+            "description": "白名单中的命令标识，不接受任意 shell；代码修复题用 pytest.repo"
+          },
           "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600}
         }
       },

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -21,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from app import git_workspace
 from app.runner.base import RunnerFailure, RunnerRequest, RunnerTimeout
 from app.runner.cli_coding_agent import CliCodingAgentRunner
 
@@ -441,3 +443,222 @@ def test_unknown_cost_is_not_invented() -> None:
     assert result.usage is not None
     assert result.usage.get("costUsd") == pytest.approx(0.0021)
     assert result.usage.get("costUsd", 0) > 0
+
+# --------------------------------------------------------------- 代码修复模式
+
+
+_GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "RepoPilot Test",
+    "GIT_AUTHOR_EMAIL": "test@example.invalid",
+    "GIT_COMMITTER_NAME": "RepoPilot Test",
+    "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00 +0000",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00 +0000",
+}
+
+BUGGY_SOURCE = '''def add(left, right):
+    """返回两数之和。"""
+    return left - right
+'''
+
+FIXED_SOURCE = BUGGY_SOURCE.replace("left - right", "left + right")
+
+
+@pytest.fixture()
+def repo_root(tmp_path: Path) -> Path:
+    """一个只有一次提交的小仓库，用来验证"检出 → 改 → 采补丁"这条链路。"""
+    root = tmp_path / "repos" / "cli-runner-repo"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "core.py").write_bytes(BUGGY_SOURCE.encode("utf-8"))
+    for args in (["init", "--quiet", "--initial-branch=main", "."],
+                 ["add", "-A"],
+                 ["commit", "--quiet", "-m", "baseline"]):
+        completed = subprocess.run(["git", "-c", "core.autocrlf=false", *args],
+                                   cwd=str(root), capture_output=True, env=_GIT_ENV)
+        assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+    return root
+
+
+def _run_in_repo(root: Path, monkeypatch: pytest.MonkeyPatch, *, subpath: str | None = None,
+                 workdir_root: Path | None = None) -> Any:
+    """以代码修复模式跑一次桩 CLI，返回 ``(result, events)``。"""
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    case_input: dict[str, Any] = {
+        "question": "add() 返回错了，请修复。",
+        "repoUrl": "cli-runner-repo",
+        "baseCommit": head,
+    }
+    if subpath:
+        case_input["workdirSubpath"] = subpath
+
+    monkeypatch.setenv("STUB_MODE", "coder")
+    monkeypatch.setenv("STUB_EDIT_FILE", "pkg/core.py")
+    monkeypatch.setenv("STUB_EDIT_TEXT", FIXED_SOURCE)
+    emit, events = collect()
+    runner = make_runner(workdir_root=str(workdir_root or (root.parent / "workspaces")))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=root.parent)
+    result = runner.run(make_request(case_input), emit)
+    return result, events, head
+
+
+def test_repo_mode_collects_patch_and_records_commit(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """代码修复模式：输出里必须有可应用的 patch，而不是一段"我修好了"的文本。"""
+    result, events, head = _run_in_repo(repo_root, monkeypatch)
+
+    assert result.task_outcome == "SUCCESS"
+    output = result.output or {}
+    assert output["baseCommit"] == head, "必须记录真正检出的提交，而不是题面里抄来的"
+    assert output["changedFiles"] == ["pkg/core.py"]
+    assert "return left + right" in output["patch"]
+    assert output["patch"].startswith("diff --git"), "补丁必须是 unified diff"
+
+    started = [event for event in events if event.event_type == "RUN_STARTED"][0]
+    assert started.payload["baseCommit"] == head
+    assert started.payload["cliFlavor"], "CLI 形态要进轨迹，便于事后核对参数构造"
+
+
+def test_repo_mode_patch_applies_to_a_fresh_clone(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """采到的补丁能应用回干净副本——采和用两端共用 git_workspace，必须一致。"""
+    result, _, head = _run_in_repo(repo_root, monkeypatch)
+
+    fresh = tmp_path / "verify" / "clone"
+    git_workspace.prepare_repo(
+        git_workspace.RepoSpec(repo_url="cli-runner-repo", base_commit=head),
+        fresh, git_workspace.RepoOptions(cache_dir=repo_root.parent))
+    git_workspace.apply_patch(fresh, (result.output or {})["patch"])
+
+    assert (fresh / "pkg" / "core.py").read_text(encoding="utf-8") == FIXED_SOURCE
+    assert git_workspace.remove_tree(fresh)
+
+
+def test_repo_mode_new_file_appears_in_patch(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """新增文件也要进补丁：``git add -N`` 而不是 ``git add``，索引不被污染。"""
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    monkeypatch.setenv("STUB_MODE", "coder")
+    monkeypatch.setenv("STUB_EDIT_FILE", "pkg/helper.py")
+    monkeypatch.setenv("STUB_EDIT_TEXT", "def noop():\n    return None\n")
+    emit, events = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=repo_root.parent)
+
+    result = runner.run(make_request({"question": "加个 helper", "repoUrl": "cli-runner-repo",
+                                      "baseCommit": head}), emit)
+
+    assert "pkg/helper.py" in (result.output or {})["patch"]
+    assert "new file mode" in (result.output or {})["patch"]
+    # 工作区仍然被清干净：补丁在删除之前就采完了
+    workspace = [e for e in events if e.event_type == "RUN_STARTED"][0].payload["workingDirectory"]
+    assert not Path(workspace).exists()
+
+
+def test_repo_mode_hides_expected_from_the_agent(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """隐藏测试就在 ``expected`` 里，绝不能出现在交给 Agent 的提示里。
+
+    提示里一旦带上 ``testPatch``，Agent 就能照着隐藏用例写死返回值——
+    那样 PASS 说明不了任何事。
+    """
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    request = RunnerRequest(
+        run_id="01RUN0000000000000000TEST", attempt_id="01ATT0000000000000000TEST",
+        attempt_no=1, runner_type="CLI", agent_config={}, budget={},
+        case={"caseKey": "case-repo",
+              "input": {"question": "add() 返回错了", "repoUrl": "cli-runner-repo",
+                        "baseCommit": head, "workdirSubpath": "pkg"},
+              "expected": {"commandKey": "pytest.repo",
+                           "testPatch": "SECRET-HIDDEN-TEST-PATCH",
+                           "testPaths": ["tests"]}},
+        deadline_at=datetime.now(tz=timezone.utc) + timedelta(minutes=10))
+
+    from app.runner.cli_coding_agent import _build_prompt, _render_input
+
+    input_text = _render_input(request.case)
+    spec = git_workspace.parse_repo_spec(request.case["input"])
+    prompt = _build_prompt(request, input_text, None, spec)
+
+    assert "SECRET-HIDDEN-TEST-PATCH" not in prompt, "隐藏测试泄漏进提示词，题目就废了"
+    assert "pytest.repo" not in prompt
+    assert "add() 返回错了" in prompt, "题目本身必须交给 Agent"
+    assert f"基线提交: {head}" in prompt
+    assert "pkg/" in prompt, "限定改动范围要写进提示"
+    assert "不要修改或新增任何测试文件" in prompt
+
+    # 同一份 case 走完整链路：Agent 照常改代码，采补丁不受影响
+    monkeypatch.setenv("STUB_MODE", "coder")
+    monkeypatch.setenv("STUB_EDIT_FILE", "pkg/core.py")
+    monkeypatch.setenv("STUB_EDIT_TEXT", FIXED_SOURCE)
+    emit, _ = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=repo_root.parent)
+
+    result = runner.run(request, emit)
+    assert result.task_outcome == "SUCCESS"
+
+    # 题面只交 question：其余输入字段（如果有别的期望值）都不该漏进去
+    assert _render_input(request.case) == "add() 返回错了"
+
+
+def test_repo_mode_without_repo_options_is_non_retryable(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """样本要检出仓库，但 Runner 没配置仓库根：配置问题，重试也没用。"""
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    monkeypatch.setenv("STUB_MODE", "coder")
+    emit, _ = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = None
+
+    with pytest.raises(RunnerFailure) as excinfo:
+        runner.run(make_request({"question": "修", "repoUrl": "cli-runner-repo",
+                                 "baseCommit": head}), emit)
+
+    assert excinfo.value.error_code == "REPO_NOT_CONFIGURED"
+    assert excinfo.value.retryable is False
+
+
+def test_repo_mode_without_base_commit_is_rejected(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """有 repoUrl 没 baseCommit：不能"随便检出一个版本"，那样补丁不可复现。"""
+    monkeypatch.setenv("STUB_MODE", "coder")
+    emit, _ = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=repo_root.parent)
+
+    with pytest.raises(RunnerFailure) as excinfo:
+        runner.run(make_request({"question": "修", "repoUrl": "cli-runner-repo"}), emit)
+
+    assert excinfo.value.error_code == "REPO_BASE_COMMIT_MISSING"
+    assert excinfo.value.retryable is False
+
+
+def test_plain_qa_mode_output_has_no_patch_key() -> None:
+    """纯问答样本保持原样：多出来的 ``patch`` 会让下游误以为这是代码修复题。"""
+    emit, _ = collect()
+
+    result = run_stub(emit)
+
+    output = result.output or {}
+    assert "patch" not in output
+    assert "changedFiles" not in output
+    assert "baseCommit" not in output
+
+
+def test_codex_flavor_builds_exec_json_argv() -> None:
+    """codex 走 ``exec --json -``，不是 claude 的 print 模式。"""
+    from app.runner.cli_coding_agent import _build_argv, _resolve_flavor
+
+    argv = _build_argv(_resolve_flavor("codex", "auto"), "/usr/bin/codex", [],
+                       8, None, [])
+    assert argv == ["/usr/bin/codex", "exec", "--json", "-"]
+
+    claude = _build_argv(_resolve_flavor("claude", "auto"), "/usr/bin/claude", [],
+                         8, "Read,Write", [])
+    assert claude[1:5] == ["-p", "--output-format", "json", "--max-turns"]
+    assert "--allowedTools" in claude

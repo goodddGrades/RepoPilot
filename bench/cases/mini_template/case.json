@@ -1,0 +1,7 @@
+{
+  "question": "cases/mini_template 下的 minitpl 是一个极简模板引擎。用户反馈两个渲染错误：一是带逗号的字符串参数会被切断——{{ text|truncate(6, ', ') }} 报参数个数不对；replace('a, b', 'X') 也一样。二是没有转义写法——想在正文里输出一个字面的 {{ ，写 {{{{ 却原样输出了四个花括号。请修复该目录下 src/minitpl/template.py：切分过滤器和参数时要跳过引号（以及括号）内的分隔符，并让 {{{{ 渲染成 {{。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "medium",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["template", "parsing", "quoting", "escaping"]
+}

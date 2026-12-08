@@ -1,0 +1,7 @@
+{
+  "question": "cases/ttl_lru_cache 下的 ttlcache 是一个带 TTL 的 LRU 缓存。两个线上问题：一是「过期了还占着位置」——所有键都过期之后 len(cache) 仍然返回原来的条数，keys()/items() 也还会把过期的值吐出来，调用方据此判断缓存占用时完全是错的；二是「刚写过的键反而被先淘汰」——maxsize=2 时依次 set(a)、set(b)、set(a)、set(c)，结果 a 被淘汰了，而它明明是最新写入的。请修复该目录下 src/ttlcache/cache.py。只改这个模块，不要修改或新增测试文件。",
+  "difficulty": "medium",
+  "timeoutSeconds": 180,
+  "testPaths": ["tests"],
+  "tags": ["cache", "ttl", "lru", "lazy-expiry"]
+}

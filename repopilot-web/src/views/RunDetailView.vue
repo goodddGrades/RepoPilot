@@ -189,7 +189,87 @@ async function createReviewTask(): Promise<void> {
   }
 }
 
-const outputText = computed(() => stringifyJson(detail.value?.output) || '（无输出正文）')
+/**
+ * 代码修复题的"结论"是 diff，不是那段总结文本。
+ *
+ * 单独拎出来展示，而不是让它混在 output 的 JSON 里被挤成一行：
+ * 一行 JSON 里的 `\n` 转义既看不出改了哪个文件，也没法逐行读。
+ */
+const patchText = computed(() => {
+  const output = detail.value?.output
+  if (!output || typeof output !== 'object') {
+    return ''
+  }
+  const patch = (output as Record<string, unknown>).patch
+  return typeof patch === 'string' ? patch : ''
+})
+
+const patchBaseCommit = computed(() => {
+  const output = detail.value?.output
+  const value = output && typeof output === 'object'
+    ? (output as Record<string, unknown>).baseCommit
+    : undefined
+  return typeof value === 'string' ? value : ''
+})
+
+const patchRepo = computed(() => {
+  const output = detail.value?.output
+  const value = output && typeof output === 'object'
+    ? (output as Record<string, unknown>).repoUrl
+    : undefined
+  return typeof value === 'string' ? value : ''
+})
+
+const patchFiles = computed<string[]>(() => {
+  const output = detail.value?.output
+  const value = output && typeof output === 'object'
+    ? (output as Record<string, unknown>).changedFiles
+    : undefined
+  return Array.isArray(value) ? value.map((item) => String(item)) : []
+})
+
+/** 超过这个行数先折叠：一个补丁可能有上千行，全渲染会让页面卡住。 */
+const PATCH_PREVIEW_LINES = 400
+const patchExpanded = ref(false)
+
+const patchLines = computed(() => patchText.value.split('\n'))
+
+const visiblePatchLines = computed(() => {
+  if (patchExpanded.value || patchLines.value.length <= PATCH_PREVIEW_LINES) {
+    return patchLines.value
+  }
+  return patchLines.value.slice(0, PATCH_PREVIEW_LINES)
+})
+
+/** diff 行着色：只区分增删与文件头，不做语法高亮（那需要知道语言，猜错比不猜更糟）。 */
+function patchLineClass(line: string): string {
+  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git')) {
+    return 'patch-line--meta'
+  }
+  if (line.startsWith('@@')) {
+    return 'patch-line--hunk'
+  }
+  if (line.startsWith('+')) {
+    return 'patch-line--add'
+  }
+  if (line.startsWith('-')) {
+    return 'patch-line--del'
+  }
+  return ''
+}
+
+/**
+ * output 里的 patch 已经在上面的卡片里逐行展示，这里从 JSON 中摘掉，
+ * 避免同一份内容在页面上出现两次、而且第二次是转义过的。
+ */
+const outputText = computed(() => {
+  const output = detail.value?.output
+  if (output && typeof output === 'object' && patchText.value) {
+    const { patch: _patch, ...rest } = output as Record<string, unknown>
+    return stringifyJson(rest) || '（无输出正文）'
+  }
+  return stringifyJson(output) || '（无输出正文）'
+})
 const observationText = computed(() => stringifyJson(detail.value?.observationMetadata) || '（无）')
 
 const runMode = computed<RunMode>(() => (run.value?.mode as RunMode) ?? 'ONLINE')
@@ -500,6 +580,47 @@ const traceCoverage = computed(() => {
       </template>
     </el-card>
 
+    <el-card v-if="patchText" class="page__card" shadow="never">
+      <template #header>
+        <div class="card-header">
+          <span>代码补丁（Agent 相对基线提交的改动）</span>
+          <span class="muted">
+            {{ patchFiles.length }} 个文件 · {{ patchLines.length }} 行
+          </span>
+        </div>
+      </template>
+
+      <div class="patch-meta">
+        <span v-if="patchRepo" class="mono">{{ patchRepo }}</span>
+        <span v-if="patchBaseCommit" class="mono">@ {{ patchBaseCommit.slice(0, 12) }}</span>
+        <el-tag v-for="file in patchFiles" :key="file" size="small" type="info" effect="plain">
+          {{ file }}
+        </el-tag>
+      </div>
+
+      <div class="patch-block">
+        <div
+          v-for="(line, index) in visiblePatchLines"
+          :key="index"
+          class="patch-line"
+          :class="patchLineClass(line)"
+        >{{ line || ' ' }}</div>
+      </div>
+
+      <el-button
+        v-if="patchLines.length > PATCH_PREVIEW_LINES"
+        link
+        type="primary"
+        style="margin-top: 6px"
+        @click="patchExpanded = !patchExpanded"
+      >
+        {{ patchExpanded ? '收起' : `展开全部 ${patchLines.length} 行` }}
+      </el-button>
+      <div class="muted" style="margin-top: 6px">
+        还原与验收在 Worker 侧完成：应用补丁 → 还原测试目录（防作弊）→ 合入隐藏用例 → 跑 pytest。
+      </div>
+    </el-card>
+
     <el-card class="page__card" shadow="never">
       <template #header>
         <div class="card-header">
@@ -576,6 +697,57 @@ const traceCoverage = computed(() => {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+}
+
+/* 补丁元信息：仓库、基线提交、涉及文件——先回答"改的是哪、改了多少" */
+.patch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+/*
+ * diff 逐行渲染：白底等宽、行号不加（补丁里的 @@ 已经说明了位置）。
+ * 必须保留换行与缩进，否则 diff 的上下文行会失去意义。
+ */
+.patch-block {
+  max-height: 420px;
+  overflow: auto;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px solid var(--rp-border);
+  border-radius: 6px;
+  font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.patch-line {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* 增行绿、删行红：这是代码 diff 的行业惯例，与 A 股涨跌配色无关，不适用那条约定 */
+.patch-line--add {
+  background: #e7f8ec;
+  color: #126b32;
+}
+
+.patch-line--del {
+  background: #fdecec;
+  color: #a01a1a;
+}
+
+.patch-line--hunk {
+  color: #4a5568;
+  background: #eef2f7;
+}
+
+.patch-line--meta {
+  color: #1f4b99;
+  font-weight: 600;
 }
 
 @media (max-width: 960px) {

@@ -16,6 +16,7 @@ notjson           输出不是 JSON（验证协议错误处理）
 upstream-error    is_error 信封（验证上游错误可重试）
 hang              长时间挂起（验证超时）
 child             派生子进程后挂起（验证进程组清理）
+coder            在当前目录里改文件（验证代码修复模式与补丁采集）
 ===============  ==========================================================
 """
 
@@ -76,6 +77,25 @@ def main() -> int:
     if MODE == "empty":
         emit({"is_error": False, "result": "",
               "usage": {"input_tokens": 3, "output_tokens": 0}})
+        return 0
+
+    if MODE == "coder":
+        # 模拟一个 Coding Agent 的真实动作：在当前工作目录里改文件 / 建文件。
+        # 路径与内容都从环境变量来，避免把测试数据硬编码进桩脚本。
+        edited = os.environ.get("STUB_EDIT_FILE", "")
+        text = os.environ.get("STUB_EDIT_TEXT", "")
+        created = os.environ.get("STUB_NEW_FILE", "")
+        created_text = os.environ.get("STUB_NEW_TEXT", "")
+        if edited:
+            with open(edited, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+        if created:
+            os.makedirs(os.path.dirname(created) or ".", exist_ok=True)
+            with open(created, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(created_text)
+        emit({"is_error": False, "result": "已修复 add()：改为求和。",
+              "usage": {"input_tokens": 21, "output_tokens": 13},
+              "stubStdinLength": len(stdin_text)})
         return 0
 
     base = {

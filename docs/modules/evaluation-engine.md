@@ -54,6 +54,46 @@ V1按executionOrder串行推进同一Run的算子，不做通用依赖DAG；不�
 
 精确匹配规范在算子配置中固定：可选trim、统一换行，默认不忽略大小写、不删除数字或标点。评分统一0~1；非评分型可score=null。若需要把分值转PASS，阈值写config并发布固定；缺失不自动给0分。
 
+### 代码修复：`pytest.repo`
+
+代码修复题的"结论"是 diff，不是那段总结文本。`pytest.repo` 是这类样本的评分入口，
+输入来自两处：Agent 侧 `output.patch`，题库侧 `expected.testPaths` 与 `expected.testPatch`。
+
+执行顺序不能换，换一步就会得出"本该失败却通过"的结论：
+
+1. 在空目录里 `git clone --no-checkout` + `checkout --detach <baseCommit>`；
+2. `git apply` Agent 的补丁；
+3. **还原 `testPaths`**：`git checkout <base> -- <testPaths>` + `git clean -fdq -- <testPaths>`；
+4. `git apply` 隐藏测试补丁；
+5. 跑 `python -m pytest -q <testPaths>`。
+
+第 3 步是防作弊的核心：Agent 把断言改成 `assert True`、或塞一个 `conftest.py` 让全用例 skip，
+在自己那边当然能过。评测侧把测试目录整体还原，它改的就全部失效了。
+顺序反了同样致命——先还原再应用补丁会把修复一起还原掉；先合入隐藏测试再还原会把隐藏测试
+还原掉，于是"隐藏测试没跑"被当成"通过了"。
+
+退出码语义（对齐 pytest 官方）：
+
+| 退出码 | 含义 | 结论 |
+| --- | --- | --- |
+| 0 | 全部通过 | PASS（但必须 `passed > 0`，见下） |
+| 1 | 有用例失败 | FAIL（质量失败，Job 正常完成） |
+| 2 | 收集中断 / 语法错误 / Import 失败 | FAIL，**不进重试** |
+| 3 | pytest 内部错误 | 技术异常，可重试 |
+| 4 | 用法错误 | 技术异常，不可重试 |
+| 5 | 没收集到用例 | 技术异常（`testPaths` 多半写错了） |
+
+两条不显眼但必须守住的红线：
+
+* **"零执行的成功"不能判 PASS。** 退出码 0 却一条都没跑（全 skip / 未收集），
+  说明有人让测试"消失"了，而不是修好了。这种情况直接拒判。
+* **隐藏测试补丁合不进去是平台的问题。** 题库定义与基线不匹配，按技术故障抛出，
+  绝不能记成"这次修复失败"——那会让一份正确的修复背锅。
+
+补丁对不上基线（`git apply` 失败）则相反：这是 Agent 交的修复与基线不匹配，
+属于**质量失败**，判 FAIL。判成技术故障只会让它重试三次、白烧预算还拿不到结论。
+
+
 ## 输出
 
 {verdict,score,reason,evidence,result,generatedBy}。证据引用eventId、artifactId或样本字段路径，服务端校验引用归属。verdict=FAIL表示质量失败，不能因此让Job.status=FAILED。运行异常无最终Result，保留Attempt错误，耗尽后Job FAILED。

@@ -368,6 +368,38 @@ class ExecutionFlowIT extends AbstractExecutionIT {
     }
 
     @Test
+    @DisplayName("Worker 可回拉输出制品；跨 Run 与无凭证一律拒绝")
+    void workerShouldDownloadOutputArtifact() {
+        Scenario scenario = seedPublished(1);
+        String experimentId = createExperiment(scenario, 1, 1);
+        start(experimentId, "start-" + scenario.suffix());
+
+        JsonNode task = claim("it-worker-1", 1).get(0);
+        String attemptId = task.path("attemptId").asText();
+        String runId = task.path("runId").asText();
+        String token = task.path("leaseToken").asText();
+
+        // 大输出模式（WORKER_UPLOAD_ARTIFACT=true）下，回调只带 id，
+        // 之后的纯评测（离线首评 / 重评 / 换算子）必须能按 id 把正文取回来。
+        String payload = "{\"patch\":\"diff --git a/x b/x\"}";
+        String artifactId = dataId(uploadArtifact(runId, attemptId, token, payload));
+
+        ResponseEntity<byte[]> downloaded = downloadWorkerArtifact(artifactId, runId);
+        assertThat(downloaded.getStatusCode().value()).isEqualTo(200);
+        assertThat(new String(downloaded.getBody(), java.nio.charset.StandardCharsets.UTF_8))
+                .isEqualTo(payload);
+
+        // 归属对不上：按不存在处理（404），不泄露"这个 id 存在"
+        ResponseEntity<byte[]> foreign = downloadWorkerArtifact(artifactId, Ulid.newId());
+        assertThat(foreign.getStatusCode().value()).isEqualTo(404);
+
+        // 内部接口不认"网络可达"，只认凭证
+        ResponseEntity<byte[]> anonymous = downloadWorkerArtifact(artifactId, runId,
+                new org.springframework.http.HttpHeaders());
+        assertThat(anonymous.getStatusCode().value()).isEqualTo(401);
+    }
+
+    @Test
     @DisplayName("事件清单摘要不符时拒绝完成，Run 仍可继续补事件")
     void completionShouldRejectIncompleteEventManifest() {
         Scenario scenario = seedPublished(1);

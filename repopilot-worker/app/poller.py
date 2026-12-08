@@ -325,7 +325,7 @@ class WorkerPoller:
             trace = self.trace_reader.load(trace_ref)
             evaluations, judge_usage = self._evaluate_plan(
                 task, payload,
-                output=snapshot.get("output"),
+                output=self._snapshot_output(task, snapshot),
                 output_artifact_id=snapshot.get("outputArtifactId"),
                 usage=snapshot.get("usage") or {},
                 case=snapshot.get("datasetCase") or {},
@@ -389,6 +389,27 @@ class WorkerPoller:
         self._complete(completion)
         summary.completed += 1
         summary.evaluations += len(evaluations)
+
+    def _snapshot_output(self, task: dict[str, Any], snapshot: dict[str, Any]) -> Any:
+        """取这次纯评测要算的输出正文。
+
+        ``WORKER_UPLOAD_ARTIFACT=true`` 时，完成回调只交回 ``outputArtifactId``，
+        正文留在对象存储里。不把正文拉回来，代码修复题就看不到 ``patch``：
+        一份正确的修复会被判成"Agent 没有产出可评测的代码改动"——错得还很自信。
+
+        拉不回来就抛出去（由 ``_run_evaluate_only`` 的异常分支按技术失败处理），
+        **绝不**退化成"没有输出 → NOT_APPLICABLE"：那会把一次存储故障
+        写成"这个样本不适用该算子"。
+        """
+        inline = snapshot.get("output")
+        if inline is not None:
+            return inline
+        artifact_id = snapshot.get("outputArtifactId")
+        if not artifact_id:
+            return None
+        log.info("纯评测需要回拉输出制品: attempt=%s artifact=%s",
+                 task.get("attemptId"), artifact_id)
+        return self.client.download_output(str(artifact_id), task.get("runId"))
 
     # ------------------------------------------------------------------ 评测
 

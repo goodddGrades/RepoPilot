@@ -14,6 +14,37 @@
 
 每Attempt独立工作目录；可信仓库可以用隔离worktree或临时副本。取消/超时清理子进程组与目录，不能只停止等待HTTP。V1只支持可信代码；工具与网络白名单、只读凭证、资源限制为实际启用的运行配置，不宣称容器自动等于安全沙箱。
 
+## 代码修复样本
+
+代码修复题（SWE-bench 式）与纯问答题走同一套协议，差别只在样本输入的形状和 Runner 的动作：
+
+* 样本输入带 `repoUrl` + `baseCommit`（可选 `workdirSubpath`）时，Runner 先把仓库检出到本次
+  Attempt 的独立工作目录，再让 Agent 直接在里面改代码；
+* `repoUrl` 支持 `https://`（需 `WORKER_REPO_ALLOW_REMOTE=true` 显式放行）、`file://`，
+  以及**命名本地仓库**（相对 `WORKER_REPO_CACHE_DIR` 解析，例如 `repopilot-bench`）。
+  数据集里不写绝对路径，换台机器就能跑；解析结果必须落在允许的根内，防止样本读任意目录；
+* `baseCommit` 只接受 7~40 位十六进制或保守引用名，且不许以 `-` 开头——否则一个构造出来的
+  "提交号"就能变成 git 的选项；
+* `baseCommit` 缺失不是"随便检出一个版本"，而是不可重试的配置错误：补丁不可复现。
+
+**采补丁要在清理目录之前。** Runner 的正常路径是：检出 → 跑 Agent → `git diff` →
+清目录；顺序反了，这一轮就只剩"Agent 跑过了"这一条记忆，修复内容全部丢失。
+采集用 `git add -A -N .` 而不是 `git add`：前者只登记 intent-to-add，新增文件会出现在 diff 里，
+而暂存区不被改动（否则后续任何一次 `git checkout -- .` 都还原不掉 Agent 的改动）。
+
+`output` 里除了 `patch`，还带 `baseCommit`（实际检出的提交）、`changedFiles`、`repoUrl`、
+`workdirSubpath`、`summary`。补丁超过 512K 字符直接按"改动超限"失败——截断的补丁 100% 应用不上，
+把"改动太大"伪装成"补丁坏了"只会更难查。
+
+**隐藏测试不能交给 Agent。** `expected` 里有 `testPatch`（验收用例）与 `testPaths`，
+它们只在评测阶段使用；交给 Agent 的只有 `input.question`。提示里一旦带上隐藏用例，
+Agent 可以照着写死返回值，那样的 PASS 说明不了任何事。
+
+`WORKER_UPLOAD_ARTIFACT=true` 时，完成回调只带 `outputArtifactId`，正文留在对象存储里。
+之后的纯评测（`phase=EVALUATE_ONLY`）必须用 `GET /internal/v1/artifacts/{id}` 把正文取回来，
+否则代码修复题的 `patch` 就"看不见"：一份正确的修复会被判成"Agent 没有产出可评测的代码改动"。
+取不回来按技术失败处理，绝不能退化成"没有输出 → NOT_APPLICABLE"。
+
 ## 完成与评测
 
 Worker按事件协议写完整事件，确认后提交清单摘要。后端同事务封口、记录acceptedAttempt、转EVALUATING、为全部方案项幂等创建Job。首次规则实现前可以将Job留在PENDING，前端显示“等待评测”，不能用假分数模拟完成。

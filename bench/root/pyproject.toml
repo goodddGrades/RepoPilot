@@ -1,0 +1,9 @@
+[tool.pytest.ini_options]
+# 题库仓库的 pytest 配置：所有题目共用这一份。
+# * `-p no:cacheprovider`：不写 .pytest_cache，避免多次评测之间互相污染、
+#   也避免在只读工作区里报一堆 cache 警告；
+# * `--strict-markers`：题面自己声明的 marker 必须登记，防止拼错 marker 后
+#   整个用例被静默跳过（"跳过了"和"通过了"在退出码上都是 0）。
+addopts = "-p no:cacheprovider --strict-markers"
+norecursedirs = [".git", "__pycache__", "*.egg-info", ".pytest_cache"]
+testpaths = ["cases"]

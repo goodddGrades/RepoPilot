@@ -71,6 +71,7 @@ RepoPilot 把这件事做成一条流水线：
 | **在线评测**      | Worker 领取任务执行 Agent（Mock / CLI），执行完自动进入评测                                  |
 | **离线评测**      | 导入规范化 JSONL，逐行校验、幂等恢复、缺失槽位单列——**只允许数据入口不同，其余链路完全共用**                       |
 | **评测引擎**      | 规则算子、代码测试、LLM Judge 可插拔；`required` / `optional` 语义分明                       |
+| **代码修复闭环**    | 检出仓库 → 采集 Agent 的 diff → 防作弊还原测试目录 → 合入隐藏用例 → pytest 判定 PASS/FAIL；自带 8 题轻量题库 |
 | **按轮次重评**    | 方案版本在提交时冻结；结论以 `(Run, 方案项, 轮次)` 为键，重评只重新打分、不重跑 Agent，**历史轮次只增不改**，报告可切回旧轮 |
 | **人工标注与失败归因** | `PENDING → CLAIMED → SUBMITTED → REVIEWED / RETURNED` 工作流，人工结论独立存储，不覆盖自动结论 |
 | **版本回归**      | 同实验内两个 Target 按 `(caseId, repeatIndex)` 配对，输出回归/改善/稳定/单侧缺失/技术失败            |
@@ -399,6 +400,34 @@ V8 迁移删掉了 V1~V7 建立的 47 条外键，**关联列上的索引全部�
 > 这一节只保留结论和理由。每条设计的完整论证、反例与验收方式在  
 > [`docs/architecture/`](docs/architecture) 与 [`docs/modules/`](docs/modules) 里，包括失败场景清单与对应测试。
 
+### 8. 代码修复闭环：为什么"改测试"骗不过去
+
+代码修复题（SWE-bench 式）的判定不能只看 Agent 的自我总结，也不能让隐藏用例提前暴露：
+
+```
+题库（base 提交） → Runner 检出 → Agent 改代码 → git diff 采集
+                                                    │
+评测侧：克隆基线 → 应用 Agent 补丁 → 还原测试目录 → 合入隐藏用例 → pytest
+```
+
+三个顺序如果换位置，结论就会反过来：
+
+- **先应用补丁、再还原测试目录**。反了就把 Agent 的修复一起还原掉；
+- **先还原、再合入隐藏测试**。反了就把隐藏测试也还原掉，"没跑"被当成"通过"；
+- **采补丁必须在清理工作目录之前**。反了只剩"Agent 跑过了"这条记忆，修复内容全部丢失。
+
+退出码之外还有两条红线：`exit 0` 但 `0 passed`（全 skip / 未收集）**拒绝判 PASS**——
+那是"让测试消失"，不是修好了；隐藏测试补丁合不进去是**题库与基线不匹配**，
+属于平台故障，绝不能被记成"这次修复失败"。
+
+题库是仓库里的 `bench/`（8 道纯 Python 分层 Bug，共用 1 个基线提交），
+导出脚本生成 `examples/bench-cases.jsonl`，`verify_bench.py` 保证**基线必 FAIL、参考修复必 PASS**：
+
+```bash
+python tools/bench/verify_bench.py       # 8/8 题双态自检
+python tools/bench/export_cases.py --check
+```
+
 
 ## 界面
 
@@ -520,11 +549,13 @@ RepoPilot/
 │       │   └── modules/              # 9 个业务模块，只能经 application 层协作
 │       └── resources/db/migration/   # Flyway V1~V10，V3 重构后 24 张表
 ├── repopilot-worker/                 # Python · FastAPI：执行 Agent、跑评测算子
-│   ├── app/runner/                   # Mock / CLI Agent Runner
-│   ├── app/evaluator/                # 规则、轨迹、测试命令、LLM Judge
-│   └── tests/                        # pytest（含真实 Redis / RabbitMQ 用例）
+│   ├── app/runner/                   # Mock / CLI Agent Runner（含仓库检出与补丁采集）
+│   ├── app/git_workspace.py          # 检出 / 采集 diff / 还原测试 / 安全清理（Runner 与算子共用）
+│   ├── app/evaluator/                # 规则、轨迹、测试命令（含 pytest.repo）、LLM Judge
+│   └── tests/                        # pytest（含真实 Redis / RabbitMQ / 本地 git 仓库用例）
 ├── repopilot-web/                    # Vue 3 · TS · Vite：13 个业务页面
 ├── deploy/                           # docker-compose（MySQL / RabbitMQ / MinIO / Redis）
+├── bench/                            # 轻量代码修复题库：8 题 + 隐藏用例 + 参考修复
 ├── docs/                             # 设计基线：架构 / 模块 / 契约 / 交付报告
 │   ├── architecture/                 # 领域模型、可靠性、可观测性
 │   ├── modules/                      # 各模块的取舍与边界
@@ -543,17 +574,20 @@ RepoPilot/
 
 | 范围                                  | 命令                                  | 结果                          |
 | ----------------------------------- | ----------------------------------- | --------------------------- |
-| 后端单元测试                              | `./mvnw test`                       | **114 通过 / 0 失败 / 0 跳过**    |
-| 后端集成测试（真实 MySQL / RabbitMQ / Redis） | `./mvnw verify`                     | **266 通过 / 0 失败 / 0 跳过**    |
-| Worker（含真实 Redis / RabbitMQ）        | `pytest -q`                         | **281 passed / 4 skipped**  |
+| 后端单元测试                              | `./mvnw test`                       | **124 通过 / 0 失败 / 0 跳过**    |
+| 后端集成测试（真实 MySQL / RabbitMQ / Redis） | `./mvnw verify`                     | **267 通过 / 0 失败**（本地 1 跳过，见下） |
+| Worker（含真实 Redis / RabbitMQ / 本地 git 仓库） | `pytest -q`                 | **325 passed / 4 skipped**  |
+| 代码修复题库双态自检                          | `python tools/bench/verify_bench.py` | **8/8 题：基线必 FAIL、参考修复必 PASS** |
+| 题库 → 算子端到端                           | `python tools/bench/e2e_smoke.py`   | **8/8：gold PASS / 空补丁 FAIL / 作弊 FAIL / 重评一致** |
 | 前端类型检查 + 构建                         | `npm run type-check` · `vite build` | **通过**                      |
-| 设计一致性自检                             | `python tools/verify_design.py`     | **PASS · 1083 项检查 / 23 张表** |
+| 设计一致性自检                             | `python tools/verify_design.py`     | **PASS · 1084 项检查 / 23 张表** |
 
-**CI 与本地数字完全一致**（114 / 266 / 281+4），说明本地跑的不是"只有本机能过"的路径。  
 集成测试不使用 H2，必须在真实 MySQL 上跑；`RateLimitIT` 在 CI 里是真实执行而非跳过。
+本地那 1 条跳过是**就绪探针**用例（`REPOPILOT_IT_REQUIRE_ALL_UP` 门控）：本地只起了
+MySQL / RabbitMQ / Redis，没起 MinIO，CI 里依赖齐全所以是 0 跳过——跳过会出现在报告里，
+不会伪装成"已验证"。
 
-4 条跳过全部是**会产生真实费用的 CLI 冒烟测试**，需要显式开启凭据才会运行——  
-跳过会出现在报告里，不会伪装成"已验证"。
+4 条跳过全部是**会产生真实费用的 CLI 冒烟测试**，需要显式开启凭据才会运行。
 
 CI 的 5 个 job：
 

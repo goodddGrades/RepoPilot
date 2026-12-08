@@ -57,6 +57,10 @@ def build_runner(settings: Settings) -> Runner | None:
             workdir_root=settings.runner_workdir_root or None,
             allowed_tools=settings.runner_cli_allowed_tools or None,
             max_turns=settings.runner_cli_max_turns,
+            flavor=settings.runner_cli_flavor,
+            # 代码修复样本要检出仓库；不配这一项时 Runner 会在拿到 repoUrl 的样本上
+            # 明确报 REPO_NOT_CONFIGURED，而不是跑到一半才发现没法检出。
+            repo_options=settings.repo_options(),
         )
         version = runner.cli_version()
         log.info("真实 Runner 已装配: executable=%s version=%s", executable, version)
