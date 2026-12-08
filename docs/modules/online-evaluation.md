@@ -10,7 +10,19 @@
 
 输入固定为任务样本、已发布AgentConfig、预算、工作目录、取消信号和事件出口；输出为结构化output、taskOutcome、usage或结构化技术错误。Mock必须支持成功、业务失败、技术异常、超时、可重试错误五种预设，不能把所有情况返回成功。
 
-真实Runner通过注册适配器接入。Codex适配必须在本地验证实际可用命令或协议后实现：保留版本、进程退出码、脱敏stderr摘要、工作区、代码提交、最终输出与适配器版本。进程退出0只说明进程正常结束，不必然表示任务成功。执行命令使用参数数组，禁止把用户输入拼为shell。
+真实Runner通过注册适配器接入。**当前注册表只有 `MOCK` 与 `CUSTOM`**：`MOCK` 是内置预设执行器，`CUSTOM` 是 Worker 侧的 CLI 适配器（驱动本机已认证的 claude / codebuddy 等，由 `WORKER_RUNNER_CLI` + `WORKER_RUNNER_CLI_FLAVOR` 决定具体命令）。`CODEX` 在枚举与数据库里存在但**没有专用适配器**——需要跑 Codex CLI 时用 `CUSTOM` 并把 flavor 设为 `codex`；为同一个进程再开一个"专用 Runner"只会让配置出现两套等价写法。
+
+"注册"与"声明"是两件事：注册表回答"有没有适配器"，Worker 用 `RUN:<type>` 声明"本机装没装"。只注册不声明，实验会排队到超时；只声明不注册，Worker 上线就被 400 拒掉。服务端按声明的能力派活，所以 `RUN:MOCK` 的 Worker 领不到 `CUSTOM` 的 Run。
+
+真实Runner通过注册适配器接入。适配必须保留版本、进程退出码、脱敏stderr摘要、工作区、代码提交、最终输出与适配器版本。进程退出0只说明进程正常结束，不必然表示任务成功。执行命令使用参数数组，禁止把用户输入拼为shell。
+
+**无头模式的权限**是这条链路最容易漏的一环：`-p` 没有 TTY，任何"当场询问"的工具都会被直接拒绝。缺 `--permission-mode`（默认 `acceptEdits`）时 Agent 能读不能写，代码修复样本会稳定产出空补丁、**退出码还是 0**——看起来像"Agent 判断不需要改"，实际上是被权限拦住了。所以：
+
+* 权限模式默认开启，可由 `WORKER_RUNNER_CLI_PERMISSION_MODE` 覆盖；留空表示不下发；
+* 代码修复样本默认放行 `Read,Write,Edit,Glob,Grep`，**不含 Bash**（评测阶段由平台跑 pytest，Agent 不需要执行任意命令）；
+* CLI 记录的 `permission_denials` 会提取工具名写进 `output.permissionDenials`，空补丁的摘要会直接点名"哪个工具被拒了，去查 `WORKER_RUNNER_CLI_PERMISSION_MODE`"。
+
+**退出码非 0 不等于技术失败。** 撞上 `--max-turns` 说明 Agent 把轮次用完了：这是任务结论（没做完），不是环境故障。当成可重试技术失败会每一轮再花一次钱、再停在同一处；当成成功又会把半成品伪装成完成。处理方式是结论记 `FAILURE`、补丁照采、`usage` 照记，交给评测按隐藏用例判分。
 
 每Attempt独立工作目录；可信仓库可以用隔离worktree或临时副本。取消/超时清理子进程组与目录，不能只停止等待HTTP。V1只支持可信代码；工具与网络白名单、只读凭证、资源限制为实际启用的运行配置，不宣称容器自动等于安全沙箱。
 

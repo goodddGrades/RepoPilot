@@ -24,9 +24,17 @@ CLI 形态（``WORKER_RUNNER_CLI_FLAVOR``）
 ``claude`` / ``codebuddy`` 走 print 模式（``-p --output-format json``），
 ``codex`` 走 ``codex exec --json``（逐行 JSON）。``auto`` 按可执行文件名推断。
 
-**只有 claude 在本机实测过**（本仓库的开发机只装了它）。另外两种按各自 CLI 的
-非交互约定实现，并由桩脚本覆盖参数构造与输出解析；真机联调前请先跑
-``tests/test_cli_runner.py`` 与 ``tests/test_cli_runner_smoke.py``。
+**无头权限**（``WORKER_RUNNER_CLI_PERMISSION_MODE``，默认 ``acceptEdits``）：
+``-p`` 没有 TTY，任何"当场问用户批不批"的工具都会被直接拒绝。缺这个参数时
+Agent 能读不能写，代码修复样本会稳定产出**空补丁**——而且退出码是 0，
+看起来像"Agent 觉得不用改"。所以它是默认开启的，不是可选优化。
+CLI 拒绝过的调用会从 ``permission_denials`` 里取出来写进输出，空补丁时能一眼
+看出是"没被允许改"还是"没看出要改"。
+
+**实测范围**：claude (2.1.x) 在 Windows 上实跑通过——检出仓库、无头改文件、
+``git diff`` 采到补丁、``usage``/``cost`` 正常回传。codebuddy / codex 按各自 CLI
+的非交互约定实现，由桩脚本覆盖参数构造与输出解析，**尚未真机联调**；
+真机联调前请先跑 ``tests/test_cli_runner.py`` 与 ``tests/test_cli_runner_smoke.py``。
 把"没验过"写成"支持"，比不支持更糟。
 """
 
@@ -62,12 +70,23 @@ MAX_PROMPT_CHARS = 24000
 # 等待进程真正退出的宽限时间：超过说明 CLI 有残留子进程，应强杀而不是无限等。
 PROCESS_EXIT_GRACE_SECONDS = 10.0
 
-#: 已知的 CLI 形态。``envelope`` 决定怎么解析 stdout。
+#: 已知的 CLI 形态。``envelope`` 决定怎么解析 stdout；
+#: ``permission_flag`` 是"无头模式自动放行"对应的参数，``None`` 表示该 CLI
+#: 的参数体系不同（codex 用 sandbox 策略而不是权限模式），不猜。
 _FLAVORS: dict[str, dict[str, Any]] = {
-    "claude": {"envelope": "json", "exec_subcommand": None},
-    "codebuddy": {"envelope": "json", "exec_subcommand": None},
-    "codex": {"envelope": "jsonl", "exec_subcommand": ("exec", "--json", "-")},
+    "claude": {"envelope": "json", "exec_subcommand": None,
+               "permission_flag": "--permission-mode"},
+    "codebuddy": {"envelope": "json", "exec_subcommand": None,
+                  "permission_flag": "--permission-mode"},
+    "codex": {"envelope": "jsonl", "exec_subcommand": ("exec", "--json", "-"),
+              "permission_flag": None},
 }
+
+#: 代码修复样本默认放行的工具。
+#
+# 刻意**不含 Bash**：评测阶段由平台跑 pytest，Agent 不需要执行任意命令；
+# 想让它自测就显式配 ``WORKER_RUNNER_CLI_ALLOWED_TOOLS`` 加上 Bash。
+DEFAULT_REPO_TOOLS = "Read,Write,Edit,Glob,Grep"
 
 
 @dataclass(frozen=True)
@@ -75,6 +94,7 @@ class _Flavor:
     name: str
     envelope: str
     exec_subcommand: tuple[str, ...] | None
+    permission_flag: str | None = None
 
 
 class CliCodingAgentRunner(Runner):
@@ -85,7 +105,8 @@ class CliCodingAgentRunner(Runner):
     def __init__(self, *, executable: str = "claude", workdir_root: str | None = None,
                  extra_args: list[str] | None = None, allowed_tools: str | None = None,
                  max_turns: int = 8, flavor: str = "auto",
-                 repo_options: RepoOptions | None = None) -> None:
+                 repo_options: RepoOptions | None = None,
+                 permission_mode: str | None = "acceptEdits") -> None:
         self.executable = executable
         self.workdir_root = workdir_root
         self.extra_args = list(extra_args or [])
@@ -93,6 +114,7 @@ class CliCodingAgentRunner(Runner):
         self.max_turns = max(1, max_turns)
         self.flavor = _resolve_flavor(executable, flavor)
         self.repo_options = repo_options
+        self.permission_mode = (permission_mode or "").strip() or None
         self._version: str | None = None
 
     # ------------------------------------------------------------------ 探测
@@ -131,15 +153,20 @@ class CliCodingAgentRunner(Runner):
         prompt = _build_prompt(request, input_text, output_path, spec)
 
         run_dir = self._workspace_dir(request)
+        # 代码修复样本默认放行文件工具：无头模式下没放行的工具会被拒，
+        # 而"Agent 一个字都没改"最终表现为空补丁——比配置错误难查得多。
+        allowed_tools = self.allowed_tools or (DEFAULT_REPO_TOOLS if spec is not None else None)
         argv = _build_argv(self.flavor, executable, self.extra_args,
-                           self.max_turns, self.allowed_tools,
-                           request.agent_config.get("cliArgs") or [])
+                           self.max_turns, allowed_tools,
+                           request.agent_config.get("cliArgs") or [],
+                           self.permission_mode)
         started = time.monotonic()
         try:
             head = self._prepare(run_dir, spec, emit)
 
             emit("RUN_STARTED", {"runnerType": "CLI", "executable": Path(executable).name,
                                  "cliVersion": version, "cliFlavor": self.flavor.name,
+                                 "permissionMode": self.permission_mode,
                                  "attemptNo": request.attempt_no,
                                  "workingDirectory": str(run_dir),
                                  "baseCommit": head,
@@ -161,16 +188,9 @@ class CliCodingAgentRunner(Runner):
                                     retryable=False) from exc
             elapsed_ms = int((time.monotonic() - started) * 1000)
 
-            stderr = _clip(completed.stderr, MAX_STDERR_CHARS)
-            if completed.returncode != 0:
-                emit("ERROR", {"errorCode": "RUNNER_CLI_FAILED",
-                               "message": _redact(stderr) or f"退出码 {completed.returncode}"})
-                # CLI 自身失败是可重试的基础设施问题：交回后端按退避重试，不消耗 Run。
-                raise RunnerFailure("RUNNER_CLI_FAILED",
-                                    f"CLI 退出码 {completed.returncode}: {_redact(stderr)}",
-                                    retryable=True)
-
-            envelope = _parse_stdout(completed.stdout, self.flavor)
+            # 退出码非 0 有两种性质：CLI 崩了（技术失败、可重试），
+            # 或 Agent 撞上 max-turns 主动停下（确定性失败、重试只会再撞一次）。
+            envelope, incomplete = _interpret(completed, self.flavor, emit)
             usage = _extract_usage(envelope)
             text = str(envelope.get("result") or envelope.get("text") or "").strip()
 
@@ -184,14 +204,16 @@ class CliCodingAgentRunner(Runner):
             # 无论成功、失败还是超时，工作目录都不留痕。
             git_workspace.remove_tree(run_dir)
 
-        emit("MODEL_RESPONSE", {"model": str(envelope.get("modelUsage") and "cli") or "cli",
+        denials = _permission_denials(envelope)
+        emit("MODEL_RESPONSE", {"model": _model_label(envelope),
                                 "outputSummary": _summarize(text),
                                 "usage": usage or None})
         emit("TOOL_COMPLETED", {"toolCallId": f"cli-{request.run_id[:8]}",
-                                "toolName": Path(executable).name, "outcome": "SUCCESS",
+                                "toolName": Path(executable).name,
+                                "outcome": "FAILURE" if incomplete else "SUCCESS",
                                 "durationMs": elapsed_ms})
 
-        if not text and spec is None:
+        if not text and spec is None and not incomplete:
             emit("OUTPUT_PRODUCED", {"outputSummary": "CLI 未产生文本输出"})
             emit("RUN_COMPLETED", {"taskOutcome": "FAILURE"})
             return RunnerResult(
@@ -204,16 +226,22 @@ class CliCodingAgentRunner(Runner):
             "runner": "CLI",
             "cliVersion": version,
             "cliFlavor": self.flavor.name,
+            "permissionMode": self.permission_mode,
             "exitCode": completed.returncode,
             "answer": text,
             "elapsedMs": elapsed_ms,
         }
+        if isinstance(envelope.get("num_turns"), int):
+            output["numTurns"] = envelope["num_turns"]
+        if denials:
+            # 记录"被拒过什么"：空补丁时这是唯一能区分
+            # "没被允许改" 与 "没看出要改" 的证据。
+            output["permissionDenials"] = denials
         if spec is not None:
             # 代码修复样本的"结论"是补丁，不是那段总结文本。
             output.update({
                 "summary": text,
                 "patch": patch or "",
-                "baseCommit": head,
                 "changedFiles": changed,
                 "repoUrl": spec.repo_url,
                 "workdirSubpath": spec.workdir_subpath,
@@ -233,7 +261,21 @@ class CliCodingAgentRunner(Runner):
                 output["structuredOutput"] = {
                     key: value for key, value in structured.items() if key != output_path}
 
+        if incomplete:
+            # "没做完"是任务结论，不是技术故障：补丁照样进评测，
+            # 分数由隐藏用例判，不由 Runner 猜。
+            reason = (f"达到最大轮次（max-turns={self.max_turns}）仍未完成，"
+                      f"已按未完成提交改动 {len(changed)} 个文件")
+            if spec is not None and not patch:
+                reason += "（补丁为空）"
+            output["reason"] = reason
+            emit("OUTPUT_PRODUCED", {"outputSummary": reason})
+            emit("RUN_COMPLETED", {"taskOutcome": "FAILURE"})
+            return RunnerResult(task_outcome="FAILURE", output=output, usage=usage or None)
+
         summary = f"改动 {len(changed)} 个文件" if spec is not None else _summarize(text)
+        if spec is not None and not patch:
+            summary = _empty_patch_summary(denials)
         emit("OUTPUT_PRODUCED", {"outputSummary": summary})
         emit("RUN_COMPLETED", {"taskOutcome": "SUCCESS"})
         return RunnerResult(task_outcome="SUCCESS", output=output,
@@ -291,13 +333,18 @@ def _resolve_flavor(executable: str, configured: str) -> _Flavor:
 
 
 def _build_argv(flavor: _Flavor, executable: str, extra_args: list[str], max_turns: int,
-                allowed_tools: str | None, cli_args: Any) -> list[str]:
+                allowed_tools: str | None, cli_args: Any,
+                permission_mode: str | None = None) -> list[str]:
     """构造 argv。平台固定参数在前、样本提供的附加参数在后。"""
     argv = [executable, *extra_args]
     if flavor.exec_subcommand:
         argv.extend(flavor.exec_subcommand)
     else:
         argv += ["-p", "--output-format", "json", "--max-turns", str(max_turns)]
+        # 权限模式必须在工具白名单之前：它决定"没在名单里的工具"是拒绝还是询问。
+        # 无头模式下"询问"等于"拒绝"，所以这个参数缺了就只能读不能写。
+        if permission_mode and flavor.permission_flag:
+            argv += [flavor.permission_flag, permission_mode]
         if allowed_tools:
             argv += ["--allowedTools", allowed_tools]
     for pair in cli_args or []:
@@ -460,25 +507,111 @@ def _remaining_seconds(request: RunnerRequest) -> int | None:
 
 
 def _parse_stdout(stdout: str, flavor: _Flavor) -> dict[str, Any]:
-    if flavor.envelope == "json":
-        return _parse_envelope(stdout)
-    return _parse_json_lines(stdout)
-
-
-def _parse_envelope(stdout: str) -> dict[str, Any]:
-    try:
-        payload = json.loads(stdout or "")
-    except json.JSONDecodeError as exc:
+    """退出码为 0 时的解析：这里是**严格**的，读不懂就报技术失败。"""
+    payload = _load_object(stdout, flavor)
+    if payload is None:
         raise RunnerFailure("RUNNER_RESPONSE_MALFORMED",
-                            f"CLI 输出不是合法 JSON: {exc}", retryable=False) from exc
-    if not isinstance(payload, dict):
-        raise RunnerFailure("RUNNER_RESPONSE_MALFORMED",
-                            "CLI 输出不是 JSON 对象", retryable=False)
+                            "CLI 输出不是合法 JSON 对象", retryable=False)
     if payload.get("is_error"):
         raise RunnerFailure("RUNNER_UPSTREAM_ERROR",
                             _redact(str(payload.get("result") or "CLI 返回错误"))[:600],
                             retryable=True)
     return payload
+
+
+def _load_object(stdout: str, flavor: _Flavor) -> dict[str, Any] | None:
+    """只解析，不判错。读不懂返回 ``None``——由调用方决定这算不算失败。"""
+    if flavor.envelope == "json":
+        try:
+            payload = json.loads(stdout or "")
+        except json.JSONDecodeError:
+            return None
+        return payload if isinstance(payload, dict) else None
+    return _parse_json_lines(stdout)
+
+
+def _interpret(completed: subprocess.CompletedProcess, flavor: _Flavor,
+               emit: EmitEvent) -> tuple[dict[str, Any], str | None]:
+    """把"进程怎么结束的"翻译成 ``(结构化输出, 未完成原因)``。
+
+    退出码非 0 有两种完全不同的性质，混在一起会让重试预算被一种确定性的失败吃光：
+
+    * **max-turns**：Agent 把轮次用完了。这是任务结论（没做完），不是环境故障——
+      重试只会再花一次钱、再停在同一个地方。补丁照样采，结论记 FAILURE。
+    * **其他非 0**：CLI 崩了、认证过期、上游 5xx。这才是可重试的技术失败。
+    """
+    stderr = _clip(completed.stderr, MAX_STDERR_CHARS)
+    if completed.returncode == 0:
+        return _parse_stdout(completed.stdout, flavor), None
+
+    payload = _load_object(completed.stdout, flavor)
+    if payload is None:
+        emit("ERROR", {"errorCode": "RUNNER_CLI_FAILED",
+                       "message": _redact(stderr) or f"退出码 {completed.returncode}"})
+        raise RunnerFailure("RUNNER_CLI_FAILED",
+                            f"CLI 退出码 {completed.returncode}: {_redact(stderr)}",
+                            retryable=True)
+
+    reason = _terminal_reason(payload)
+    if reason == "max_turns":
+        return payload, reason
+
+    status = payload.get("api_error_status")
+    if isinstance(status, int) and not isinstance(status, bool) and status >= 400:
+        message = _redact(str(payload.get("result") or f"上游返回 {status}"))[:600]
+        emit("ERROR", {"errorCode": "RUNNER_UPSTREAM_ERROR", "message": message})
+        raise RunnerFailure("RUNNER_UPSTREAM_ERROR", message, retryable=True)
+
+    detail = _redact(stderr) or _redact(str(payload.get("result") or "")) or "没有更多信息"
+    emit("ERROR", {"errorCode": "RUNNER_CLI_FAILED",
+                   "message": f"退出码 {completed.returncode}（{reason or '未给出原因'}）"})
+    raise RunnerFailure(
+        "RUNNER_CLI_FAILED",
+        f"CLI 退出码 {completed.returncode}（{reason or '未给出原因'}）: {detail}",
+        retryable=True)
+
+
+def _terminal_reason(payload: dict[str, Any]) -> str | None:
+    """进程结束原因。``error_max_turns`` 与 ``max_turns`` 是同一件事的两种写法。"""
+    for key in ("terminal_reason", "subtype"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            name = value.strip()
+            return name[len("error_"):] if name.startswith("error_") else name
+    return None
+
+
+def _model_label(envelope: dict[str, Any]) -> str:
+    """轨迹里记"实际用了哪个模型"。CLI 自己报的 modelUsage 最可信；
+    它没报就写 ``cli-default``，不要拼出 "None" 这种看着像故障的字符串。"""
+    models = envelope.get("modelUsage")
+    if isinstance(models, dict) and models:
+        return ",".join(sorted(str(name) for name in models))[:120]
+    return "cli-default"
+
+
+def _permission_denials(envelope: dict[str, Any]) -> list[dict[str, str]]:
+    """CLI 记录下来的"被拒调用"。只留工具名：命令正文可能带凭据，不进证据链。"""
+    raw = envelope.get("permission_denials")
+    if not isinstance(raw, list):
+        return []
+    denials: list[dict[str, str]] = []
+    for item in raw[:20]:
+        if not isinstance(item, dict):
+            continue
+        tool = item.get("tool_name") or item.get("toolName") or "unknown"
+        denials.append({"tool": str(tool)[:64]})
+    return denials
+
+
+def _empty_patch_summary(denials: list[dict[str, str]]) -> str:
+    """空补丁的摘要必须能区分"被拦住"和"没看懂题"。"""
+    write_tools = {"Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file"}
+    blocked = sorted({item["tool"] for item in denials} & write_tools)
+    if blocked:
+        return (f"补丁为空：{', '.join(blocked)} 被 CLI 拒绝，"
+                "检查 WORKER_RUNNER_CLI_PERMISSION_MODE")
+    return "补丁为空：Agent 没有修改任何文件"
 
 
 def _parse_json_lines(stdout: str) -> dict[str, Any]:
@@ -519,29 +652,99 @@ def _parse_json_lines(stdout: str) -> dict[str, Any]:
     return result
 
 
+#: 用量字段别名。同一个数字在不同 CLI 里有不同名字，只认一种就会把
+#: "真实用量"变成"没有用量"——而成本统计和限流都依赖它。
+_ALIASES: dict[str, tuple[str, ...]] = {
+    "inputTokens": ("input_tokens", "prompt_tokens", "inputTokens"),
+    "outputTokens": ("output_tokens", "completion_tokens", "outputTokens"),
+    "cacheReadInputTokens": ("cache_read_input_tokens", "cache_read_tokens",
+                             "cached_input_tokens", "cached_tokens",
+                             "cacheReadInputTokens",
+                             # OpenAI 风格把缓存命中放在 details 子对象里
+                             "input_tokens_details", "prompt_tokens_details"),
+    "cacheWriteInputTokens": ("cache_creation_input_tokens", "cache_write_input_tokens",
+                              "cacheCreationInputTokens"),
+}
+
+_COST_KEYS = ("total_cost_usd", "cost_usd", "costUSD")
+_POWER_COUNTED = ("inputTokens", "outputTokens", "cacheReadInputTokens",
+                  "cacheWriteInputTokens")
+
+
 def _extract_usage(envelope: dict[str, Any]) -> dict[str, Any]:
     """真实用量与成本。CLI 没报就是没有——不补 0。"""
     usage: dict[str, Any] = {}
     raw = envelope.get("usage")
+    counted: set[str] = set()
     if isinstance(raw, dict):
-        for source, target in (("input_tokens", "inputTokens"),
-                               ("output_tokens", "outputTokens"),
-                               ("cache_read_input_tokens", "cacheReadInputTokens")):
-            value = raw.get(source)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                usage[target] = int(value)
-        total = sum(usage.get(key, 0) for key in
-                    ("inputTokens", "outputTokens", "cacheReadInputTokens"))
-        if total:
-            usage["totalTokens"] = total
-    cost = envelope.get("total_cost_usd")
-    if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        counted = _merge_usage(usage, raw)
+
+    cost = _cost_of(envelope)
+    # 顶层没有用量时，按模型聚合兜底（claude 的 modelUsage 是 map，codex 是单份）。
+    # 只在"确实没有"时兜底：两份都读会把同一笔用量算两遍。
+    if not counted:
+        per_model = envelope.get("modelUsage")
+        if isinstance(per_model, dict):
+            models = [item for item in per_model.values() if isinstance(item, dict)]
+            for item in models:
+                counted |= _merge_usage(usage, item, accumulate=True)
+            if models and cost is None:
+                cost = _sum_model_cost(models)
+
+    if counted:
+        explicit = _first_int(raw, ("total_tokens", "totalTokens")) if isinstance(raw, dict) else None
+        usage["totalTokens"] = explicit if explicit is not None else sum(
+            usage.get(key, 0) for key in _POWER_COUNTED)
+    if cost is not None:
         usage["costUsd"] = float(cost)
         usage["currency"] = "USD"
     model_usage = envelope.get("modelUsage")
     if isinstance(model_usage, dict) and model_usage:
         usage["models"] = sorted(str(name) for name in model_usage)[:5]
     return usage
+
+
+def _merge_usage(target: dict[str, Any], source: dict[str, Any],
+                 accumulate: bool = False) -> set[str]:
+    """把一份用量写进 ``target``，返回这次真的填了哪些字段。"""
+    filled: set[str] = set()
+    for field, names in _ALIASES.items():
+        value = _first_int(source, names)
+        if value is None:
+            continue
+        target[field] = target.get(field, 0) + value if accumulate else value
+        filled.add(field)
+    return filled
+
+
+def _first_int(source: dict[str, Any], names: tuple[str, ...]) -> int | None:
+    for name in names:
+        value = source.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        # OpenAI 风格把缓存命中藏在 prompt_tokens_details.cached_tokens 里
+        if isinstance(value, dict):
+            nested = _first_int(value, ("cached_tokens", "cache_read_input_tokens"))
+            if nested is not None:
+                return nested
+    return None
+
+
+def _cost_of(envelope: dict[str, Any]) -> float | None:
+    for key in _COST_KEYS:
+        value = envelope.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def _sum_model_cost(models: list[dict[str, Any]]) -> float | None:
+    total = None
+    for item in models:
+        value = _cost_of(item)
+        if value is not None:
+            total = (total or 0.0) + value
+    return total
 
 
 def _try_json(text: str) -> dict[str, Any] | None:

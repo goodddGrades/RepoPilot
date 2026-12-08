@@ -40,6 +40,10 @@ python tools/bench/verify_bench.py          # 双态自检（基线必 FAIL、�
 
 # 3. 端到端：把导出的样本喂给 Worker 的 pytest.repo 算子
 python tools/bench/e2e_smoke.py             # 全量；也可 `e2e_smoke.py bench-semver-range`
+
+# 4. 走完整平台（服务端 + Worker）建实验并开始，再用 Worker 的
+#    POST /worker/run-once 领取执行；只建实验、不跑 Agent
+python tools/bench/e2e_custom_run.py bench-semver-range
 ```
 
 三者的分工是**三层防线**，少一层就会出现"看起来都对，实际全错"：

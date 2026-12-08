@@ -506,6 +506,29 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 默认不自动轮询（`WORKER_AUTOSTART=false`），演示时用 `POST /worker/run-once` 显式触发，一轮一个任务，便于观察状态推进。
 
+### 3b. 换成真实 CLI（CUSTOM Runner）
+
+`MOCK` 只验证流程。要让本机已登录的 Coding Agent 真改代码，把能力换成 `RUN:CUSTOM`：
+
+```bash
+# 1) 建好确定性题库（默认落在 var/repos/repopilot-bench）
+python tools/bench/build_repo.py
+
+# 2) 声明 CUSTOM 能力启动 Worker；claude / codebuddy 由 flavor 区分
+WORKER_CAPABILITIES=RUN:CUSTOM,EVAL:test.command,EVAL:output.non_empty \
+WORKER_RUNNER_CLI=claude \
+WORKER_RUNNER_CLI_FLAVOR=auto \
+WORKER_REPO_ALLOW_REMOTE=false \
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+`WORKER_RUNNER_CLI_PERMISSION_MODE` 默认 `acceptEdits`——无头 `-p` 没有 TTY，不放行文件编辑时
+Agent 只能读不能写，会稳定产出空补丁且退出码为 0。要让它自己跑测试自测，把
+`WORKER_RUNNER_CLI_ALLOWED_TOOLS` 显式设成 `Read,Write,Edit,Glob,Grep,Bash`。
+
+AgentVersion 的 `runnerType` 选 `CUSTOM` 才能被这类 Worker 领到；`CODEX` 没有专用适配器，
+需要跑 Codex CLI 时用 `CUSTOM` + `WORKER_RUNNER_CLI_FLAVOR=codex`。
+
 ### 4. 前端（5173）
 
 ```bash

@@ -113,6 +113,12 @@ class Settings(BaseSettings):
     # CLI 允许使用的工具白名单；留空表示不额外限制（仍受 CLI 自身权限模式约束）。
     runner_cli_allowed_tools: str = Field(
         default="", validation_alias="WORKER_RUNNER_CLI_ALLOWED_TOOLS")
+    # 无头模式的权限模式。``-p`` 没有 TTY，任何需要"当场批准"的工具都会被拒，
+    # 于是 Agent 只能读、不能写——代码修复样本会稳定产出空补丁。
+    # 默认 acceptEdits：只放行文件编辑，其余仍按 CLI 自己的规则走。
+    # 留空表示不传该参数（例如某 CLI 不支持）。
+    runner_cli_permission_mode: str = Field(
+        default="acceptEdits", validation_alias="WORKER_RUNNER_CLI_PERMISSION_MODE")
     runner_cli_max_turns: int = Field(default=8, validation_alias="WORKER_RUNNER_CLI_MAX_TURNS")
     # 每次 Attempt 的工作目录根；留空表示用系统临时目录，每次 Attempt 独立且用后删除。
     runner_workdir_root: str = Field(default="", validation_alias="WORKER_RUNNER_WORKDIR_ROOT")

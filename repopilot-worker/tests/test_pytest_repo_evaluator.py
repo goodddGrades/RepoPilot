@@ -260,9 +260,10 @@ def test_reference_fix_passes(bench: BenchRepo) -> None:
     assert outcome.score == 1.0
     assert outcome.result["exitCode"] == 0
     assert "passed" in outcome.result["stdout"]
-    # 四步都真的走过了，而且顺序是"补丁 → 还原测试 → 合入隐藏测试"
+    # 五步都真的走过了，而且顺序是"补丁 → 还原测试 → 合入隐藏测试 → 跑"
     assert _stages(outcome) == [
-        "prepare_repo", "apply_agent_patch", "restore_test_paths", "apply_hidden_tests"]
+        "prepare_repo", "apply_agent_patch", "restore_test_paths",
+        "apply_hidden_tests", "run_pytest"]
     assert outcome.result["checkedOutCommit"] == bench.base_commit
     assert outcome.result["testPaths"] == ["tests"]
 
@@ -493,3 +494,42 @@ def test_python_interpreter_is_used_for_pytest() -> None:
     # 退出码 1/2 是断言/收集失败（质量失败），3 以上才是工具崩了
     assert spec.failure_exit_codes == frozenset({1, 2})
     assert spec.max_failure_code == 2
+
+
+# ------------------------------------------------------- 证据必须符合后端契约
+
+
+def test_evidence_is_a_contract_valid_reference(bench: BenchRepo) -> None:
+    """``evidence`` 是**引用**，不是执行日志。
+
+    曾经把 stages 直接当 evidence 上报，结果整条结果被后端 400 拒掉
+    （"不支持的证据类型: null"）——只有真正跑通的服务端才拦得住这种错误，
+    所以这里按契约逐项断言，别再靠"跑一次看看"。
+    """
+    outcome = _evaluate(bench, _input(bench, patch=bench.fixed_patch))
+
+    assert outcome.evidence, "至少要有指向补丁的引用"
+    allowed = {"event", "artifact", "casePath", "outputPath", "usagePath"}
+    for item in outcome.evidence:
+        assert isinstance(item, dict)
+        assert item.get("type") in allowed, f"未知证据类型: {item}"
+        assert "stage" not in item, "执行阶段不是证据，应该待在 result.stages 里"
+        if item["type"] in ("casePath", "outputPath", "usagePath"):
+            assert isinstance(item.get("path"), str) and item["path"]
+    paths = [(item["type"], item["path"]) for item in outcome.evidence]
+    assert ("outputPath", "patch") in paths
+    assert ("casePath", "expected.testPatch") in paths
+    # 过程仍然保留，只是换了位置
+    assert outcome.result["stages"][-1]["stage"] == "run_pytest"
+
+
+def test_evidence_skips_hidden_patch_when_case_has_none(bench: BenchRepo) -> None:
+    """没有隐藏补丁的题不该凭空引用一个不存在的字段。"""
+    outcome = _evaluate(bench, _input(bench, patch=bench.fixed_patch,
+                                      expected={"commandKey": REPO_COMMAND_KEY,
+                                                "testPaths": ["tests"]}))
+
+    types = {item["type"] for item in outcome.evidence}
+    assert "casePath" not in types or all(
+        item.get("path") != "expected.testPatch" for item in outcome.evidence)
+    assert ("outputPath", "patch") in [(i["type"], i["path"]) for i in outcome.evidence]

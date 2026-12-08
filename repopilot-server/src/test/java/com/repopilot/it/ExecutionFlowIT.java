@@ -451,6 +451,25 @@ class ExecutionFlowIT extends AbstractExecutionIT {
     }
 
     @Test
+    @DisplayName("CUSTOM 版本可以开始在线实验，且只派给声明了 RUN:CUSTOM 的 Worker")
+    void customRunnerShouldBeStartableAndRoutedByCapability() {
+        // 曾经的坑：前端能选 CUSTOM、能建版本、能发布，一点"开始实验"就 400
+        // "Runner 未注册（V1 仅支持 MOCK）"——适配器明明已经有了。
+        Scenario scenario = seedPublished(1, "CUSTOM");
+        String experimentId = createExperiment(scenario, 1, 1);
+        start(experimentId, "it-start-custom-" + scenario.suffix());
+
+        // 只声明 RUN:MOCK 的 Worker 领不到 CUSTOM 的活：能力不匹配就领不到，
+        // 而不是"领回去才发现跑不了"。
+        assertThat(claimAs(workerId("mock-only"), "RUN:MOCK"))
+                .as("MOCK Worker 不该领到 CUSTOM 的任务")
+                .isEmpty();
+
+        JsonNode task = single(claimAs(workerId("custom-runner"), "RUN:CUSTOM"));
+        assertThat(task.path("input").path("runnerType").asText()).isEqualTo("CUSTOM");
+    }
+
+    @Test
     @DisplayName("提交校验：未发布数据集版本不能开始，实验保持 DRAFT")
     void startShouldRejectDraftDatasetVersion() {
         Scenario scenario = seedPublished(1);

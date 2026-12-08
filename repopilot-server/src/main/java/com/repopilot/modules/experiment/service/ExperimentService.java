@@ -164,7 +164,7 @@ public class ExperimentService {
                 }
                 if (!runnerRegistry.isRegistered(version.getRunnerType())) {
                     throw BusinessException.field(prefix + ".agentVersionId",
-                            "Runner 未注册（V1 仅支持 MOCK）: " + version.getRunnerType());
+                            RunnerRegistry.unregisteredHint(version.getRunnerType()));
                 }
             } else if (agentVersionId != null) {
                 // 离线 Run 不经过 Runner 执行：只校验版本存在且未归档，不做能力校验。
@@ -341,7 +341,7 @@ public class ExperimentService {
             }
             if (!runnerRegistry.isRegistered(agentVersion.getRunnerType())) {
                 throw BusinessException.field(prefix + ".agentVersionId",
-                        "Runner 未注册（V1 仅支持 MOCK）: " + agentVersion.getRunnerType());
+                        RunnerRegistry.unregisteredHint(agentVersion.getRunnerType()));
             }
             for (DatasetCase datasetCase : cases) {
                 com.repopilot.common.registry.TaskType taskType =

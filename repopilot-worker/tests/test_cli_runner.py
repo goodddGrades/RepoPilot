@@ -657,8 +657,140 @@ def test_codex_flavor_builds_exec_json_argv() -> None:
     argv = _build_argv(_resolve_flavor("codex", "auto"), "/usr/bin/codex", [],
                        8, None, [])
     assert argv == ["/usr/bin/codex", "exec", "--json", "-"]
+    # codex 用 sandbox 策略而不是权限模式：不认的参数会让它直接退出，
+    # 所以这里刻意不下发 --permission-mode。
+    assert "--permission-mode" not in _build_argv(
+        _resolve_flavor("codex", "auto"), "/usr/bin/codex", [], 8, None, [], "acceptEdits")
 
     claude = _build_argv(_resolve_flavor("claude", "auto"), "/usr/bin/claude", [],
                          8, "Read,Write", [])
     assert claude[1:5] == ["-p", "--output-format", "json", "--max-turns"]
     assert "--allowedTools" in claude
+
+    with_mode = _build_argv(_resolve_flavor("claude", "auto"), "/usr/bin/claude", [],
+                            8, "Read,Write", [], "acceptEdits")
+    assert with_mode[with_mode.index("--permission-mode") + 1] == "acceptEdits"
+    # 权限模式必须排在工具白名单之前：参数按顺序生效，
+    # "先声明放行 -> 再收窄到白名单" 与 "先收窄 -> 再全局放行" 行为不同。
+    assert with_mode.index("--permission-mode") < with_mode.index("--allowedTools")
+
+
+# ---------------------------------------------------------- 无头权限与用量兼容
+
+
+def _argv_of(monkeypatch: pytest.MonkeyPatch, **runner_kwargs: Any) -> list[str]:
+    """跑一次桩 CLI，返回它真实拿到的 argv。"""
+    recorded = spy_argv(monkeypatch)
+    emit, _ = collect()
+    runner = CliCodingAgentRunner(executable=sys.executable, extra_args=[str(STUB_CLI)],
+                                  workdir_root=None, **runner_kwargs)
+    runner._resolve = lambda: sys.executable  # type: ignore[method-assign]
+    runner.cli_version = lambda: "stub-coding-agent 9.9.9"  # type: ignore[method-assign]
+    runner.run(make_request(), emit)
+    return recorded["argv"]
+
+
+def test_permission_mode_is_passed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无头 ``-p`` 没有 TTY：不放行文件编辑，Agent 只能读不能写。
+
+    这个参数缺了会表现成"Agent 说不用改、补丁为空、退出码 0"——
+    稳定 0 分但没有任何报错，是最难查的一类。
+    """
+    argv = _argv_of(monkeypatch)
+
+    assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+
+
+def test_permission_mode_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CLI 不认这个参数时能被显式关掉，而不是只能改代码。"""
+    argv = _argv_of(monkeypatch, permission_mode=None)
+
+    assert "--permission-mode" not in argv
+
+
+def test_openai_style_usage_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同一个数字在不同 CLI 里叫法不同：只认 Anthropic 命名会把用量记成"没有"。"""
+    monkeypatch.setenv("STUB_MODE", "usage-openai")
+    emit, _ = collect()
+
+    result = run_stub(emit)
+
+    usage = result.usage or {}
+    assert usage["inputTokens"] == 120
+    assert usage["outputTokens"] == 30
+    assert usage["cacheReadInputTokens"] == 64
+    # 显式 total 优先：prompt+completion 已经把缓存命中包含在内，再相加会算两遍
+    assert usage["totalTokens"] == 150
+    assert usage["costUsd"] == 0.004
+
+
+def test_max_turns_is_a_failure_but_not_a_retry(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """撞上 max-turns 是"没做完"，不是"环境坏了"。
+
+    当成可重试技术失败会每轮再花一次钱、再停在同一处；当成 SUCCESS 又会把
+    半成品伪装成完成。所以：结论 FAILURE、补丁照采、usage 照记。
+    """
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    monkeypatch.setenv("STUB_MODE", "max-turns")
+    monkeypatch.setenv("STUB_EDIT_FILE", "pkg/core.py")
+    monkeypatch.setenv("STUB_EDIT_TEXT", FIXED_SOURCE)
+    emit, _ = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=repo_root.parent)
+
+    result = runner.run(make_request({"question": "修 add()", "repoUrl": "cli-runner-repo",
+                                      "baseCommit": head}), emit)
+
+    assert result.task_outcome == "FAILURE", "半成品不能记成完成"
+    output = result.output or {}
+    assert "return left + right" in output["patch"], "已写进去的改动仍要作为证据保留"
+    assert "max-turns" in output["reason"]
+    assert output["numTurns"] == 9
+    # 花钱了就要记账：失败的重试也要能算出成本
+    assert (result.usage or {}).get("costUsd") == 0.03
+
+
+def test_empty_patch_names_the_blocked_tool(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """空补丁要能区分"被拦住"与"没看懂题"：前者是配置问题，后者是能力问题。"""
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    monkeypatch.setenv("STUB_MODE", "denied-write")
+    emit, events = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=repo_root.parent)
+
+    result = runner.run(make_request({"question": "修 add()", "repoUrl": "cli-runner-repo",
+                                      "baseCommit": head}), emit)
+
+    output = result.output or {}
+    assert output["changedFiles"] == []
+    assert output["permissionDenials"] == [{"tool": "Edit"}]
+    summary = [e for e in events if e.event_type == "OUTPUT_PRODUCED"][0].payload["outputSummary"]
+    assert "Edit" in summary and "PERMISSION_MODE" in summary
+
+
+def test_repo_mode_defaults_to_file_tools_without_bash(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """代码修复默认放行文件工具；Bash 不在默认白名单里。
+
+    评测阶段由平台跑 pytest，Agent 不需要执行任意命令——想让它自测就显式配置。
+    """
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    recorded = spy_argv(monkeypatch)
+    monkeypatch.setenv("STUB_MODE", "coder")
+    monkeypatch.setenv("STUB_EDIT_FILE", "pkg/core.py")
+    monkeypatch.setenv("STUB_EDIT_TEXT", FIXED_SOURCE)
+    emit, _ = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=repo_root.parent)
+
+    runner.run(make_request({"question": "修 add()", "repoUrl": "cli-runner-repo",
+                             "baseCommit": head}), emit)
+
+    tools = recorded["argv"][recorded["argv"].index("--allowedTools") + 1]
+    assert set(tools.split(",")) == {"Read", "Write", "Edit", "Glob", "Grep"}
+    assert "Bash" not in tools

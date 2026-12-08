@@ -91,17 +91,29 @@ abstract class AbstractExecutionIT extends AbstractApiIT {
     }
 
     protected Scenario seedPublished(int caseCount) {
+        return seedPublished(caseCount, "MOCK");
+    }
+
+    /**
+     * 指定 RunnerType 的已发布版本。
+     *
+     * <p>{@code runnerType} 同时决定 {@code agentType}：MOCK Runner 配 MOCK Agent，
+     * 其余配 CODING——两者语义不同，混着写会让报告里的"这是什么 Agent"变成噪音。
+     */
+    protected Scenario seedPublished(int caseCount, String runnerType) {
         String suffix = Ulid.newId().substring(18);
+        String agentType = "MOCK".equals(runnerType) ? "MOCK" : "CODING";
+        String model = "MOCK".equals(runnerType) ? "mock-model" : "cli-default";
 
         String agentId = dataId(post("/api/v1/agents", "it-agent-" + suffix,
                 """
-                {"code":"agent-%s","name":"执行测试 Agent","agentType":"MOCK"}
-                """.formatted(suffix)));
+                {"code":"agent-%s","name":"执行测试 Agent","agentType":"%s"}
+                """.formatted(suffix, agentType)));
         String agentVersionId = dataId(post("/api/v1/agents/" + agentId + "/versions",
                 "it-agent-version-" + suffix,
                 """
-                {"runnerType":"MOCK","config":{"model":"mock-model","temperature":0}}
-                """));
+                {"runnerType":"%s","config":{"model":"%s","temperature":0}}
+                """.formatted(runnerType, model)));
         assertThat(post("/api/v1/agent-versions/" + agentVersionId + "/publish",
                 "it-agent-publish-" + suffix, "{}").getStatusCode().value()).isEqualTo(200);
 

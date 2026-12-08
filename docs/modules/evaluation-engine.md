@@ -98,6 +98,8 @@ V1按executionOrder串行推进同一Run的算子，不做通用依赖DAG；不�
 
 {verdict,score,reason,evidence,result,generatedBy}。证据引用eventId、artifactId或样本字段路径，服务端校验引用归属。verdict=FAIL表示质量失败，不能因此让Job.status=FAILED。运行异常无最终Result，保留Attempt错误，耗尽后Job FAILED。
 
+**evidence 只放引用，不放过程。** 允许的四种是 `{type:event,eventId}`、`{type:artifact,artifactId}`、`{type:casePath,path}`（`input./expected./metadata.` 开头）、`{type:outputPath,path}`、`{type:usagePath,path}`（`usage.` 开头），其余类型整条结果 400。执行阶段（检查出提交、补丁应用、还原测试、合入隐藏用例、pytest 退出码）属于**过程**，写在 `result.stages` 里；把 `{"stage": ...}` 塞进 evidence 会被服务端拒掉，而且是在"跑了十几分钟之后"才拒——所以 `pytest.repo` 的 evidence 固定是 `output.patch` 与 `expected.testPatch` 两条引用，配一条单测按契约逐项断言。
+
 required只决定技术完成条件；门禁规则决定是否通过质量标准。required的NOT_APPLICABLE仍是算子正常完成，但质量门禁默认不能把它当通过。taskOutcome来源在PlanVersion.config中仅允许一个明确注册的任务检查算子；未指定则保留Runner或来源的UNKNOWN/明确结果。
 
 ## Judge实施

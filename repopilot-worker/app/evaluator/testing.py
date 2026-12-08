@@ -218,6 +218,11 @@ class TestCommand:
         workspace_root = Path(tempfile.mkdtemp(prefix="repopilot-repo-"))
         workdir = workspace_root / "repo"
         stages: list[dict[str, Any]] = []
+        # 结论引用的是这两样东西：被判分的补丁，与合进去的隐藏用例。
+        # 只有能点回去的引用才配叫证据；执行细节留在 result.stages。
+        evidence: list[dict[str, Any]] = [{"type": "outputPath", "path": "patch"}]
+        if test_patch:
+            evidence.append({"type": "casePath", "path": "expected.testPatch"})
         result: dict[str, Any] = {
             "commandKey": spec.key,
             "baseCommit": repo_spec.base_commit,
@@ -245,7 +250,7 @@ class TestCommand:
                     return self._outcome(
                         "FAIL", 0.0, "Agent 补丁无法应用到基线提交",
                         stages, {**result, "stage": "apply_agent_patch"},
-                        int((time.monotonic() - started) * 1000))
+                        int((time.monotonic() - started) * 1000), evidence)
                 stages.append({"stage": "apply_agent_patch", "ok": True})
             else:
                 stages.append({"stage": "apply_agent_patch", "ok": True,
@@ -276,6 +281,8 @@ class TestCommand:
 
             argv = [*spec.argv, *test_paths]
             completed = self._exec(spec, argv, workdir, timeout, timeout_code="PYTEST_TIMEOUT")
+            stages.append({"stage": "run_pytest", "ok": True,
+                           "exitCode": completed.returncode, "argv": argv[1:]})
         finally:
             git_workspace.remove_tree(workspace_root)
 
@@ -286,7 +293,7 @@ class TestCommand:
             "stdout": _clip(completed.stdout),
             "stderr": _clip(completed.stderr),
         })
-        return self._repo_verdict(completed, elapsed_ms, stages, result)
+        return self._repo_verdict(completed, elapsed_ms, stages, result, evidence)
 
     def _agent_patch(self, data: EvaluationInput) -> str | EvaluationOutcome:
         """取 ``output.patch``；取不到时返回一个结论，取到了返回补丁文本。"""
@@ -333,7 +340,8 @@ class TestCommand:
         return checked
 
     def _repo_verdict(self, completed: subprocess.CompletedProcess, elapsed_ms: int,
-                      stages: list[dict[str, Any]], result: dict[str, Any]) -> EvaluationOutcome:
+                      stages: list[dict[str, Any]], result: dict[str, Any],
+                      evidence: list[dict[str, Any]]) -> EvaluationOutcome:
         """退出码 → 结论。
 
         ``2``（收集/语法/Import 错误）判 **FAIL** 而不是技术故障：Agent 把代码改出
@@ -351,15 +359,15 @@ class TestCommand:
                     "拒绝把它判成通过",
                     retryable=False)
             return self._outcome("PASS", 1.0, f"隐藏验收用例全部通过（{passed} passed）",
-                                 stages, result, elapsed_ms)
+                                 stages, result, elapsed_ms, evidence)
 
         if code == EXIT_TESTS_FAILED:
             return self._outcome("FAIL", 0.0, "隐藏验收用例未通过",
-                                 stages, result, elapsed_ms)
+                                 stages, result, elapsed_ms, evidence)
         if code == EXIT_INTERRUPTED:
             return self._outcome("FAIL", 0.0,
                                  "pytest 收集阶段就失败了（语法错误 / Import 失败 / 用例被中断）",
-                                 stages, result, elapsed_ms)
+                                 stages, result, elapsed_ms, evidence)
         if code == EXIT_INTERNAL_ERROR:
             raise EvaluationDependencyError(
                 "PYTEST_INTERNAL_ERROR", "pytest 自身内部错误（退出码 3），与修复质量无关",
@@ -375,7 +383,7 @@ class TestCommand:
                 retryable=False)
         return self._outcome("INDETERMINATE", None,
                              f"pytest 以非预期退出码 {code} 结束，无法区分断言失败与工具故障",
-                             stages, result, elapsed_ms)
+                             stages, result, elapsed_ms, evidence)
 
     # ------------------------------------------------------------------ 判定
 
@@ -411,10 +419,19 @@ class TestCommand:
     @staticmethod
     def _outcome(verdict: str, score: float | None, reason: str,
                  stages: list[dict[str, Any]], result: dict[str, Any],
-                 elapsed_ms: int) -> EvaluationOutcome:
+                 elapsed_ms: int,
+                 evidence: list[dict[str, Any]] | None = None) -> EvaluationOutcome:
+        """``stages`` 是给人看的执行过程，**不是**契约里的 evidence。
+
+        服务端的 evidence 是**引用**（event / artifact / casePath / outputPath /
+        usagePath），带 ``type`` 与指向字段；把 ``{"stage": ...}`` 直接塞进去会被
+        校验拒掉整条结果（400 "不支持的证据类型: null"）。过程放 ``result.stages``，
+        evidence 只放"这条结论引用的是哪份补丁、哪份隐藏用例"。
+        """
         payload = {**result, "stages": stages, "elapsedMs": elapsed_ms}
         return EvaluationOutcome(verdict=verdict, score=score, reason=reason,
-                                 evidence=stages, result=payload, generated_by="TEST")
+                                 evidence=list(evidence or []), result=payload,
+                                 generated_by="TEST")
 
     # ------------------------------------------------------------------ 进程
 

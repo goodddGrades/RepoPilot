@@ -14,9 +14,13 @@ empty             退出码 0 但内容为空
 crash             退出码 2，stderr 里含疑似凭据（验证脱敏）
 notjson           输出不是 JSON（验证协议错误处理）
 upstream-error    is_error 信封（验证上游错误可重试）
+max-turns        轮次耗尽：非 0 退出码 + ``terminal_reason=max_turns``（验证不重试）
+denied-write     退出码 0、没改文件、``permission_denials`` 里记着 Edit（验证空补丁诊断）
+usage-openai     OpenAI 命名的 usage（验证字段别名兼容）
 hang              长时间挂起（验证超时）
 child             派生子进程后挂起（验证进程组清理）
 coder            在当前目录里改文件（验证代码修复模式与补丁采集）
+apply-file       把 STUB_SOURCE_FILE 复制到 STUB_EDIT_FILE（模拟"套用一份已知修复"）
 ===============  ==========================================================
 """
 
@@ -72,6 +76,52 @@ def main() -> int:
 
     if MODE == "upstream-error":
         emit({"is_error": True, "result": "upstream overloaded"})
+        return 0
+
+    if MODE == "apply-file":
+        # 用于端到端演练：把一份准备好的源文件覆盖进工作区，等价于"Agent 套用了正确修复"。
+        # 走文件而不是环境变量，是为了绕开多行内容在命令行/环境里的转义问题。
+        source = os.environ["STUB_SOURCE_FILE"]
+        target = os.environ["STUB_EDIT_FILE"]
+        with open(source, encoding="utf-8") as handle:
+            text = handle.read()
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        emit({"is_error": False, "result": f"已按参考实现更新 {target}。",
+              "subtype": "success", "num_turns": 3,
+              "usage": {"input_tokens": 1200, "output_tokens": 180},
+              "total_cost_usd": 0.012})
+        return 0
+
+    if MODE == "max-turns":
+        # 真实 claude 在撞上 --max-turns 时就是这个形态：退出码 1、
+        # is_error=true、terminal_reason=max_turns。改动可能已经写进去了。
+        edited = os.environ.get("STUB_EDIT_FILE", "")
+        if edited:
+            with open(edited, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(os.environ.get("STUB_EDIT_TEXT", ""))
+        emit({"is_error": True, "result": None, "subtype": "error_max_turns",
+              "terminal_reason": "max_turns", "num_turns": 9,
+              "usage": {"input_tokens": 500, "output_tokens": 40},
+              "total_cost_usd": 0.03})
+        return 1
+
+    if MODE == "denied-write":
+        emit({"is_error": False, "result": "我需要修改文件，但被拒绝了。",
+              "subtype": "success", "num_turns": 2,
+              "permission_denials": [{"tool_name": "Edit", "tool_use_id": "x",
+                                      "tool_input": {"file_path": "pkg/core.py"}}],
+              "usage": {"input_tokens": 30, "output_tokens": 9}})
+        return 0
+
+    if MODE == "usage-openai":
+        # 兼容 OpenAI 命名的 CLI：prompt_tokens / completion_tokens / 嵌套的 cached_tokens
+        emit({"is_error": False, "result": "done",
+              "usage": {"prompt_tokens": 120, "completion_tokens": 30,
+                        "total_tokens": 150,
+                        "prompt_tokens_details": {"cached_tokens": 64}},
+              "cost_usd": 0.004})
         return 0
 
     if MODE == "empty":

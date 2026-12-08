@@ -57,7 +57,7 @@ public record WorkerCapabilities(List<RunnerType> runners, List<String> evaluato
                 }
                 if (!RunnerRegistry.isRegisteredType(type)) {
                     throw BusinessException.field("capabilities",
-                            "Runner 未注册（V1 仅支持 MOCK）: " + name);
+                            RunnerRegistry.unregisteredHint(type));
                 }
                 runners.add(type);
             } else if ("EVAL".equals(prefix)) {

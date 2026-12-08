@@ -58,6 +58,9 @@ def build_runner(settings: Settings) -> Runner | None:
             allowed_tools=settings.runner_cli_allowed_tools or None,
             max_turns=settings.runner_cli_max_turns,
             flavor=settings.runner_cli_flavor,
+            # 无头模式没有 TTY：不放行文件编辑，Agent 就只能读不能写，
+            # 代码修复样本会稳定产出空补丁且退出码为 0（看起来像"不用改"）。
+            permission_mode=settings.runner_cli_permission_mode or None,
             # 代码修复样本要检出仓库；不配这一项时 Runner 会在拿到 repoUrl 的样本上
             # 明确报 REPO_NOT_CONFIGURED，而不是跑到一半才发现没法检出。
             repo_options=settings.repo_options(),
