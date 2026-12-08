@@ -41,10 +41,24 @@ python tools/bench/verify_bench.py          # 双态自检（基线必 FAIL、�
 # 3. 端到端：把导出的样本喂给 Worker 的 pytest.repo 算子
 python tools/bench/e2e_smoke.py             # 全量；也可 `e2e_smoke.py bench-semver-range`
 
-# 4. 走完整平台（服务端 + Worker）建实验并开始，再用 Worker 的
-#    POST /worker/run-once 领取执行；只建实验、不跑 Agent
+# 4. 走完整平台（服务端 + Worker）建实验并开始；只建实验、不跑 Agent
 python tools/bench/e2e_custom_run.py bench-semver-range
+
+# 5. 建实验并一路跑到出结论（自动 POST /worker/run-once 直到没有排队中的 Run）
+python tools/bench/e2e_custom_run.py --execute
+python tools/bench/e2e_custom_run.py bench-path-matcher --execute
 ```
+
+`--execute` 会打印提交时的状态行，能直接看出是"模型没改对"还是"根本没跑起来"：
+
+| 输出 | 含义 |
+| --- | --- |
+| `COMPLETED \| PASS 1.0 \| 隐藏验收用例全部通过` | 真跑通 |
+| `COMPLETED \| FAIL 0.0 \| ...` | 跑通了，但补丁不对 |
+| `RUNNER_NOT_AUTHENTICATED` | CLI 没登录，去本机终端跑一次 `codebuddy`（交互式） |
+| `RUNNER_UPSTREAM_ERROR` | 上游拒绝/欠费，`errorMessage` 里是上游原文 |
+
+Worker 地址默认 `http://127.0.0.1:18000`，用 `E2E_WORKER_BASE` 改。
 
 三者的分工是**三层防线**，少一层就会出现"看起来都对，实际全错"：
 

@@ -72,14 +72,17 @@ PROCESS_EXIT_GRACE_SECONDS = 10.0
 
 #: 已知的 CLI 形态。``envelope`` 决定怎么解析 stdout；
 #: ``permission_flag`` 是"无头模式自动放行"对应的参数，``None`` 表示该 CLI
-#: 的参数体系不同（codex 用 sandbox 策略而不是权限模式），不猜。
+#: 的参数体系不同（codex 用 sandbox 策略而不是权限模式），不猜；
+#: ``port_flag`` 是该 CLI 的本地 server 端口参数——codebuddy 每次启动都要起
+#: 一个本地 server，不给端口就固定去抢 49813，而同机跑着的 WorkBuddy（内核同为
+#: codebuddy）正占着它，于是每次都在"连模型之前"就失败。claude 无此参数。
 _FLAVORS: dict[str, dict[str, Any]] = {
     "claude": {"envelope": "json", "exec_subcommand": None,
-               "permission_flag": "--permission-mode"},
+               "permission_flag": "--permission-mode", "port_flag": None},
     "codebuddy": {"envelope": "json", "exec_subcommand": None,
-                  "permission_flag": "--permission-mode"},
+                  "permission_flag": "--permission-mode", "port_flag": "--port"},
     "codex": {"envelope": "jsonl", "exec_subcommand": ("exec", "--json", "-"),
-              "permission_flag": None},
+              "permission_flag": None, "port_flag": None},
 }
 
 #: 代码修复样本默认放行的工具。
@@ -95,6 +98,7 @@ class _Flavor:
     envelope: str
     exec_subcommand: tuple[str, ...] | None
     permission_flag: str | None = None
+    port_flag: str | None = None
 
 
 class CliCodingAgentRunner(Runner):
@@ -106,7 +110,8 @@ class CliCodingAgentRunner(Runner):
                  extra_args: list[str] | None = None, allowed_tools: str | None = None,
                  max_turns: int = 8, flavor: str = "auto",
                  repo_options: RepoOptions | None = None,
-                 permission_mode: str | None = "acceptEdits") -> None:
+                 permission_mode: str | None = "acceptEdits",
+                 server_port: str | None = "0") -> None:
         self.executable = executable
         self.workdir_root = workdir_root
         self.extra_args = list(extra_args or [])
@@ -115,6 +120,7 @@ class CliCodingAgentRunner(Runner):
         self.flavor = _resolve_flavor(executable, flavor)
         self.repo_options = repo_options
         self.permission_mode = (permission_mode or "").strip() or None
+        self.server_port = (server_port or "").strip() or None
         self._version: str | None = None
 
     # ------------------------------------------------------------------ 探测
@@ -159,7 +165,7 @@ class CliCodingAgentRunner(Runner):
         argv = _build_argv(self.flavor, executable, self.extra_args,
                            self.max_turns, allowed_tools,
                            request.agent_config.get("cliArgs") or [],
-                           self.permission_mode)
+                           self.permission_mode, self.server_port)
         started = time.monotonic()
         try:
             head = self._prepare(run_dir, spec, emit)
@@ -334,13 +340,18 @@ def _resolve_flavor(executable: str, configured: str) -> _Flavor:
 
 def _build_argv(flavor: _Flavor, executable: str, extra_args: list[str], max_turns: int,
                 allowed_tools: str | None, cli_args: Any,
-                permission_mode: str | None = None) -> list[str]:
+                permission_mode: str | None = None,
+                server_port: str | None = None) -> list[str]:
     """构造 argv。平台固定参数在前、样本提供的附加参数在后。"""
     argv = [executable, *extra_args]
     if flavor.exec_subcommand:
         argv.extend(flavor.exec_subcommand)
     else:
         argv += ["-p", "--output-format", "json", "--max-turns", str(max_turns)]
+        # 本地 server 端口：``0`` 表示由系统分配。同机有别的 codebuddy 内核进程
+        # （例如 WorkBuddy 自己）时，不给端口会固定去抢 49813 而在连模型前就失败。
+        if flavor.port_flag and server_port:
+            argv += [flavor.port_flag, server_port]
         # 权限模式必须在工具白名单之前：它决定"没在名单里的工具"是拒绝还是询问。
         # 无头模式下"询问"等于"拒绝"，所以这个参数缺了就只能读不能写。
         if permission_mode and flavor.permission_flag:
@@ -519,6 +530,25 @@ def _parse_stdout(stdout: str, flavor: _Flavor) -> dict[str, Any]:
     return payload
 
 
+#: "没登录"的文案特征。CLI 在这种状态下**退出码是 0**、stdout 为空、错误只写
+#: 在 stderr——如果不单独识别，会被归给"输出不是合法 JSON"，用户看到的是一句
+#: 莫名其妙的技术失败，而不是"去登录一下"。这类失败重试也不会好，不可重试。
+_AUTH_MARKERS = ("authentication required", "not logged in", "please log in",
+                 "please use /login", "unauthorized", "no credentials")
+
+
+def _looks_unauthenticated(stdout: str, stderr: str) -> bool:
+    """只在**读不出结构化输出**时才判定：正常输出里提到认证字样不算。"""
+    if stdout and stdout.strip():
+        try:
+            if isinstance(json.loads(stdout), dict):
+                return False
+        except json.JSONDecodeError:
+            pass
+    text = f"{stdout}\n{stderr}".lower()
+    return any(marker in text for marker in _AUTH_MARKERS)
+
+
 def _load_object(stdout: str, flavor: _Flavor) -> dict[str, Any] | None:
     """只解析，不判错。读不懂返回 ``None``——由调用方决定这算不算失败。"""
     if flavor.envelope == "json":
@@ -541,6 +571,13 @@ def _interpret(completed: subprocess.CompletedProcess, flavor: _Flavor,
     * **其他非 0**：CLI 崩了、认证过期、上游 5xx。这才是可重试的技术失败。
     """
     stderr = _clip(completed.stderr, MAX_STDERR_CHARS)
+    if _looks_unauthenticated(completed.stdout, completed.stderr or ""):
+        message = (f"{flavor.name} CLI 未登录：在本机终端直接运行 `{flavor.name}`"
+                   "（交互式）完成登录后重试。-p 非交互模式无法登录，"
+                   "也没有 TTY 可以弹授权窗。")
+        emit("ERROR", {"errorCode": "RUNNER_NOT_AUTHENTICATED", "message": message})
+        raise RunnerFailure("RUNNER_NOT_AUTHENTICATED", message, retryable=False)
+
     if completed.returncode == 0:
         return _parse_stdout(completed.stdout, flavor), None
 

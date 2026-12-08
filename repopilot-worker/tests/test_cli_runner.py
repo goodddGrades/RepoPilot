@@ -194,6 +194,26 @@ def test_malformed_response_is_non_retryable(monkeypatch: pytest.MonkeyPatch) ->
     assert excinfo.value.retryable is False, "协议不兼容重试没有意义"
 
 
+def test_unauthenticated_cli_is_named_not_reported_as_malformed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """未登录时 CLI 退出码是 0、stdout 为空、错误只在 stderr。
+
+    不单独识别就会被归给"输出不是合法 JSON 对象"：用户看到的是一句莫名其妙的
+    技术失败，而真正该做的是"去登录一次"。重试也不会好，所以不可重试。
+    """
+    monkeypatch.setenv("STUB_MODE", "unauthenticated")
+    emit, _ = collect()
+
+    with pytest.raises(RunnerFailure) as excinfo:
+        run_stub(emit)
+
+    assert excinfo.value.error_code == "RUNNER_NOT_AUTHENTICATED"
+    assert excinfo.value.retryable is False
+    # 消息要给"下一步做什么"，而不是照抄 CLI 那句 `Please use /login command`：
+    # -p 模式里根本没有 /login 可用，照着敲只会再失败一次。
+    assert "`claude`" in str(excinfo.value)
+
+
 def test_upstream_error_envelope_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STUB_MODE", "upstream-error")
     emit, _ = collect()
@@ -706,6 +726,34 @@ def test_permission_mode_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> N
     argv = _argv_of(monkeypatch, permission_mode=None)
 
     assert "--permission-mode" not in argv
+
+
+def test_codebuddy_gets_an_explicit_server_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """codebuddy 每次启动都要起一个本地 server，不给端口就固定抢 49813。
+
+    同机若还跑着别的 codebuddy 内核进程（WorkBuddy 自己就是），它正占着 49813，
+    于是每次都在"连模型之前"就失败：``Failed to start server. Is port 49813
+    in use?``——看起来像模型/网络问题，实际是端口冲突。
+    """
+    argv = _argv_of(monkeypatch, flavor="codebuddy")
+
+    assert argv[argv.index("--port") + 1] == "0"
+
+
+def test_claude_is_not_given_a_port_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """claude 没有这个参数，下发了会让它直接退出。"""
+    argv = _argv_of(monkeypatch)
+
+    assert "--port" not in argv
+
+
+def test_server_port_can_be_pinned_or_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """要固定端口便于排查时可以指定；CLI 不认时也可以关掉。"""
+    pinned = _argv_of(monkeypatch, flavor="codebuddy", server_port="18099")
+    assert pinned[pinned.index("--port") + 1] == "18099"
+
+    off = _argv_of(monkeypatch, flavor="codebuddy", server_port=None)
+    assert "--port" not in off
 
 
 def test_openai_style_usage_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:

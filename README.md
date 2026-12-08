@@ -514,9 +514,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 # 1) 建好确定性题库（默认落在 var/repos/repopilot-bench）
 python tools/bench/build_repo.py
 
-# 2) 声明 CUSTOM 能力启动 Worker；claude / codebuddy 由 flavor 区分
+# 2) 声明 CUSTOM 能力启动 Worker；claude / codebuddy 由可执行文件名或 flavor 区分
 WORKER_CAPABILITIES=RUN:CUSTOM,EVAL:test.command,EVAL:output.non_empty \
-WORKER_RUNNER_CLI=claude \
+WORKER_RUNNER_CLI=codebuddy \
 WORKER_RUNNER_CLI_FLAVOR=auto \
 WORKER_REPO_ALLOW_REMOTE=false \
 uvicorn app.main:app --host 0.0.0.0 --port 8000
@@ -525,6 +525,16 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 `WORKER_RUNNER_CLI_PERMISSION_MODE` 默认 `acceptEdits`——无头 `-p` 没有 TTY，不放行文件编辑时
 Agent 只能读不能写，会稳定产出空补丁且退出码为 0。要让它自己跑测试自测，把
 `WORKER_RUNNER_CLI_ALLOWED_TOOLS` 显式设成 `Read,Write,Edit,Glob,Grep,Bash`。
+
+**codebuddy 必须先登录一次**：OAuth 只能在交互式 TUI 里完成（直接跑 `codebuddy`，选
+Chinese Site，浏览器授权），`-p` 非交互模式没有 TTY，也没有 `/login` 可用。未登录时 CLI
+的退出码是 **0**、错误只在 stderr，Worker 会明确报 `RUNNER_NOT_AUTHENTICATED`，而不是含糊地
+说"输出不是合法 JSON"。
+
+**同机跑着 WorkBuddy 时要给独立端口**：codebuddy 每次启动都要起一个本地 server，不给端口就
+固定去抢 `49813`，而 WorkBuddy（内核同为 codebuddy）正占着它，表现为**连模型之前**就失败：
+`Failed to start server. Is port 49813 in use?`。`WORKER_RUNNER_CLI_SERVER_PORT` 默认 `0`
+（由系统分配空闲端口），一般不需要改；要固定端口便于排查时再填具体数字。
 
 AgentVersion 的 `runnerType` 选 `CUSTOM` 才能被这类 Worker 领到；`CODEX` 没有专用适配器，
 需要跑 Codex CLI 时用 `CUSTOM` + `WORKER_RUNNER_CLI_FLAVOR=codex`。

@@ -13,6 +13,7 @@ structured        返回带 ```json 代码块的结构化答案
 empty             退出码 0 但内容为空
 crash             退出码 2，stderr 里含疑似凭据（验证脱敏）
 notjson           输出不是 JSON（验证协议错误处理）
+unauthenticated   退出码 0、stdout 空、stderr 提示未登录（验证单独识别为"去登录"）
 upstream-error    is_error 信封（验证上游错误可重试）
 max-turns        轮次耗尽：非 0 退出码 + ``terminal_reason=max_turns``（验证不重试）
 denied-write     退出码 0、没改文件、``permission_denials`` 里记着 Edit（验证空补丁诊断）
@@ -72,6 +73,13 @@ def main() -> int:
 
     if MODE == "notjson":
         print("this is definitely not json")
+        return 0
+
+    if MODE == "unauthenticated":
+        # codebuddy 未登录时就是这个形态：退出码 0、stdout 空、错误只在 stderr。
+        # 不单独识别就会归给"输出不是合法 JSON 对象"，用户看不到"去登录"这条指引。
+        print("Authentication required. Please use /login command to sign in to your account",
+              file=sys.stderr)
         return 0
 
     if MODE == "upstream-error":

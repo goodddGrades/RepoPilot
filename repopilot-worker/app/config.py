@@ -119,6 +119,12 @@ class Settings(BaseSettings):
     # 留空表示不传该参数（例如某 CLI 不支持）。
     runner_cli_permission_mode: str = Field(
         default="acceptEdits", validation_alias="WORKER_RUNNER_CLI_PERMISSION_MODE")
+    # 该 CLI 本地 server 的端口。``0`` = 由系统分配空闲端口。
+    # codebuddy 每次启动都要起一个本地 server，不给端口就固定抢 49813；
+    # 同机若还跑着别的 codebuddy 内核进程（例如 WorkBuddy 自己），就会在
+    # "连模型之前"报 "Is port 49813 in use?" 而失败。claude 无此参数，会被忽略。
+    runner_cli_server_port: str = Field(
+        default="0", validation_alias="WORKER_RUNNER_CLI_SERVER_PORT")
     runner_cli_max_turns: int = Field(default=8, validation_alias="WORKER_RUNNER_CLI_MAX_TURNS")
     # 每次 Attempt 的工作目录根；留空表示用系统临时目录，每次 Attempt 独立且用后删除。
     runner_workdir_root: str = Field(default="", validation_alias="WORKER_RUNNER_WORKDIR_ROOT")

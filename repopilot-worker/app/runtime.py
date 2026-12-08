@@ -61,6 +61,9 @@ def build_runner(settings: Settings) -> Runner | None:
             # 无头模式没有 TTY：不放行文件编辑，Agent 就只能读不能写，
             # 代码修复样本会稳定产出空补丁且退出码为 0（看起来像"不用改"）。
             permission_mode=settings.runner_cli_permission_mode or None,
+            # 本地 server 端口。默认 0（系统分配）：同机跑着 WorkBuddy 时它占着
+            # 49813，不给端口会在连模型之前就失败。
+            server_port=settings.runner_cli_server_port or None,
             # 代码修复样本要检出仓库；不配这一项时 Runner 会在拿到 repoUrl 的样本上
             # 明确报 REPO_NOT_CONFIGURED，而不是跑到一半才发现没法检出。
             repo_options=settings.repo_options(),
