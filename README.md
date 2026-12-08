@@ -542,6 +542,23 @@ Chinese Site，浏览器授权），`-p` 非交互模式没有 TTY，也没有 `
 `Failed to start server. Is port 49813 in use?`。`WORKER_RUNNER_CLI_SERVER_PORT` 默认 `0`
 （由系统分配空闲端口），一般不需要改；要固定端口便于排查时再填具体数字。
 
+**在 WorkBuddy 里跑 Worker 时，子进程环境会被清洗**：WorkBuddy 会往它启动的进程注入一整套
+`CODEBUDDY_*` / `WORKBUDDY_*` / `CLIENT_INFO_*` 变量（含 `NODE_OPTIONS=--require=...shim`），
+把自己的产品身份强加给同内核的 CLI。带着这些变量，codebuddy 会以 `workbuddy-desktop` 身份去读
+桌面端那份**加密**凭据（`AtRestEncryption missing-key`），拿到 `hasAccessToken=false`，
+于是每次请求都 401 `Authentication required`——**用户明明登录过，却怎么都跑不起来**。
+Worker 已经自动剥离这些前缀的变量（以及 `NODE_OPTIONS` / `BASH_ENV` / `PYTHONPATH`），
+代理、证书、PATH 照旧保留，不需要额外配置。
+
+**轮次上限别按 claude 的经验给**：`WORKER_RUNNER_CLI_MAX_TURNS` 默认 `30`。真实改代码任务要
+"读文件 → 改 → 自测" 好几轮，给 8 轮经常在动手之前就用完。另注意 codebuddy 撞上限的形态比 claude
+隐蔽得多：**退出码 0、stdout 全空**，只有 stderr 里一行 `Max turns (N) exceeded`；不单独识别
+就会报成"输出不是合法 JSON"，把"任务没做完"伪装成"协议不兼容"。
+
+**codebuddy 的 `--output-format json` 给的是会话数组**，不是 claude 那种单个对象：数组里依次是
+user message / reasoning / assistant message，最后才是 `{"type": "result", ...}`。Worker 会显式
+找 `type=result` 那一项，字段（`usage` / `num_turns` / `permission_denials`）与 claude 一致。
+
 AgentVersion 的 `runnerType` 选 `CUSTOM` 才能被这类 Worker 领到；`CODEX` 没有专用适配器，
 需要跑 Codex CLI 时用 `CUSTOM` + `WORKER_RUNNER_CLI_FLAVOR=codex`。
 

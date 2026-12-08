@@ -16,12 +16,15 @@ notjson           输出不是 JSON（验证协议错误处理）
 unauthenticated   退出码 0、stdout 空、stderr 提示未登录（验证单独识别为"去登录"）
 upstream-error    is_error 信封（验证上游错误可重试）
 max-turns        轮次耗尽：非 0 退出码 + ``terminal_reason=max_turns``（验证不重试）
+max-turns-silent 轮次耗尽但退出码 0、stdout 空、只有 stderr（codebuddy 的真实形态）
 denied-write     退出码 0、没改文件、``permission_denials`` 里记着 Edit（验证空补丁诊断）
 usage-openai     OpenAI 命名的 usage（验证字段别名兼容）
 hang              长时间挂起（验证超时）
 child             派生子进程后挂起（验证进程组清理）
 coder            在当前目录里改文件（验证代码修复模式与补丁采集）
 apply-file       把 STUB_SOURCE_FILE 复制到 STUB_EDIT_FILE（模拟"套用一份已知修复"）
+env-probe        输出"这些环境变量在本进程里存不存在"（验证子进程环境被清洗）
+codebuddy-array  输出整个会话数组、结果信封在末尾（验证 codebuddy 的 json 形态）
 ===============  ==========================================================
 """
 
@@ -75,6 +78,31 @@ def main() -> int:
         print("this is definitely not json")
         return 0
 
+    if MODE == "env-probe":
+        # 只报告"在不在"，不打印值：验证宿主注入的身份变量没被继承下来。
+        keys = ("CODEBUDDY_CONFIG_DIR", "CODEBUDDY_HOST", "CLIENT_INFO_PLUGIN_NAME",
+                "WORKBUDDY_APP_VERSION", "ACC_PRODUCT_CONFIG_PATH",
+                "NODE_OPTIONS", "BASH_ENV", "PYTHONPATH", "PATH")
+        print(json.dumps({"env": {key: key in os.environ for key in keys}}))
+        return 0
+
+    if MODE == "codebuddy-array":
+        # codebuddy 的 --output-format json 给的是**整个会话数组**（格式化过多行），
+        # 结果信封在末尾的 {"type": "result"}，字段与 claude 的单个对象一致。
+        # 把数组当对象解析会误判成 RUNNER_RESPONSE_MALFORMED。
+        print(json.dumps([
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "fix add()"}]},
+            {"type": "reasoning", "content": "let me look"},
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "done"}]},
+            {"type": "result", "subtype": "success", "is_error": False, "result": "done",
+             "usage": {"input_tokens": 100, "output_tokens": 20,
+                       "cache_creation_input_tokens": 0, "cache_read_input_tokens": 40},
+             "total_cost_usd": 0.01, "num_turns": 3, "permission_denials": []},
+        ], indent=2))
+        return 0
+
     if MODE == "unauthenticated":
         # codebuddy 未登录时就是这个形态：退出码 0、stdout 空、错误只在 stderr。
         # 不单独识别就会归给"输出不是合法 JSON 对象"，用户看不到"去登录"这条指引。
@@ -114,6 +142,17 @@ def main() -> int:
               "usage": {"input_tokens": 500, "output_tokens": 40},
               "total_cost_usd": 0.03})
         return 1
+
+    if MODE == "max-turns-silent":
+        # 真实 codebuddy 撞上 --max-turns 时的形态，比 claude 隐蔽得多：
+        # 退出码 **0**、stdout **完全为空**，只在 stderr 留一行。
+        # 不单独识别就会一路走到"输出不是合法 JSON"，把"没做完"报成"协议坏了"。
+        edited = os.environ.get("STUB_EDIT_FILE", "")
+        if edited:
+            with open(edited, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(os.environ.get("STUB_EDIT_TEXT", ""))
+        print("Max turns (8) exceeded", file=sys.stderr)
+        return 0
 
     if MODE == "denied-write":
         emit({"is_error": False, "result": "我需要修改文件，但被拒绝了。",

@@ -756,6 +756,65 @@ def test_server_port_can_be_pinned_or_disabled(monkeypatch: pytest.MonkeyPatch) 
     assert "--port" not in off
 
 
+# ------------------------------------------- 宿主 IDE 注入的身份变量不能传给 CLI
+
+
+def _host_injected(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """模拟在 WorkBuddy 里跑 Worker 时，子进程会继承到的那些变量。"""
+    injected = {
+        "CODEBUDDY_CONFIG_DIR": r"C:\Users\x\.workbuddy",
+        "CODEBUDDY_HOST": "workbuddy-desktop",
+        "CLIENT_INFO_PLUGIN_NAME": "workbuddy-desktop",
+        "WORKBUDDY_APP_VERSION": "5.8.1",
+        "ACC_PRODUCT_CONFIG_PATH": r"C:\Temp\spill\product.json",
+        "NODE_OPTIONS": '--require="D:/WorkBuddy/resources/app.asar.unpacked/shim/x.cjs"',
+        "BASH_ENV": "D:/WorkBuddy/resources/app.asar.unpacked/shim/shell.sh",
+        "PYTHONPATH": "D:/WorkBuddy/resources/app.asar.unpacked/shim",
+    }
+    for key, value in injected.items():
+        monkeypatch.setenv(key, value)
+    return injected
+
+
+def test_child_process_does_not_inherit_host_identity(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """宿主 IDE 的身份变量必须挡在 CLI 外面。
+
+    带着 ``CLIENT_INFO_PLUGIN_NAME=workbuddy-desktop`` / ``NODE_OPTIONS=--require=shim``
+    时，codebuddy 会以桌面端身份去读**加密**凭据（``AtRestEncryption missing-key``），
+    拿到 ``hasAccessToken=false``，于是每次请求都 401 "Authentication required"——
+    用户明明登录过，却怎么都跑不起来。系统变量则必须保留，否则 CLI 起不来。
+    """
+    from app.runner import cli_coding_agent
+
+    injected = _host_injected(monkeypatch)
+    monkeypatch.setenv("STUB_MODE", "env-probe")
+
+    completed = cli_coding_agent._spawn(
+        [sys.executable, str(STUB_CLI)], "", tmp_path, 60)
+
+    probe = json.loads(completed.stdout)["env"]
+    for key in injected:
+        assert probe[key] is False, f"{key} 不该出现在 CLI 子进程里"
+    assert probe["PATH"] is True, "PATH 必须保留，否则 CLI 根本起不来"
+
+
+def test_clean_env_keeps_system_and_network_variables(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """清洗只针对身份变量：代理、证书、PATH 这些还得原样传下去。"""
+    from app.runner import cli_coding_agent
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("NODE_EXTRA_CA_CERTS", r"C:\certs\bundle.pem")
+    monkeypatch.setenv("CODEBUDDY_MCP_CONFIG", "{}")
+
+    env = cli_coding_agent._clean_env()
+
+    assert env.get("HTTP_PROXY") == "http://127.0.0.1:7890"
+    assert env.get("NODE_EXTRA_CA_CERTS") == r"C:\certs\bundle.pem"
+    assert "CODEBUDDY_MCP_CONFIG" not in env
+
+
 def test_openai_style_usage_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
     """同一个数字在不同 CLI 里叫法不同：只认 Anthropic 命名会把用量记成"没有"。"""
     monkeypatch.setenv("STUB_MODE", "usage-openai")
@@ -770,6 +829,58 @@ def test_openai_style_usage_is_normalized(monkeypatch: pytest.MonkeyPatch) -> No
     # 显式 total 优先：prompt+completion 已经把缓存命中包含在内，再相加会算两遍
     assert usage["totalTokens"] == 150
     assert usage["costUsd"] == 0.004
+
+
+# ------------------------------------ codebuddy 的 json 是"会话数组"而不是"单个对象"
+
+
+def test_codebuddy_session_array_is_unwrapped() -> None:
+    """``--output-format json`` 在 codebuddy 上是整个会话数组。
+
+    数组里依次是 user message / reasoning / assistant message，最后才是
+    ``{"type": "result"}``。把它当单个对象解析会直接判
+    ``RUNNER_RESPONSE_MALFORMED``——明明跑成功了却记成协议错误。
+    """
+    from app.runner.cli_coding_agent import _load_object, _resolve_flavor
+
+    stdout = json.dumps([
+        {"type": "message", "role": "user", "content": []},
+        {"type": "reasoning", "content": "thinking"},
+        {"type": "result", "type_check": True, "subtype": "success",
+         "is_error": False, "result": "PONG",
+         "usage": {"input_tokens": 7, "output_tokens": 2}},
+    ])
+
+    payload = _load_object(stdout, _resolve_flavor("codebuddy", "codebuddy"))
+
+    assert payload is not None, "数组不能被判成'读不懂'"
+    assert payload["type"] == "result"
+    assert payload["result"] == "PONG"
+
+
+def test_unwrap_falls_back_to_last_object_for_unknown_shapes() -> None:
+    """没有 ``type=result`` 时退化成最后一个对象，而不是整条丢弃。"""
+    from app.runner.cli_coding_agent import _unwrap_envelope
+
+    assert _unwrap_envelope([{"a": 1}, {"b": 2}]) == {"b": 2}
+    assert _unwrap_envelope({"x": 1}) == {"x": 1}
+    assert _unwrap_envelope("not a payload") is None
+    assert _unwrap_envelope([]) is None
+
+
+def test_codebuddy_array_run_records_real_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """走完整 Runner 路径：数组信封拆开后，结论与用量都要正确落账。"""
+    monkeypatch.setenv("STUB_MODE", "codebuddy-array")
+    emit, _ = collect()
+
+    result = run_stub(emit)
+
+    assert result.task_outcome == "SUCCESS"
+    usage = result.usage or {}
+    assert usage["inputTokens"] == 100
+    assert usage["outputTokens"] == 20
+    assert usage["cacheReadInputTokens"] == 40
+    assert usage["costUsd"] == 0.01
 
 
 def test_max_turns_is_a_failure_but_not_a_retry(
@@ -798,6 +909,42 @@ def test_max_turns_is_a_failure_but_not_a_retry(
     assert output["numTurns"] == 9
     # 花钱了就要记账：失败的重试也要能算出成本
     assert (result.usage or {}).get("costUsd") == 0.03
+
+
+def test_silent_max_turns_is_not_a_protocol_error(
+        repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """codebuddy 撞轮次上限的表现比 claude 隐蔽：退出码 0、stdout 全空。
+
+    错误只在 stderr 里留一行 ``Max turns (8) exceeded``。不单独识别就会落到
+    "输出不是合法 JSON 对象"——把"任务没做完"伪装成"协议不兼容"，
+    排查方向整个跑偏，而且真正的问题（轮次给少了）永远不会浮出来。
+    """
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root),
+                          capture_output=True, env=_GIT_ENV).stdout.decode().strip()
+    monkeypatch.setenv("STUB_MODE", "max-turns-silent")
+    monkeypatch.setenv("STUB_EDIT_FILE", "pkg/core.py")
+    monkeypatch.setenv("STUB_EDIT_TEXT", FIXED_SOURCE)
+    emit, _ = collect()
+    runner = make_runner(workdir_root=str(repo_root.parent / "workspaces"))
+    runner.repo_options = git_workspace.RepoOptions(cache_dir=repo_root.parent)
+
+    result = runner.run(make_request({"question": "修 add()", "repoUrl": "cli-runner-repo",
+                                      "baseCommit": head}), emit)
+
+    assert result.task_outcome == "FAILURE", "轮次用完是任务结论，不是成功"
+    output = result.output or {}
+    assert "max-turns" in output["reason"], "理由要说清是轮次用完了"
+    assert "return left + right" in output["patch"], "已经写进去的改动照采，交给评测判"
+
+
+def test_max_turns_marker_is_recognised_in_stderr() -> None:
+    """只认"轮次"字样，不要把别的 stderr 也算进来。"""
+    from app.runner.cli_coding_agent import _looks_max_turns
+
+    assert _looks_max_turns("Max turns (8) exceeded")
+    assert _looks_max_turns("error: maximum number of turns reached")
+    assert not _looks_max_turns("Authentication required")
+    assert not _looks_max_turns("")
 
 
 def test_empty_patch_names_the_blocked_tool(

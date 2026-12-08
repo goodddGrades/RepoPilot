@@ -140,7 +140,8 @@ class CliCodingAgentRunner(Runner):
         try:
             completed = subprocess.run(  # noqa: S603 - 参数数组
                 [self._resolve(), "--version"], capture_output=True, text=True,
-                timeout=30, check=False, stdin=subprocess.DEVNULL)
+                timeout=30, check=False, stdin=subprocess.DEVNULL,
+                env=_clean_env())
         except (OSError, subprocess.SubprocessError):
             return None
         output = (completed.stdout or "").strip()
@@ -367,9 +368,32 @@ def _build_argv(flavor: _Flavor, executable: str, extra_args: list[str], max_tur
     return argv
 
 
+#: 宿主 IDE（典型是 WorkBuddy）会往本进程注入一整套 ``CODEBUDDY_*`` /
+#: ``WORKBUDDY_*`` / ``CLIENT_INFO_*`` 变量，把自己的产品身份强加给同内核的
+#: 子进程。CLI 拿这些变量就会以 "workbuddy-desktop" 的身份去找凭据文件，
+#: 读到的却是桌面端那份**加密**凭据（``AtRestEncryption missing-key``），
+#: 于是 ``hasAccessToken=false``、每次请求都 401 "Authentication required"，
+#: 看起来像用户没登录——其实用户登录得好好的，只是 token 在另一个文件里。
+#:
+#: 实测：``NODE_OPTIONS="--require=...WorkBuddy.../shim/..."`` 单独就能复现，
+#: ``BASH_ENV`` / ``PYTHONPATH`` 指向同一套 shim 时同样能复现。
+_FOREIGN_ENV_PREFIXES = ("CODEBUDDY_", "WORKBUDDY_", "CLIENT_INFO_", "ACC_PRODUCT_")
+_FOREIGN_ENV_NAMES = ("NODE_OPTIONS", "BASH_ENV", "PYTHONPATH", "WECOM_CLI_CONFIG_DIR")
+
+
+def _clean_env() -> dict[str, str]:
+    """剥离宿主注入的身份变量，其余（PATH/代理/证书等）原样保留。"""
+    return {
+        key: value for key, value in os.environ.items()
+        if key not in _FOREIGN_ENV_NAMES and not key.startswith(_FOREIGN_ENV_PREFIXES)
+    }
+
+
 def _spawn(argv: list[str], prompt: str, run_dir: Path,
            timeout: int) -> subprocess.CompletedProcess:
-    kwargs: dict[str, Any] = {"shell": False, "cwd": str(run_dir)}
+    kwargs: dict[str, Any] = {
+        "shell": False, "cwd": str(run_dir), "env": _clean_env(),
+    }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
@@ -521,8 +545,12 @@ def _parse_stdout(stdout: str, flavor: _Flavor) -> dict[str, Any]:
     """退出码为 0 时的解析：这里是**严格**的，读不懂就报技术失败。"""
     payload = _load_object(stdout, flavor)
     if payload is None:
+        # 把现场留一点下来：只说"不是合法 JSON"等于让人重跑一次去猜，
+        # 而真实输出往往就在下一次重跑里被覆盖掉了。
+        preview = _redact(_clip(stdout, 600)) or "<空>"
         raise RunnerFailure("RUNNER_RESPONSE_MALFORMED",
-                            "CLI 输出不是合法 JSON 对象", retryable=False)
+                            f"CLI 输出不是合法 JSON 对象；实际开头: {preview}",
+                            retryable=False)
     if payload.get("is_error"):
         raise RunnerFailure("RUNNER_UPSTREAM_ERROR",
                             _redact(str(payload.get("result") or "CLI 返回错误"))[:600],
@@ -549,14 +577,71 @@ def _looks_unauthenticated(stdout: str, stderr: str) -> bool:
     return any(marker in text for marker in _AUTH_MARKERS)
 
 
+#: "轮次用完"的文案特征。codebuddy 撞上限时表现得比 claude 更隐蔽：
+#: 退出码 **0**、stdout **全空**，只在 stderr 留一行 ``Max turns (8) exceeded``。
+#: 不认这一条就会一路走到"输出不是合法 JSON"——把"任务没做完"报成"协议坏了"。
+_MAX_TURNS_MARKERS = ("max turns", "maximum number of turns", "max_turns",
+                      "turn limit reached")
+
+
+def _looks_max_turns(stderr: str) -> bool:
+    text = (stderr or "").lower()
+    return any(marker in text for marker in _MAX_TURNS_MARKERS)
+
+
+def _unwrap_envelope(payload: Any) -> dict[str, Any] | None:
+    """把 CLI 的顶层输出收敛成"结果信封"。
+
+    ``claude -p --output-format json`` 直接给一个对象；``codebuddy`` 同名字段给的是
+    **整个会话的数组**（user message / reasoning / assistant message / ... 最后才是
+    ``{"type": "result", ...}``）。后者的数组长度随模型是否推理、是否调工具而变，
+    按"取最后一个元素"猜是脆的，所以显式找 ``type == "result"``；
+    找不到时才退化成"最后一个对象"。
+    """
+    if isinstance(payload, dict):
+        return payload
+    if not isinstance(payload, list):
+        return None
+    for item in reversed(payload):
+        if isinstance(item, dict) and item.get("type") == "result":
+            return item
+    for item in reversed(payload):
+        if isinstance(item, dict):
+            return item
+    return None
+
+
+def _parse_json_stream(stdout: str) -> dict[str, Any] | None:
+    """逐行 JSON 的兜底：收集所有对象，再按信封规则挑最终结果。
+
+    与 ``_parse_json_lines`` 的区别是它**保留 usage 与 is_error**：
+    后者是给 codex 那种"只有文本事件"的输出用的，会把信封信息丢掉。
+    """
+    items: list[dict[str, Any]] = []
+    for line in (stdout or "").splitlines():
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            items.append(payload)
+    return _unwrap_envelope(items) if items else None
+
+
 def _load_object(stdout: str, flavor: _Flavor) -> dict[str, Any] | None:
     """只解析，不判错。读不懂返回 ``None``——由调用方决定这算不算失败。"""
     if flavor.envelope == "json":
         try:
             payload = json.loads(stdout or "")
         except json.JSONDecodeError:
-            return None
-        return payload if isinstance(payload, dict) else None
+            # 同一个 ``--output-format json`` 在不同 CLI／不同运行形态下，
+            # 既可能给"一个数组"，也可能退化成"每行一个对象"（有工具调用时尤其如此）。
+            # 这里退一步走逐行，比直接判协议错误更有用。
+            return _parse_json_stream(stdout)
+        return _unwrap_envelope(payload)
     return _parse_json_lines(stdout)
 
 
@@ -579,6 +664,18 @@ def _interpret(completed: subprocess.CompletedProcess, flavor: _Flavor,
         raise RunnerFailure("RUNNER_NOT_AUTHENTICATED", message, retryable=False)
 
     if completed.returncode == 0:
+        if not (completed.stdout or "").strip():
+            # 轮次用完：这是任务结论（没做完），不是环境故障，也绝不是"协议错误"。
+            # 补丁仍由 git diff 采集，结论记 FAILURE，不重试（重试只会再烧一遍预算）。
+            if _looks_max_turns(completed.stderr or ""):
+                return {}, "max_turns"
+            if (completed.stderr or "").strip():
+                # 有 stderr 却没有任何 stdout：CLI 自己出了问题，别降级成
+                # "输出不是合法 JSON"——那句话对排查毫无帮助。
+                detail = _redact(stderr)
+                emit("ERROR", {"errorCode": "RUNNER_CLI_FAILED", "message": detail})
+                raise RunnerFailure("RUNNER_CLI_FAILED",
+                                    f"CLI 正常退出但没有输出: {detail}", retryable=True)
         return _parse_stdout(completed.stdout, flavor), None
 
     payload = _load_object(completed.stdout, flavor)

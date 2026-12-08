@@ -125,7 +125,7 @@ class Settings(BaseSettings):
     # "连模型之前"报 "Is port 49813 in use?" 而失败。claude 无此参数，会被忽略。
     runner_cli_server_port: str = Field(
         default="0", validation_alias="WORKER_RUNNER_CLI_SERVER_PORT")
-    runner_cli_max_turns: int = Field(default=8, validation_alias="WORKER_RUNNER_CLI_MAX_TURNS")
+    runner_cli_max_turns: int = Field(default=30, validation_alias="WORKER_RUNNER_CLI_MAX_TURNS")
     # 每次 Attempt 的工作目录根；留空表示用系统临时目录，每次 Attempt 独立且用后删除。
     runner_workdir_root: str = Field(default="", validation_alias="WORKER_RUNNER_WORKDIR_ROOT")
 

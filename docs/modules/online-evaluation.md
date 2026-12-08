@@ -24,6 +24,12 @@
 
 **退出码非 0 不等于技术失败。** 撞上 `--max-turns` 说明 Agent 把轮次用完了：这是任务结论（没做完），不是环境故障。当成可重试技术失败会每一轮再花一次钱、再停在同一处；当成成功又会把半成品伪装成完成。处理方式是结论记 `FAILURE`、补丁照采、`usage` 照记，交给评测按隐藏用例判分。
 
+**同一个"轮次用完"，不同 CLI 的形态差很远**：claude 是退出码 1 + `terminal_reason=max_turns`；codebuddy 是**退出码 0、stdout 全空**，只在 stderr 留一行 `Max turns (N) exceeded`。后者不单独识别就会落到"输出不是合法 JSON 对象"，把"任务没做完"报成"协议不兼容"，排查方向整个跑偏。所以适配器在 **stdout 为空** 时先看 stderr 的轮次特征再判协议错误；默认 `WORKER_RUNNER_CLI_MAX_TURNS=30`（8 轮在真实改代码任务里经常还没动手就用完）。
+
+**宿主 IDE 的身份变量必须挡在子进程外面**：IDE（如 WorkBuddy）会用 `CODEBUDDY_*` / `WORKBUDDY_*` / `CLIENT_INFO_*` 和 `NODE_OPTIONS=--require=...shim` 把自己的产品身份注入给它启动的进程。同内核的 CLI 带这些变量会以宿主身份去找凭据文件，读到的是**加密**的桌面端凭据（`AtRestEncryption missing-key`）→ `hasAccessToken=false` → 稳定 401，看起来完全像"用户没登录"。适配器对子进程环境做前缀剥离（`CODEBUDDY_` / `WORKBUDDY_` / `CLIENT_INFO_` / `ACC_PRODUCT_` + `NODE_OPTIONS` / `BASH_ENV` / `PYTHONPATH`），代理与证书原样保留。
+
+**同一份 `--output-format json`，信封形状可能不同**：claude 给单个对象；codebuddy 给的是**整个会话数组**（user message / reasoning / assistant message / … 最后才是 `{"type": "result"}`）。解析器显式找 `type=result` 那一项（不按"取最后一个"猜，因为数组长度随是否推理、是否调工具而变），找不到时才退化成最后一个对象；整体解析失败还会回退到逐行解析，避免"多行 JSONL"被判成协议错误。
+
 每Attempt独立工作目录；可信仓库可以用隔离worktree或临时副本。取消/超时清理子进程组与目录，不能只停止等待HTTP。V1只支持可信代码；工具与网络白名单、只读凭证、资源限制为实际启用的运行配置，不宣称容器自动等于安全沙箱。
 
 ## 代码修复样本
