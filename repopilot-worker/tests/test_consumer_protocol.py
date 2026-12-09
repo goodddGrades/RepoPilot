@@ -503,6 +503,76 @@ def test_backpressure_does_not_ack_so_broker_stops_delivering():
     assert any("背压" in e for e in summary.errors), "背压必须留痕，否则看起来像卡住了"
 
 
+class FakeConnection:
+    """``add_callback_threadsafe`` 的替身。
+
+    pika 的真实语义是"把回调排进消费线程的 ``process_data_events``"，
+    所以这里默认立即执行（等价于"消费线程马上跑到它"），
+    也可以用 ``drain_immediately=False`` 验证"调度了但还没执行"的中间态。
+    """
+
+    def __init__(self, *, drain_immediately: bool = True) -> None:
+        self.callbacks: list[Any] = []
+        self._drain = drain_immediately
+
+    def add_callback_threadsafe(self, callback: Any) -> None:
+        self.callbacks.append(callback)
+        if self._drain:
+            callback()
+
+
+def test_backpressure_held_message_is_released_when_capacity_frees():
+    """背压扣下的消息必须在本地队列腾空后重新交接。
+
+    死锁场景（实测卡过一次）：本地队列满 → 不 ACK → 那条消息占死 prefetch=1 的
+    唯一窗口 → 队列腾空但没人重交 → broker 不重投（它在等 ACK）→ Worker 永远
+    "活着但不干活"：几百条 ready、一条 unacked、日志一行不输出。
+    """
+    state = {"full": True}
+    accepted: list[tuple[str, str]] = []
+
+    def on_wakeup(kind: str, task_id: str) -> bool:
+        if state["full"]:
+            return False
+        accepted.append((kind, task_id))
+        return True
+
+    consumer = RabbitConsumer(make_settings(), on_wakeup)
+    consumer._connection = FakeConnection()
+    channel = FakeChannel()
+
+    handle(consumer, valid_envelope(), channel)
+    assert channel.acked == [], "队列满时不能 ACK"
+
+    state["full"] = False
+    assert consumer.release_held() is True, "有扣下的消息时应报告已重新调度"
+    assert accepted == [("RUN", "01M5BZZZZZZZZZZZZZZZZZZZZZ")]
+    assert channel.acked == [7], "重交成功后必须补 ACK，否则窗口永远被占着"
+    assert consumer._held is None
+
+
+def test_backpressure_held_message_stays_unacked_while_still_full():
+    """又满了就继续扣着——既不能 ACK（没槽位），也不能 nack（会立刻重投打转）。"""
+    consumer = RabbitConsumer(make_settings(), lambda *_: False)
+    consumer._connection = FakeConnection()
+    channel = FakeChannel()
+
+    handle(consumer, valid_envelope(), channel)
+    consumer.release_held()
+
+    assert channel.acked == []
+    assert consumer._held is not None, "扣下的消息丢了就再也没人处理它了"
+
+
+def test_release_held_without_held_message_is_a_noop():
+    """没有背压时不做事，也不因未连接而报错（执行线程每批都会问一次）。"""
+    consumer = RabbitConsumer(make_settings(), lambda *_: True)
+
+    assert consumer.release_held() is False
+    consumer._held = (1, FakeChannel(), "RUN", "01M5BZZZZZZZZZZZZZZZZZZZZZ")
+    assert consumer.release_held() is False, "没有连接时不能假装重交成功"
+
+
 def test_message_names_the_task_it_wants_executed():
     """消息里的 ``(kind, id)`` 必须被解出来传给执行线程。
 

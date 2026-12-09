@@ -17,6 +17,8 @@ import pytest
 
 from app.client import WorkerApiError, manifest_sha256
 from app.config import Settings
+from app.evaluator import registry
+from app.evaluator.base import EvaluationDependencyError, TraceEvents, TraceRef
 from app.poller import WorkerPoller
 from app.runner.mock import MockRunner
 
@@ -442,3 +444,72 @@ def test_evaluate_only_download_failure_is_technical_failure(
     failure = client.failures[0]
     assert failure["error_code"] == "WORKER_API_ERROR"
     assert failure["retryable_hint"] is True, "存储抖动是可以重试的"
+
+
+class _ExplodingEvaluator:
+    """模拟"这一项算不出来"：模型不可用、CLI 未登录之类。"""
+
+    def __init__(self, key: str, generated_by: str, error_code: str) -> None:
+        self.key = key
+        self.generated_by = generated_by
+        self._error = EvaluationDependencyError(error_code, "模型返回空内容", retryable=False)
+
+    def evaluate(self, data: Any, trace: Any) -> Any:
+        raise self._error
+
+
+def _plan_item(key: str, *, required: bool, order: int = 1) -> dict[str, Any]:
+    return {"planItemId": f"01ITEM{order}0000000000000000000",
+            "executionOrder": order, "required": required,
+            "evaluator": {"key": key, "version": 1, "type": "LLM_JUDGE"},
+            "config": {"outputPath": "answer"}}
+
+
+def test_optional_evaluator_failure_does_not_kill_the_run(settings: Settings) -> None:
+    """``required=false`` 的项算不出来时，Run 仍然收口，该项记 INDETERMINATE。
+
+    反过来的行为（整条 Run 判 FAILED）很隐蔽：执行侧已经产出的补丁不会落库，
+    于是"评审不可用"看起来像"Agent 什么都没改"，而且必需项的结论也一起丢了。
+    """
+    client = FakeClient(make_task())
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings, evaluators={
+        "judge.rubric": _ExplodingEvaluator("judge.rubric", "LLM", "JUDGE_RESPONSE_EMPTY"),
+        "output.non_empty": registry.get("output.non_empty"),
+    })
+    payload = {"runId": "01J00000000000000000000001", "evalRound": 1,
+               "planItems": [_plan_item("output.non_empty", required=True, order=1),
+                             _plan_item("judge.rubric", required=False, order=2)]}
+    task = make_task()
+
+    evaluations, _ = poller._evaluate_plan(
+        task, payload, output={"answer": "2"}, output_artifact_id=None, usage={},
+        case={"caseKey": "case-1"}, attempt_id="01J00000000000000000000002",
+        trace=TraceEvents([], 0),
+        trace_ref=TraceRef(sealed=False, events_url=None, event_count=0,
+                           manifest_sha256=None))
+
+    assert [item["planItemId"] for item in evaluations] == [
+        "01ITEM10000000000000000000", "01ITEM20000000000000000000"]
+    judge = evaluations[1]
+    assert judge["verdict"] == "INDETERMINATE"
+    assert judge["score"] is None
+    assert judge["generatedBy"] == "LLM"  # 必须跟算子类型一致，否则后端 400
+    assert judge["result"]["errorCode"] == "JUDGE_RESPONSE_EMPTY"
+
+
+def test_required_evaluator_failure_still_fails_the_run(settings: Settings) -> None:
+    """必需项算不出来仍然抛：那是"这个结论缺了实验就不成立"。"""
+    client = FakeClient(make_task())
+    poller = WorkerPoller(client, MockRunner("SUCCESS"), settings, evaluators={
+        "judge.rubric": _ExplodingEvaluator("judge.rubric", "LLM", "JUDGE_RESPONSE_EMPTY"),
+    })
+    payload = {"runId": "01J00000000000000000000001", "evalRound": 1,
+               "planItems": [_plan_item("judge.rubric", required=True)]}
+
+    with pytest.raises(EvaluationDependencyError):
+        poller._evaluate_plan(
+            make_task(), payload, output={"answer": "2"}, output_artifact_id=None,
+            usage={}, case={"caseKey": "case-1"},
+            attempt_id="01J00000000000000000000002", trace=TraceEvents([], 0),
+            trace_ref=TraceRef(sealed=False, events_url=None, event_count=0,
+                               manifest_sha256=None))

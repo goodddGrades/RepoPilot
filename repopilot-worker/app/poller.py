@@ -54,6 +54,7 @@ from app.evaluator import registry
 from app.evaluator.base import (
     EvaluationDependencyError,
     EvaluationInput,
+    EvaluationOutcome,
     Evaluator,
     EvaluatorConfigError,
     TraceEvents,
@@ -454,7 +455,17 @@ class WorkerPoller:
                                         output_artifact_id=output_artifact_id,
                                         usage=usage, case=case, trace_ref=trace_ref,
                                         attempt_id=attempt_id)
-            outcome = evaluator.evaluate(data, trace)
+            try:
+                outcome = evaluator.evaluate(data, trace)
+            except Exception as exc:  # noqa: BLE001 - 按 required 分流，见下
+                # **可选项的技术失败不等于整条 Run 失败。**
+                # 方案里 required=false 的含义就是"这一项不是必需的"：模型不可用、
+                # 评审超时之类的问题应该表现为"这一项没出结论"，而不是把执行侧
+                # 已经拿到的补丁一起丢掉（Run 判 FAILED 时 output 不会落库）。
+                # 必需项仍然照旧抛出——那才是"这个结论缺了实验就不成立"。
+                if item.get("required", True):
+                    raise
+                outcome = _optional_failure_outcome(exc, key, evaluator)
             judge_usage = merge_many(judge_usage, outcome.usage)
             evaluations.append({
                 "planItemId": data.plan_item_id,
@@ -602,6 +613,31 @@ def _to_evaluation_input(task: dict[str, Any], payload: dict[str, Any],
         trace=trace_ref,
         evaluator=item.get("evaluator") or {},
         config=item.get("config") or {},
+    )
+
+
+def _optional_failure_outcome(exc: Exception, key: str,
+                              evaluator: Evaluator) -> EvaluationOutcome:
+    """可选项的技术失败 → 一条 INDETERMINATE 结论。
+
+    为什么不直接记 NOT_APPLICABLE：两者含义不同。NOT_APPLICABLE 是"这一项不适用于
+    这个样本"（例如纯问答样本没有补丁），而这里是"本该有结论，但没算出来"。
+    写成 NOT_APPLICABLE 会让人以为样本不需要评审，写成 PASS 更糟。
+    INDETERMINATE + ``result.errorCode`` 才能如实表达"缺一条结论，原因是这个"。
+
+    ``generatedBy`` 必须跟着算子的类型走：后端按 ``evaluator_type`` 校验
+    （LLM_JUDGE→LLM，TEST→TEST，其余→RULE），这里照抄算子自己的声明，
+    而不是按异常类型猜。
+    """
+    code = str(getattr(exc, "error_code", "") or type(exc).__name__)
+    message = str(getattr(exc, "message", "") or exc)[:600]
+    return EvaluationOutcome(
+        verdict="INDETERMINATE", score=None,
+        reason=f"可选项 {key} 未出结论（{code}）：{message}",
+        evidence=[],
+        result={"evaluatorKey": key, "errorCode": code, "errorMessage": message,
+                "optional": True},
+        generated_by=getattr(evaluator, "generated_by", "RULE"),
     )
 
 

@@ -299,7 +299,12 @@ def test_result_records_prompt_version_and_response_preview() -> None:
     assert outcome.result["evidenceQuotes"] == []
 
 
-def test_model_evidence_quotes_become_evidence_entries() -> None:
+def test_model_quotes_are_audit_trail_not_evidence_refs() -> None:
+    """模型的引语必须留在 result 里，不能顶替 evidence。
+
+    ``evidence`` 是服务端要校验归属的引用（事件/附件/字段路径）。引语是自由文本，
+    服务端既不能确认它真的出现在被测输出里，也不认 ``modelQuote`` 这个类型。
+    """
     class Quoting:
         name = "quoting"
 
@@ -308,10 +313,44 @@ def test_model_evidence_quotes_become_evidence_entries() -> None:
                 "verdict": "FAIL", "score": 0.0, "reason": "没有回答问题",
                 "evidence_quotes": ["被测输出里的原话"]}), usage={"costUsd": 0.001})
 
-    outcome = judge(Quoting()).evaluate(make_input(config()), TRACE)
+    outcome = judge(Quoting()).evaluate(make_input(config(), output={"patch": "diff"}), TRACE)
 
     assert outcome.verdict == "FAIL"
-    assert outcome.evidence == [{"type": "modelQuote", "quote": "被测输出里的原话"}]
+    assert outcome.result["evidenceQuotes"] == ["被测输出里的原话"]
+
+
+def test_evidence_only_uses_references_the_server_accepts() -> None:
+    """回归：``modelQuote`` 曾让评审结果回传 400，Run 在 QUEDED/RUNNING 之间抖动。"""
+    accepted = {"event", "artifact", "casePath", "outputPath", "usagePath"}
+
+    class Quoting:
+        name = "quoting"
+
+        def complete(self, request: JudgeRequest) -> JudgeResponse:
+            return JudgeResponse(text=json.dumps({
+                "verdict": "PASS", "score": 1.0, "reason": "达标",
+                "evidence_quotes": ["原话一", "原话二"]}), usage={})
+
+    outcome = judge(Quoting()).evaluate(
+        make_input(config(outputPath="patch", questionPath="input.question",
+                          expectedPath="answer"),
+                   output={"patch": "diff"},
+                   case={"input": {"question": "修 bug"}, "expected": {"answer": "42"}}),
+        TRACE)
+
+    assert outcome.evidence, "配置了 outputPath 就必须给出可校验的引用"
+    assert {item["type"] for item in outcome.evidence} <= accepted
+    assert {"type": "outputPath", "path": "patch"} in outcome.evidence
+    assert {"type": "casePath", "path": "input.question"} in outcome.evidence
+    assert {"type": "casePath", "path": "expected.answer"} in outcome.evidence
+
+
+def test_case_path_outside_input_namespace_is_dropped_not_sent() -> None:
+    """路径不以 input./expected./metadata. 开头时服务端必拒，这里直接不发。"""
+    outcome = judge().evaluate(
+        make_input(config(questionPath="question"), case={"question": "修 bug"}), TRACE)
+
+    assert outcome.evidence == []
 
 
 def test_reference_answer_is_included_when_configured() -> None:
@@ -351,8 +390,10 @@ def test_evidence_quotes_are_not_fabricated() -> None:
 
     outcome = judge(Liar()).evaluate(make_input(config(), output="真实输出"), TRACE)
 
-    # 平台如实记录模型说了什么，但标注它是模型判断，不能当客观事实
-    assert outcome.evidence[0]["type"] == "modelQuote"
+    # 平台如实记录模型说了什么，但标注它是模型判断，不能当客观事实；
+    # 这条引语也不会被写成"可校验的证据"——那等于替模型背书。
+    assert outcome.result["evidenceQuotes"] == ["并不存在于被测输出中的句子"]
+    assert outcome.evidence == []
     assert outcome.result["judgedBy"] == "MODEL"
 
 

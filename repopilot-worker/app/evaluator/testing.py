@@ -38,13 +38,12 @@ from typing import Any, Sequence
 
 from app import git_workspace
 from app.evaluator.base import (
-    MISSING,
     EvaluationDependencyError,
     EvaluationInput,
     EvaluationOutcome,
     EvaluatorConfigError,
     TraceEvents,
-    resolve_path,
+    agent_patch,
 )
 
 MAX_OUTPUT_CHARS = 4000
@@ -296,34 +295,13 @@ class TestCommand:
         return self._repo_verdict(completed, elapsed_ms, stages, result, evidence)
 
     def _agent_patch(self, data: EvaluationInput) -> str | EvaluationOutcome:
-        """取 ``output.patch``；取不到时返回一个结论，取到了返回补丁文本。"""
-        if not data.output_present:
-            return EvaluationOutcome(
-                verdict="NOT_APPLICABLE", score=None,
-                reason="来源缺少输出，无法评测代码修复",
-                evidence=[], result={"commandKey": REPO_COMMAND_KEY}, generated_by="TEST")
+        """取 ``output.patch``。
 
-        if data.output is None:
-            # 只有制品 id、没有正文：这是"正文没被拉回来"，不是"Agent 没改代码"。
-            # 若在这里按未改动基线判分，一份正确的修复会被算成 0 分。
-            raise EvaluationDependencyError(
-                "OUTPUT_ARTIFACT_NOT_LOADED",
-                f"输出正文在制品 {data.output_artifact_id} 里，Worker 未回拉，"
-                "无法评测代码修复",
-                retryable=False)
-
-        patch = resolve_path(data.output, "patch")
-        if patch is MISSING:
-            return self._outcome(
-                "FAIL", 0.0, "输出里没有 patch 字段：Agent 没有产出可评测的代码改动",
-                [{"stage": "read_patch", "ok": False, "code": "PATCH_MISSING"}],
-                {"commandKey": REPO_COMMAND_KEY, "stage": "read_patch"}, 0)
-        if not isinstance(patch, str):
-            return self._outcome(
-                "FAIL", 0.0, f"output.patch 必须是字符串，收到 {type(patch).__name__}",
-                [{"stage": "read_patch", "ok": False, "code": "PATCH_NOT_STRING"}],
-                {"commandKey": REPO_COMMAND_KEY, "stage": "read_patch"}, 0)
-        return patch
+        实现搬到 :func:`app.evaluator.base.agent_patch`：``static.check`` 与
+        ``pytest.repo`` 必须用同一套取法，否则同一个"没补丁"的 Run 在两个
+        算子下会得出不同的结论。
+        """
+        return agent_patch(data, context_key=REPO_COMMAND_KEY)
 
     @staticmethod
     def _test_paths(raw: Any) -> list[str]:
@@ -462,12 +440,8 @@ class TestCommand:
 
 
 def _default_repo_options() -> git_workspace.RepoOptions:
-    """未注入配置时的兜底：仓库根下的 ``var/repos``。
-
-    与 ``Settings.repo_options()`` 的默认值一致，方便单测直接构造算子。
-    """
-    return git_workspace.RepoOptions(
-        cache_dir=Path(__file__).resolve().parents[3] / "var" / "repos")
+    """未注入配置时的兜底：与 :func:`app.git_workspace.default_repo_options` 同源。"""
+    return git_workspace.default_repo_options()
 
 
 def _passed_count(stdout: str | None) -> int:

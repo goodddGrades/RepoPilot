@@ -400,15 +400,15 @@ def test_eval_round_reaches_the_evaluator(settings: Settings) -> None:
     assert seen == {"eval_round": 3, "plan_item_id": PLAN_ITEM_ID}
 
 
-def test_registry_exposes_all_six_v1_evaluators() -> None:
-    """六个最小算子全部可构造（TASK-008 补齐 judge.rubric 与 test.command）。
+def test_registry_exposes_all_v1_evaluators() -> None:
+    """内置算子全部可构造（TASK-008 补 judge.rubric/test.command，本轮补 static.check）。
 
     `available_keys` 覆盖需要运行期资源的算子（Judge 走 CLI）；
     `build` 才是"真的造一个实例"的入口。
     """
     assert sorted(registry.available_keys()) == [
         "answer.exact_match", "cost.budget", "judge.rubric",
-        "output.non_empty", "test.command", "trace.tool_error"]
+        "output.non_empty", "static.check", "test.command", "trace.tool_error"]
 
     with pytest.raises(RuntimeError):
         registry.resolve(["not.implemented"])

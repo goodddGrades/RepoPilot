@@ -460,6 +460,42 @@ def test_execution_exception_does_not_kill_execution_thread() -> None:
         runtime.stop()
 
 
+def test_execution_thread_releases_backpressured_message_after_draining() -> None:
+    """每跑完一批都要问一次"有没有被背压扣下的消息"。
+
+    不问的后果不是"慢一点"，而是永久卡死：扣下的消息是 unacked，占死 prefetch=1
+    的唯一窗口，broker 不会因为窗口空了就重投给同一个消费者。
+    2026-12-09 的端到端实验就卡在这里（队列 474 条 ready、1 条 unacked、日志静默）。
+    """
+    runtime = WorkerRuntime(loop_settings())
+    runtime.poller = CountingPoller(work=0)
+
+    class FakeConsumer:
+        def __init__(self) -> None:
+            self.released = 0
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def release_held(self) -> bool:
+            self.released += 1
+            return False
+
+    consumer = FakeConsumer()
+    runtime.consumer = consumer
+
+    runtime.start()
+    try:
+        runtime.schedule_wakeup()
+        assert wait_until(lambda: consumer.released >= 1, 3), (
+            "执行线程跑完一批后必须调用 release_held，否则背压消息永远没人处理")
+    finally:
+        runtime.stop()
+
+
 def test_graceful_shutdown_waits_for_inflight_run() -> None:
     """stop() 必须等在跑的 Run 结束，而不是把它腰斩。
 

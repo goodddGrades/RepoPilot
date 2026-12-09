@@ -152,6 +152,40 @@
           "reason": {"type": "string"}
         }
       }
+    },
+    {
+      "key": "static.check",
+      "version": 1,
+      "displayName": "补丁静态校验",
+      "description": "把补丁应用到基线副本后做静态检查：冲突标记残留、Python 语法、改动范围。只解析源码，不执行被改的代码。补丁为空时 NOT_APPLICABLE；补丁对不上基线、语法写坏、改动越界为 FAIL。",
+      "type": "TEST",
+      "implementationRef": "builtin://evaluators/static.check",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowedPaths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "改动必须落在这个目录前缀列表内；空表示不限定"
+          },
+          "denyPaths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "不允许改动的目录前缀列表"
+          },
+          "checkSyntax": {"type": "boolean", "default": true},
+          "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": ["verdict", "score", "reason"],
+        "properties": {
+          "verdict": {"enum": ["PASS", "FAIL", "INDETERMINATE", "NOT_APPLICABLE"]},
+          "score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+          "reason": {"type": "string"}
+        }
+      }
     }
   ]
 }

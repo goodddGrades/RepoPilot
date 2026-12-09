@@ -203,14 +203,15 @@ class Settings(BaseSettings):
 
         默认值是"仓库根下的 ``var/repos``"，与 ``tools/bench/build_repo.py``
         的构建位置一致：题库构建完就能直接跑，不用先配一堆环境变量。
+        默认目录只在 :data:`app.git_workspace.DEFAULT_CACHE_DIR` 定义一次——
+        配置与评测算子共用它，避免两处各自推 ``parents[n]`` 推出不同答案。
         """
         from pathlib import Path
 
-        from app.git_workspace import RepoOptions
+        from app.git_workspace import DEFAULT_CACHE_DIR, RepoOptions
 
         raw = (self.repo_cache_dir or "").strip()
-        cache_dir = (Path(raw).expanduser() if raw
-                     else Path(__file__).resolve().parents[2] / "var" / "repos")
+        cache_dir = Path(raw).expanduser() if raw else DEFAULT_CACHE_DIR
         extra = tuple(Path(item.strip()).expanduser()
                       for item in (self.repo_extra_roots or "").split(",")
                       if item.strip())

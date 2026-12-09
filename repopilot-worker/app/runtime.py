@@ -360,6 +360,24 @@ class WorkerRuntime:
                         # 没领到任务：剩下的唤醒已无意义。计数不再清理——
                         # 若此刻真有新消息进来，它会把 Event 重新置位，下一轮照常处理。
                         break
+            # 每一批跑完都问一次"有没有被背压扣下的消息"。
+            #
+            # 这一步不能省：扣下的消息是 unacked 状态，占死了 prefetch=1 的唯一窗口，
+            # broker 不会因为窗口空了就把它重投给同一个消费者。没人重交，Worker 就永久停在
+            # "队列里有几百条 ready、日志一行不输出"的状态（实测卡死过一次）。
+            self._release_backpressure()
+
+    def _release_backpressure(self) -> None:
+        """把背压扣下的消息重新交接（没有就什么都不做）。"""
+        consumer = self.consumer
+        if consumer is None:
+            return
+        release = getattr(consumer, "release_held", None)
+        if callable(release):
+            try:
+                release()
+            except Exception:  # noqa: BLE001 - 重交失败不该带崩执行线程
+                log.warning("背压消息重交异常（线程继续）", exc_info=True)
 
     def status(self) -> dict[str, Any]:
         runner_detail: dict[str, Any] = {}

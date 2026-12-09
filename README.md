@@ -559,6 +559,45 @@ Worker 已经自动剥离这些前缀的变量（以及 `NODE_OPTIONS` / `BASH_E
 user message / reasoning / assistant message，最后才是 `{"type": "result", ...}`。Worker 会显式
 找 `type=result` 那一项，字段（`usage` / `num_turns` / `permission_denials`）与 claude 一致。
 
+### 3c. 三项评测：静态校验 / 跑测试 / 模型评审
+
+一道代码修复题的结论不该只有一个数。平台把"改得对不对"拆成三个独立算子，各自出 verdict：
+
+| 算子 | 回答的问题 | 典型失败 |
+| --- | --- | --- |
+| `static.check` | 这份改动本身有没有硬伤 | 冲突标记没清、语法写坏、补丁对不上基线、改动越界 |
+| `test.command`（`pytest.repo`） | 行为对不对 | 隐藏用例没过、零执行的成功 |
+| `judge.rubric`（`code.repair.v1`） | 是不是真在修题目说的问题 | 改测试/加 skip 蒙混、只改注释、针对样例写死 |
+
+`static.check` **只解析源码、绝不执行**（`compile()` 而非 `import`），所以它能放在 pytest 之前当便宜的关卡；
+三者的结论互不影响，评审不可用时另外两项照常出结论。
+
+`judge.rubric` 与 Runner 可以共用同一个 CLI，按可执行文件名自动识别形态（codebuddy 自动带 `--port 0`），
+共用同一套环境清洗——早期 Judge 漏实现 `describe()`，只有在真机跑 `judge.rubric` 时才会暴露成
+`/worker/status` 500；桩测试永远碰不到。
+
+```bash
+WORKER_CAPABILITIES=RUN:CUSTOM,EVAL:static.check,EVAL:test.command,EVAL:judge.rubric \
+WORKER_JUDGE_PROVIDER=codebuddy \
+WORKER_JUDGE_CLI=D:/codebuddy/bin/codebuddy.exe \
+WORKER_RABBITMQ_ENABLED=true \
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+**端到端验证要把 `WORKER_RABBITMQ_ENABLED` 打开**：主链路是"服务端发带 `runId` 的 `run.ready`
+→ Worker 消费后 `POST /internal/v1/work/claim-one` 按 id 抢占"。`WORKER_AUTOSTART=false` 时
+扫库兜底完全不跑，所以此时能跑完的 Run 只可能是按 id 领到的。用 `/worker/run-once` 驱动是
+扫批领取（`claim`），验的不是这条链路。
+
+一键跑题库：
+
+```bash
+python tools/bench/e2e_custom_run.py            # 复用题库/方案 → 建实验 → 等结果
+python tools/bench/e2e_custom_run.py --prepare  # 只准备资源（数据集 + 三项方案 + Agent）
+```
+
+题库与评测方案按 `code` 复用（`bench` / `bench-eval`），不会每跑一次就多一份同名数据集。
+
 AgentVersion 的 `runnerType` 选 `CUSTOM` 才能被这类 Worker 领到；`CODEX` 没有专用适配器，
 需要跑 Codex CLI 时用 `CUSTOM` + `WORKER_RUNNER_CLI_FLAVOR=codex`。
 

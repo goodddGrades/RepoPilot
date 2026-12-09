@@ -30,6 +30,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from app.common.cli_env import clean_cli_env
+
 # 供应商返回里可能裹着 markdown 代码块；先剥掉再校验 JSON。
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 
@@ -94,27 +96,53 @@ class JudgeClient(Protocol):
 
 
 class ClaudeCliJudge:
-    """通过本机已认证的 ``claude -p`` CLI 调用模型。
+    """通过本机已认证的 ``claude -p`` / ``codebuddy -p`` CLI 调用模型。
 
-    为什么用 CLI 而不是 SDK：本机实际可用的就是 CLI（``codex`` 不存在），
-    任务契约要求"不假定不存在的 SDK"。CLI 走自身的鉴权与计费，
-    RepoPilot 不持有模型密钥。
+    为什么用 CLI 而不是 SDK：本机实际可用的就是 CLI，任务契约要求
+    "不假定不存在的 SDK"。CLI 走自身的鉴权与计费，RepoPilot 不持有模型密钥。
 
     ``--json-schema`` 让供应商做结构化输出约束；本模块**仍然独立校验**，
     不信任"我传了 schema 所以一定合法"。
+
+    两种 CLI 形态（按可执行文件名自动识别，不额外加配置项）：
+
+    * ``claude``：``-p --output-format json --model ... --json-schema ...``；
+    * ``codebuddy``：同上，但**必须多带 ``--port 0``**。它每次启动都会拉起
+      本地 server，不给端口就固定抢 49813，而宿主桌面端正占着，
+      表现为连模型之前就失败。这一条是实跑踩出来的，不是猜的。
+
+    另外两者都把 ``--output-format json`` 的实现细节藏在信封里：简单问答返回
+    单个对象，真实任务返回**整个会话数组**（``[user, reasoning, assistant,
+    {"type":"result"}]``）。所以解析必须显式找 ``type == "result"``，
+    不能"取最后一个"——最后一个不一定是 result，也不一定存在。
     """
 
-    name = "claude-cli"
+    #: 供应商名会写进结论的 ``result.provider``。按实际形态报，不要一律报
+    #: ``claude-cli``：报告里写着 claude、实际调的是 codebuddy，是最难查的一类不一致。
+    @property
+    def name(self) -> str:
+        return "codebuddy-cli" if self._is_codebuddy else "claude-cli"
 
     def __init__(self, executable: str = "claude", *, extra_args: list[str] | None = None,
-                 version: str | None = None) -> None:
+                 version: str | None = None, server_port: str | None = "0") -> None:
         self.executable = executable
         self.extra_args = list(extra_args or [])
         self.version = version
+        #: 仅 codebuddy 形态使用；``None`` 表示不下发 ``--port``。
+        self.server_port = server_port
+        #: 版本探测结果缓存。``/worker/status`` 会被反复调用，每次都起一个
+        #: 子进程问版本既慢又吵；探测失败也要缓存（否则每次状态查询都重试）。
+        self._version_probed = False
+        self._version_value: str | None = None
 
     def _resolve(self) -> str:
         resolved = shutil.which(self.executable) or self.executable
         return resolved
+
+    @property
+    def _is_codebuddy(self) -> bool:
+        name = self._resolve().replace("\\", "/").rsplit("/", 1)[-1].lower()
+        return name.startswith("codebuddy")
 
     def _probe_version(self) -> str | None:
         if self.version:
@@ -129,15 +157,58 @@ class ClaudeCliJudge:
         output = (completed.stdout or "").strip()
         return output.splitlines()[0][:120] if output else None
 
-    def complete(self, request: JudgeRequest) -> JudgeResponse:
-        # extra_args 放在固定参数之前：某些 CLI 的可执行脚本参数必须紧跟 argv[0]
-        # （例如把 Python 桩脚本接进来时），放末尾会被当成未知选项。
+    def _port_args(self) -> list[str]:
+        if self._is_codebuddy and self.server_port is not None:
+            return ["--port", str(self.server_port)]
+        return []
+
+    def describe(self) -> dict[str, Any]:
+        """可审计的调用来源，写进 ``/worker/status`` 与结论的 result。
+
+        ``verified`` 只表示"CLI 存在且能报出版本"，**不表示**它已经完成登录：
+        登录态只有真正调用一次才知道，把"能 --version"说成"已验证可用"
+        会让排障在错误的方向上走很远。
+        """
+        version = self._described_version()
+        return {
+            "provider": self.name,
+            "executable": self._resolve(),
+            "flavor": "codebuddy" if self._is_codebuddy else "claude",
+            "version": version,
+            "verified": bool(version),
+            "note": "verified 仅表示 CLI 可执行且报告版本，不代表已完成登录",
+        }
+
+    def _described_version(self) -> str | None:
+        if not self._version_probed:
+            self._version_value = self._probe_version()
+            self._version_probed = True
+        return self._version_value
+
+    def _argv(self, request: JudgeRequest) -> list[str]:
+        """构造命令行。单独成方法是为了能直接断言参数，而不必真的起一个进程。
+
+        两种形态的差别不是风格问题，是实测出来的：
+
+        * **codebuddy 不能带 ``--json-schema``**。它把结构化输出交给一个内部
+          ``StructuredOutput`` 工具，非交互模式下那条路径走不通，于是
+          ``{"type":"result","is_error":false,"result":""}``——退出码 0、
+          内容为空。报出来是"模型返回空内容"，而模型其实答得好好的。
+          所以改用"提示词里写清 schema + 我们自己做校验"，反正校验本来就要做。
+        * **codebuddy 要 ``--tools ""``**。它是完整的 Coding Agent：不限制工具时
+          一次评分会真的去读文件、写记忆，简单判定能跑掉十几轮，
+          又慢又可能因为撞轮次上限而交白卷。评审只需要"读提示词、写 JSON"。
+        """
         argv = [
-            self._resolve(), *self.extra_args,
-            "-p", "--output-format", "json",
-            "--model", request.model,
-            "--json-schema", json.dumps(request.json_schema, ensure_ascii=False),
+            self._resolve(), *self.extra_args, *self._port_args(),
+            "-p", "--output-format", "json", "--model", request.model,
         ]
+        if self._is_codebuddy:
+            return [*argv, "--tools", ""]
+        return [*argv, "--json-schema", json.dumps(request.json_schema, ensure_ascii=False)]
+
+    def complete(self, request: JudgeRequest) -> JudgeResponse:
+        argv = self._argv(request)
         # 提示词走 stdin：命令行参数会出现在进程列表里，长文本与换行都不可靠。
         payload = request.user_prompt
         started = time.monotonic()
@@ -145,7 +216,7 @@ class ClaudeCliJudge:
             completed = subprocess.run(  # noqa: S603 - 参数数组，禁止 shell 拼接
                 argv, input=payload, capture_output=True, text=True,
                 timeout=request.timeout_seconds, check=False,
-                env={**_clean_env(), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(request.max_tokens)},
+                env={**clean_cli_env(), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(request.max_tokens)},
             )
         except subprocess.TimeoutExpired as exc:
             raise JudgeCallError("JUDGE_TIMEOUT",
@@ -156,39 +227,99 @@ class ClaudeCliJudge:
                                  f"无法启动模型 CLI: {exc}", retryable=False) from exc
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
         if completed.returncode != 0:
-            stderr = (completed.stderr or "")[:400]
             lowered = stderr.lower()
             if "rate limit" in lowered or "429" in lowered:
                 raise JudgeCallError("JUDGE_RATE_LIMITED",
-                                     f"模型限流: {stderr}", retryable=True)
+                                     f"模型限流: {stderr[:400]}", retryable=True)
+            if _looks_unauthenticated(stdout, stderr):
+                raise JudgeCallError("JUDGE_NOT_AUTHENTICATED",
+                                     _AUTH_HINT + stderr[:400], retryable=False)
             raise JudgeCallError("JUDGE_CLI_FAILED",
-                                 f"模型 CLI 退出码 {completed.returncode}: {stderr}",
+                                 f"模型 CLI 退出码 {completed.returncode}: {stderr[:400]}",
                                  retryable=False)
-        return _parse_cli_json(completed.stdout or "", elapsed_ms)
+        if not stdout.strip() and _looks_unauthenticated(stdout, stderr):
+            # 退出码 0 但什么都没输出：同样是"没认证"，不是"模型给了空答案"。
+            raise JudgeCallError("JUDGE_NOT_AUTHENTICATED",
+                                 _AUTH_HINT + stderr[:400], retryable=False)
+        return _parse_cli_json(stdout, elapsed_ms)
+
+
+#: 未认证时的可执行指令。只说"认证失败"没用：Worker 是无人值守进程，
+#: 必须告诉人"在哪、做什么"才能把它修好。
+_AUTH_HINT = ("模型 CLI 未登录（或其凭据被宿主注入的身份变量劫持）。"
+              "请在这台机器的终端里直接运行该 CLI 的交互式登录，"
+              "Worker 侧不需要、也不能代替这一步。原始输出：")
+
+
+#: 认证失败的文案特征。只在**读不出结构化输出**时才判定，
+#: 正常回答里提到 "authentication" 不算。
+_AUTH_MARKERS = ("authentication required", "not logged in", "please log in",
+                 "please use /login", "unauthorized", "no credentials",
+                 "missing-key", "hasaccesstoken")
+
+
+def _looks_unauthenticated(stdout: str, stderr: str) -> bool:
+    if stdout and stdout.strip():
+        try:
+            if _find_result_envelope(json.loads(stdout)) is not None:
+                return False
+        except json.JSONDecodeError:
+            pass
+    text = f"{stdout}\n{stderr}".lower()
+    return any(marker in text for marker in _AUTH_MARKERS)
 
 
 def _clean_env() -> dict[str, str]:
-    """透传必要的环境变量，同时剔除凭据类变量。
+    """给模型 CLI 的环境：剥离宿主身份变量与外部密钥，保留代理/证书。
 
-    CLI 自带的会话凭据（如 ``ANTHROPIC_API_KEY``）由 CLI 自己从其配置读取；
-    这里只保证 PATH/HOME 等运行环境可用，不额外注入 RepoPilot 侧密钥。
+    早期实现只保留 PATH/HOME 这类白名单，理由是"不额外注入 RepoPilot 侧密钥"。
+    那条款仍然成立，但白名单会把 ``HTTPS_PROXY`` 一起丢掉——在代理后面跑时，
+    失败信息从"认证失败"变成"连不上"，更难查。现在改为剥离已知污染项，
+    并显式剥掉 ``ANTHROPIC_API_KEY`` 一类会把 CLI 从"登录态"切到"密钥计费"的变量。
     """
-    import os
+    return clean_cli_env()
 
-    keep = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TEMP", "TMP",
-            "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "LANG")
-    return {key: value for key, value in os.environ.items() if key.upper() in keep}
+
+def _find_result_envelope(payload: Any) -> dict[str, Any] | None:
+    """从 CLI 输出里找 ``type == "result"`` 的那个信封。
+
+    三种形态都要认：单对象、会话数组、``{"type":"result",...}``。
+    找不到返回 ``None``，由调用方决定是报错还是退化。
+    """
+    if isinstance(payload, dict):
+        if payload.get("type") == "result" or "result" in payload:
+            return payload
+        return None
+    if isinstance(payload, list):
+        for item in reversed(payload):
+            if isinstance(item, dict) and item.get("type") == "result":
+                return item
+    return None
 
 
 def _parse_cli_json(raw: str, elapsed_ms: int) -> JudgeResponse:
     try:
-        envelope = json.loads(raw)
+        payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise JudgeCallError("JUDGE_RESPONSE_MALFORMED",
-                             f"模型 CLI 输出不是合法 JSON: {exc}", retryable=False) from exc
+                             f"模型 CLI 输出不是合法 JSON: {exc}；"
+                             f"原始输出前 200 字：{raw.strip()[:200]!r}",
+                             retryable=False) from exc
 
-    if isinstance(envelope, dict) and envelope.get("is_error"):
+    envelope = _find_result_envelope(payload)
+    if envelope is None:
+        # 认不出信封时**不猜**：它可能是逐行 JSONL，也可能是 CLI 换了形态。
+        # 报错要带上实际长相，否则下一个人还得再二分一次。
+        shape = type(payload).__name__
+        raise JudgeCallError("JUDGE_RESPONSE_MALFORMED",
+                             f"模型 CLI 输出里找不到 type=result 信封（顶层是 {shape}）；"
+                             f"原始输出前 200 字：{raw.strip()[:200]!r}",
+                             retryable=False)
+
+    if envelope.get("is_error"):
         message = str(envelope.get("result") or envelope.get("error") or "")[:400]
         lowered = message.lower()
         retryable = "rate limit" in lowered or "429" in lowered or "overloaded" in lowered

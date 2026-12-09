@@ -19,6 +19,7 @@ from app.evaluator.base import Evaluator
 from app.evaluator.judge import JudgeRubric, default_rubrics
 from app.evaluator.llm import ClaudeCliJudge, JudgeClient, StubJudge
 from app.evaluator.rules import AnswerExactMatch, CostBudget, OutputNonEmpty, TraceToolError
+from app.evaluator.staticcheck import StaticCheck
 from app.evaluator.testing import TestCommand
 
 #: 无外部依赖的算子：直接实例化，单元测试可单独取用。
@@ -31,9 +32,20 @@ BUILTIN_EVALUATORS: tuple[Evaluator, ...] = (
 
 #: 需要运行期资源的算子：key -> 工厂。
 _FACTORIES: dict[str, Callable[[Any], Evaluator]] = {
-    "test.command": lambda settings: TestCommand(),
+    "test.command": lambda settings: TestCommand(repo_options=_repo_options(settings)),
+    "static.check": lambda settings: StaticCheck(repo_options=_repo_options(settings)),
     "judge.rubric": lambda settings: _build_judge(settings),
 }
+
+
+def _repo_options(settings: Any) -> Any:
+    """取配置里的仓库策略；没有配置对象时返回 ``None``，由算子用默认值兜底。
+
+    这一步不是可省的：Runner 用 ``settings.repo_options()`` 检出仓库、
+    评测算子若用另一套默认值，两边找的就不是同一个仓库根。
+    """
+    getter = getattr(settings, "repo_options", None)
+    return getter() if callable(getter) else None
 
 
 def _build_judge(settings: Any) -> Evaluator:

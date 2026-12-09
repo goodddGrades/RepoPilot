@@ -136,6 +136,54 @@ class TraceEvents(list):
         return [event for event in self if event.get("eventType") in wanted]
 
 
+def agent_patch(data: EvaluationInput, *, context_key: str) -> str | EvaluationOutcome:
+    """取 ``output.patch``：取到返回补丁文本，取不到返回一个结论。
+
+    所有"按补丁评分"的算子（``test.command`` 的 pytest.repo、``static.check``）
+    都必须用同一套取法：**三种"没补丁"要区分开**，混成一种就会把
+    "正文没被回拉"记成"Agent 没改代码"，于是同一份正确的修复在
+    "只有制品 id"时被算成 NOT_APPLICABLE，而在"正文为空"时被算成 0 分。
+
+    ``context_key`` 只影响结论里的 ``result.commandKey``，便于在报告里
+    看出这条结论是哪个算子给的。
+    """
+    if not data.output_present:
+        return EvaluationOutcome(
+            verdict="NOT_APPLICABLE", score=None,
+            reason="来源缺少输出，无法评测代码修复",
+            evidence=[], result={"commandKey": context_key}, generated_by="TEST")
+
+    if data.output is None:
+        # 只有制品 id、没有正文：这是"正文没被拉回来"，不是"Agent 没改代码"。
+        # 若在这里按未改动基线判分，一份正确的修复会被算成 0 分。
+        raise EvaluationDependencyError(
+            "OUTPUT_ARTIFACT_NOT_LOADED",
+            f"输出正文在制品 {data.output_artifact_id} 里，Worker 未回拉，"
+            "无法评测代码修复",
+            retryable=False)
+
+    patch = resolve_path(data.output, "patch")
+    if patch is MISSING:
+        return _read_patch_failure(
+            context_key, "PATCH_MISSING",
+            "输出里没有 patch 字段：Agent 没有产出可评测的代码改动")
+    if not isinstance(patch, str):
+        return _read_patch_failure(
+            context_key, "PATCH_NOT_STRING",
+            f"output.patch 必须是字符串，收到 {type(patch).__name__}")
+    return patch
+
+
+def _read_patch_failure(context_key: str, code: str, reason: str) -> EvaluationOutcome:
+    """读补丁失败：这是**质量失败**（Agent 没交东西），不是技术故障。"""
+    return EvaluationOutcome(
+        verdict="FAIL", score=0.0, reason=reason, evidence=[],
+        result={"commandKey": context_key, "stage": "read_patch",
+                "stages": [{"stage": "read_patch", "ok": False, "code": code}],
+                "elapsedMs": 0},
+        generated_by="TEST")
+
+
 def resolve_path(document: Any, path: str | None) -> Any:
     """按点号路径取值；``$`` / 空串 / ``.`` 表示整份文档。缺失返回 :data:`MISSING`。"""
     if document is None:

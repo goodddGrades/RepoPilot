@@ -285,6 +285,17 @@ class RabbitConsumer:
         self._stop = threading.Event()
         self.last_summary: ConsumeSummary | None = None
         self.connected = False
+        # 当前连接：``release_held`` 需要它把"重试"调度回消费线程
+        # （``add_callback_threadsafe`` 是 pika 给 BlockingConnection 的跨线程入口）。
+        self._connection: Any = None
+        # 因背压被扣下（未 ACK）的那条消息：(delivery_tag, channel, kind, task_id)。
+        #
+        # **必须记住它**。留着不 ACK 只是"让 broker 别再投新的"，
+        # 但 broker 不会因为窗口空了就把这条 unacked 的消息重投给同一个消费者——
+        # 它在等 ACK。prefetch=1 时那个唯一窗口被它占死，本地队列又已经空了，
+        # 于是 Worker 进入"活着但不干活"的状态：队列里几百条 ready、一条 unacked、
+        # 日志一行不再输出。实测就卡在这里（2026-12-09 端到端实验）。
+        self._held: tuple[Any, Any, str, str] | None = None
         self._lock = threading.Lock()
         # 累计计数：last_summary 只描述最近一轮，重启与多轮之间无法对账。
         # 累计值存在这里，每轮结束时与后一轮的差值上报给后端。
@@ -379,6 +390,8 @@ class RabbitConsumer:
             retry_delay=0,
         )
         connection = pika.BlockingConnection(params)
+        with self._lock:
+            self._connection = connection
         try:
             channel = connection.channel()
             # prefetch=1：未处理的消息留在 broker，进程崩溃后自动回到队列。
@@ -409,6 +422,11 @@ class RabbitConsumer:
                 connection.process_data_events(time_limit=1.0)
         finally:
             self.connected = False
+            with self._lock:
+                # 连接断了，扣下的那条消息随 channel 一起失效；broker 会把它重投。
+                # 这里不清掉的话，下一次"腾空"会去 ACK 一个已经作废的 tag。
+                self._held = None
+                self._connection = None
             try:
                 connection.close()
             except Exception:  # noqa: BLE001 - 关闭失败无需再处理
@@ -512,6 +530,10 @@ class RabbitConsumer:
                 # 而如果先 claim 再排队，任务会带着租约干等到过期。
                 summary.held += 1
                 summary.errors.append("本地待执行队列已满，保留消息形成背压")
+                # 记下这条消息，等执行线程把本地队列腾空后由 ``release_held`` 重新交接。
+                # 只留一条：prefetch=1 保证了同一时刻至多一条未确认消息。
+                with self._lock:
+                    self._held = (method.delivery_tag, channel, kind, task_id)
                 return
             channel.basic_ack(method.delivery_tag)
             summary.acked += 1
@@ -520,6 +542,62 @@ class RabbitConsumer:
         except Exception as exc:  # noqa: BLE001 - 单条消息不能拖垮整个消费者
             log.exception("处理消息异常")
             self._settle_failure(channel, method, summary, True, f"消费异常: {exc}")
+
+    def release_held(self) -> bool:
+        """本地队列腾空后，把背压期间扣下的那条消息重新交接。
+
+        调用方是执行线程（它刚把本地队列里的一批任务跑完），所以这里**不直接**
+        动 channel：pika 的 ``BlockingConnection`` 不是线程安全的，ACK 必须回到
+        消费线程。``add_callback_threadsafe`` 正是它给的跨线程入口——
+        回调会被塞进 ``process_data_events`` 的循环里执行，1 秒内生效。
+
+        @return 是否真的有一条被扣下的消息需要重交（没有就是无事可做）
+        """
+        with self._lock:
+            held = self._held
+            connection = self._connection
+        if held is None or connection is None:
+            return False
+        try:
+            connection.add_callback_threadsafe(self._retry_held)
+        except Exception as exc:  # noqa: BLE001 - 连接正在关闭
+            # 交不出去也不要紧：连接断了 broker 会重投这条未确认消息。
+            log.warning("背压消息重交调度失败（留给 broker 重投）: %s", exc)
+            return False
+        return True
+
+    def _retry_held(self) -> None:
+        """在**消费线程**里重试被扣下的那条消息。
+
+        计数口径：这里只 ACK，不重复记 ``acked``。这条消息的结局在第一次交接时
+        已经记为 ``held`` 了，再记一次 ``acked`` 会让
+        ``delivered == acked + dead_lettered + reject_failed + held`` 这个对账等式
+        凭空多出一条。``held`` 的语义是"发生过多少次背压"，不会因为补上了就回退
+        （Micrometer 的 Counter 也只增不减）。
+        """
+        with self._lock:
+            held = self._held
+        if held is None:
+            return
+        delivery_tag, channel, kind, task_id = held
+        try:
+            accepted = self.on_wakeup(kind, task_id)
+        except Exception as exc:  # noqa: BLE001 - 执行线程已停：交给 broker 重投
+            log.warning("背压消息重交失败（留给 broker 重投）: %s", exc)
+            with self._lock:
+                self._held = None
+            return
+        if accepted is False:
+            # 又被填满了：保持未确认，等执行线程再腾一次空位再叫我们。
+            return
+        with self._lock:
+            self._held = None
+        try:
+            channel.basic_ack(delivery_tag)
+        except Exception as exc:  # noqa: BLE001 - channel 已随连接失效
+            log.warning("背压消息补 ACK 失败（broker 会重投）: %s", exc)
+            return
+        log.info("背压解除：延后处理的唤醒已交接并确认 kind=%s id=%s", kind, task_id)
 
     def _settle_failure(self, channel: Any, method: Any,
                         summary: ConsumeSummary, retryable: bool, reason: str) -> None:

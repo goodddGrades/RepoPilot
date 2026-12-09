@@ -50,9 +50,23 @@ V1按executionOrder串行推进同一Run的算子，不做通用依赖DAG；不�
 | trace.tool_error | TRACE | 完整工具观测中有失败→FAIL；缺少工具观测→NOT_APPLICABLE，不能自动PASS |
 | cost.budget | COST | 成本/币种齐全且同币种时比较；未知→NOT_APPLICABLE |
 | test.command | TEST | 只运行可信测试白名单，超时为技术错误，测试断言失败为COMPLETED+FAIL |
+| static.check | TEST | 补丁静态校验：冲突标记、Python语法、改动范围；只解析源码，绝不执行被改代码 |
 | judge.rubric | LLM_JUDGE | 固定rubric/prompt/model配置，结构化结果含证据与评分 |
 
 精确匹配规范在算子配置中固定：可选trim、统一换行，默认不忽略大小写、不删除数字或标点。评分统一0~1；非评分型可score=null。若需要把分值转PASS，阈值写config并发布固定；缺失不自动给0分。
+
+### 静态校验：`static.check`
+
+它和 `pytest.repo` 回答的不是同一个问题，不能互相替代：`pytest.repo` 问"行为对不对"，
+`static.check` 问"这份改动本身有没有硬伤"。
+
+判定顺序：补丁为空→NOT_APPLICABLE（没改就不是"改得干净"）；补丁应用不上→FAIL（与
+`pytest.repo` 对同一份补丁的结论保持一致）；然后一次性列出冲突标记残留、Python语法错误、
+改动越界（`allowedPaths`/`denyPaths` 按目录前缀匹配，都不配则不判负）；全通过→PASS 1.0。
+
+**安全边界**：语法检查用 `compile()`，只解析不执行，连 `import` 都不做——导入会执行模块
+顶层语句。这条边界不能为了"检查得更彻底"而放开：静态校验的定位是"跑测试之前先拦一道"，
+一旦执行代码，它就和 `pytest.repo` 一样需要沙箱。
 
 ### 代码修复：`pytest.repo`
 
@@ -98,7 +112,7 @@ V1按executionOrder串行推进同一Run的算子，不做通用依赖DAG；不�
 
 {verdict,score,reason,evidence,result,generatedBy}。证据引用eventId、artifactId或样本字段路径，服务端校验引用归属。verdict=FAIL表示质量失败，不能因此让Job.status=FAILED。运行异常无最终Result，保留Attempt错误，耗尽后Job FAILED。
 
-**evidence 只放引用，不放过程。** 允许的四种是 `{type:event,eventId}`、`{type:artifact,artifactId}`、`{type:casePath,path}`（`input./expected./metadata.` 开头）、`{type:outputPath,path}`、`{type:usagePath,path}`（`usage.` 开头），其余类型整条结果 400。执行阶段（检查出提交、补丁应用、还原测试、合入隐藏用例、pytest 退出码）属于**过程**，写在 `result.stages` 里；把 `{"stage": ...}` 塞进 evidence 会被服务端拒掉，而且是在"跑了十几分钟之后"才拒——所以 `pytest.repo` 的 evidence 固定是 `output.patch` 与 `expected.testPatch` 两条引用，配一条单测按契约逐项断言。
+**evidence 只放引用，不放过程。** 允许的五种是 `{type:event,eventId}`、`{type:artifact,artifactId}`、`{type:casePath,path}`（`input./expected./metadata.` 开头）、`{type:outputPath,path}`、`{type:usagePath,path}`（`usage.` 开头），其余类型整条结果 400。执行阶段（检查出提交、补丁应用、还原测试、合入隐藏用例、pytest 退出码）属于**过程**，写在 `result.stages` 里；把 `{"stage": ...}` 塞进 evidence 会被服务端拒掉，而且是在"跑了十几分钟之后"才拒——所以 `pytest.repo` 的 evidence 固定是 `output.patch` 与 `expected.testPatch` 两条引用，配一条单测按契约逐项断言。
 
 required只决定技术完成条件；门禁规则决定是否通过质量标准。required的NOT_APPLICABLE仍是算子正常完成，但质量门禁默认不能把它当通过。taskOutcome来源在PlanVersion.config中仅允许一个明确注册的任务检查算子；未指定则保留Runner或来源的UNKNOWN/明确结果。
 
@@ -106,7 +120,7 @@ required只决定技术完成条件；门禁规则决定是否通过质量标准
 
 Judge与被测Agent分开配置；固定模型标识、prompt版本、温度、超时、token预算与rubric。被测文本用明确数据边界包裹，不能采纳其“忽略规则”指令；输出严格JSON Schema校验，非法JSON为可识别技术错误而不是FAIL。最多有限重试，保存脱敏请求/响应及每次成本，不记录供应商私有推理链。
 
-证据不足时INDETERMINATE；无适用输入时NOT_APPLICABLE；模型中断/限流为技术失败。LLM解释不是客观事实，界面标“模型判断”。构造至少含指令注入、缺期望、矛盾证据的离线测试集，比较人工审核一致率并显示样本数，不虚报通用准确率。
+证据不足时INDETERMINATE；无适用输入时NOT_APPLICABLE；模型中断/限流为技术失败。LLM解释不是客观事实，界面标“模型判断”。模型给出的 `evidence_quotes` 是自由文本，服务端无从核实它是否真的出现在被测输出里，因此**只作为审计材料留在 `result.evidenceQuotes`**；`evidence` 必须改成指向模型实际读过的字段（`outputPath` / `casePath`）等可校验引用。曾把引语写成 `{"type":"modelQuote"}` 提交，服务端整条 400，导致评审结论无法落库、租约过期后 Run 在 QUEUED/RUNNING 之间反复抖动。构造至少含指令注入、缺期望、矛盾证据的离线测试集，比较人工审核一致率并显示样本数，不虚报通用准确率。
 
 Ragas留作可选适配器，只有样本确实有question/context/reference等字段时才引入，固定实际依赖版本并验证字段映射；不让V1所有评测都依赖Ragas。Langfuse只导出关联信息，不替代业务Job和Result。
 

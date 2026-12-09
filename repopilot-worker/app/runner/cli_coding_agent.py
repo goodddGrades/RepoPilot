@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from app import git_workspace
+from app.common.cli_env import clean_cli_env
 from app.git_workspace import RepoOptions, RepoSpec
 from app.runner.base import (
     EmitEvent,
@@ -382,11 +383,12 @@ _FOREIGN_ENV_NAMES = ("NODE_OPTIONS", "BASH_ENV", "PYTHONPATH", "WECOM_CLI_CONFI
 
 
 def _clean_env() -> dict[str, str]:
-    """剥离宿主注入的身份变量，其余（PATH/代理/证书等）原样保留。"""
-    return {
-        key: value for key, value in os.environ.items()
-        if key not in _FOREIGN_ENV_NAMES and not key.startswith(_FOREIGN_ENV_PREFIXES)
-    }
+    """剥离宿主注入的身份变量，其余（PATH/代理/证书等）原样保留。
+
+    实现在 :func:`app.common.cli_env.clean_cli_env`：Judge 调用同一个 CLI，
+    必须用同一套剥离规则，否则会出现"Runner 能跑、Judge 401"这种自相矛盾。
+    """
+    return clean_cli_env()
 
 
 def _spawn(argv: list[str], prompt: str, run_dir: Path,

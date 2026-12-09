@@ -109,6 +109,15 @@ ACK 表达的是"这条唤醒已经被可靠接住"，**不是**"任务已经执
 长度上限 `WORKER_TASK_QUEUE_SIZE`（默认 256）的本地 deque；
 入队成功才 ACK，队列满就不 ACK——**背压交给 broker，而不是在本地无限堆内存**。
 
+**不 ACK 只是刹车，不是交接**：被扣下的那条消息占着 `prefetch=1` 的唯一窗口，
+broker 不会在窗口空出来后自动重投给同一个消费者——它在等 ACK。所以执行线程
+**每跑完一批**都要调 `consumer.release_held()`：本地队列一有空位，就把扣下的唤醒
+重新交给 `on_wakeup`，成功后在消费线程里补 ACK（经 `add_callback_threadsafe`，
+pika 的 channel 不是线程安全的）。少这一步，Worker 会停在"进程活着、队列几百条
+ready、一条 unacked、日志静默"的永久卡死状态；2026-12-09 的端到端实验实测复现过。
+补 ACK 时不再记一次 `acked`——这条消息的结局第一次已经记为 `held`，
+重复记账会破坏 `delivered == acked + dead_lettered + reject_failed + held`。
+
 点不出名的事件（`experiment.finished`，它只通知"收口了"）仍走
 "计数 + Event"的扫库兜底：计数器 +1 并置位 Event，执行线程按计数跑对应轮次，
 **某一轮 claim 为空就提前收敛**。两种机制并存的原因是它们回答不同的问题：

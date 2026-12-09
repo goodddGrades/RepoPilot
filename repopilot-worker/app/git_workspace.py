@@ -50,6 +50,13 @@ MAX_PATCH_CHARS = 512_000
 #: 采集补丁 / 检出的默认超时。
 DEFAULT_GIT_TIMEOUT = 120.0
 
+#: 命名仓库的默认根目录：仓库根下的 ``var/repos``。
+#:
+#: 这里定义一次，配置与服务端、评测算子都从这里取——三处各写一个
+#: ``parents[n]`` 时，只要有一处层级算错，就会变成"答案在 A 目录、
+#: 评测去 B 目录找"，而报出来的错误是 ``REPO_NOT_FOUND``，看不出根因。
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "var" / "repos"
+
 #: Windows 上文件占用是暂态的：进程刚退出时句柄可能还没释放。
 CLEANUP_ATTEMPTS = 6
 CLEANUP_BACKOFF_SECONDS = 0.5
@@ -94,6 +101,15 @@ class RepoOptions:
     allow_remote: bool = False
     extra_roots: tuple[Path, ...] = ()
     git_timeout: float = DEFAULT_GIT_TIMEOUT
+
+
+def default_repo_options() -> RepoOptions:
+    """未注入配置时的兜底策略。
+
+    与 ``Settings.repo_options()`` 的默认值同源（都用 :data:`DEFAULT_CACHE_DIR`），
+    这样单测直接构造算子、与生产走配置，两条路找的是同一个仓库目录。
+    """
+    return RepoOptions(cache_dir=DEFAULT_CACHE_DIR)
 
 
 # ---------------------------------------------------------------------------
